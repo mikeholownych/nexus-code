@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { GLOBAL_OPTIONAL_VALUE_OPTIONS, GLOBAL_VALUE_OPTIONS, firstCommandToken, isolateEvalCommandHome, resolveInstalledEvalRuntime } from "../src/eval_cli.js";
 
@@ -241,6 +241,10 @@ test("legacy eval invocation and limit remain supported for non-empty datasets",
   const output = path.join(home, "legacy-score.md");
   const workspace = path.join(home, "workspace");
   fs.mkdirSync(workspace);
+  // Evaluation requires a committed base for its isolated worktree.
+  execFileSync("git", ["init", "-q"], { cwd: workspace });
+  execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "-qm", "base", "--allow-empty"], { cwd: workspace });
   fs.writeFileSync(dataset, JSON.stringify([
     { instance_id: "legacy-first", repo: "example/repo", problem_statement: "first legacy task" },
     { instance_id: "legacy-second", repo: "example/repo", problem_statement: "second legacy task" },

@@ -12,7 +12,7 @@ import type { AutonomousAgent } from "../src/agent.js";
 import { buildConfig } from "../src/config.js";
 import { DEFAULT_JOB_BUDGETS, newJobRecord, runnerPaths, type JobPolicy } from "../src/core/runner_store.js";
 import { submissionFor } from "../src/core/schedule_engine.js";
-import { ensureScheduleDir, newScheduleState, parseScheduleRecord, readSchedule, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
+import { ensureScheduleDir, newScheduleState, parseScheduleRecord, readSchedule, SCHEDULE_FILE_VERSION, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
 import { unattendedConfig } from "../src/core/unattended.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { makeRepo } from "./helpers/fixtures.js";
@@ -38,7 +38,7 @@ after(() => {
 const record = (workspace: string, overrides: Partial<ScheduleRecord> = {}): ScheduleRecord => {
   const policy = overrides.policy ?? "read-only";
   return {
-    format: "nexus-schedule", version: 1, id: "hourly", createdAt: iso(T0), enabled: true, workspace, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "look around" }, policy,
+    format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id: "hourly", createdAt: iso(T0), enabled: true, workspace, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "look around" }, policy,
     verifier: policy === "worktree-write" ? "node --test" : null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: null, onMissed: "run-once", state: newScheduleState(iso(T0 + HOUR)), ...overrides,
   };
 };

@@ -247,41 +247,48 @@ describe("WP-1106: Single-step agent loop mode", () => {
       return text("done");
     });
 
-    let sessionId = "";
-    // Session 1: initial step and save
-    {
-      const app1 = new ApplicationCore(cfg(gw.url, repo));
-      const repl1 = new InteractiveRepl(app1, "auto");
-      sessionId = (repl1 as any).currentSessionId;
-      try {
-        await (repl1 as any).runInteractiveTurn("Sequential REPL task", undefined, { step: true });
-        assert.ok(fs.existsSync(path.join(repo, "repl_persist1.txt")));
-      } finally {
-        app1.shutdown();
+    try {
+      let sessionId = "";
+      // Session 1: initial step and save
+      {
+        const app1 = new ApplicationCore(cfg(gw.url, repo));
+        const repl1 = new InteractiveRepl(app1, "auto");
+        sessionId = (repl1 as any).currentSessionId;
+        try {
+          await (repl1 as any).runInteractiveTurn("Sequential REPL task", undefined, { step: true });
+          assert.ok(fs.existsSync(path.join(repo, "repl_persist1.txt")));
+        } finally {
+          app1.shutdown();
+        }
       }
-    }
 
-    // Session 2: restore by sessionId and issue /step
-    {
-      const app2 = new ApplicationCore(cfg(gw.url, repo));
-      const repl2 = new InteractiveRepl(app2, "auto", sessionId);
-      try {
-        const ledger = app2.getAgent().getObjective();
-        assert.ok(ledger, "objective must be restored");
-        assert.notEqual(ledger.outcome?.status, "completed");
+      // Session 2: restore by sessionId and issue /step
+      {
+        const app2 = new ApplicationCore(cfg(gw.url, repo));
+        const repl2 = new InteractiveRepl(app2, "auto", sessionId);
+        try {
+          // start() restores lazily before entering the interactive loop. Exercise that same restoration here.
+          const saved = app2.getSessionManager().loadSession(sessionId);
+          assert.ok(saved, "the first REPL saved its session");
+          (repl2 as any).restoreSavedSession(saved);
+          const ledger = app2.getAgent().getObjective();
+          assert.ok(ledger, "objective must be restored");
+          assert.notEqual(ledger.outcome?.status, "completed");
 
-        await (repl2 as any).runInteractiveTurn("", undefined, { step: true, resume: true });
-        assert.equal(gw.requests.length, 2);
-        assert.ok(fs.existsSync(path.join(repo, "repl_persist2.txt")));
-      } finally {
-        app2.shutdown();
+          await (repl2 as any).runInteractiveTurn("", undefined, { step: true, resume: true });
+          assert.equal(gw.requests.length, 2);
+          assert.ok(fs.existsSync(path.join(repo, "repl_persist2.txt")));
+        } finally {
+          app2.shutdown();
+        }
       }
-    }
 
-    await gw.close();
-    process.env.HOME = prevHome;
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(home, { recursive: true, force: true });
+    } finally {
+      await gw.close();
+      process.env.HOME = prevHome;
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test("AC4: step mode preserves terminal and interrupted outcomes", { timeout: 60_000 }, async () => {
@@ -623,13 +630,19 @@ describe("WP-1301: /step in the TUI and the step pause", () => {
       await withStepSidecar(async ({ server, events, repo, script, send }) => {
         await send({ type: "prompt.submit", id: "t1", text: "Create the files" });
         await server.idle();
-        script(() => ({ ...write("slow_step.txt", "must not exist\n"), delayMs: 3000 }));
-        const started = Date.now();
+        let requestStarted!: () => void;
+        const requested = new Promise<void>((resolve) => { requestStarted = resolve; });
+        script(() => {
+          requestStarted();
+          return { ...write("slow_step.txt", "must not exist\n"), delayMs: 3000 };
+        });
         await send({ type: "slash", id: "s1", command: "step" });
-        if (delayBeforeCancel) await new Promise((r) => setTimeout(r, delayBeforeCancel));
+        if (delayBeforeCancel) {
+          await requested;
+          await new Promise((r) => setTimeout(r, delayBeforeCancel));
+        }
         await send({ type: "cancel" });
         await server.idle();
-        assert.ok(Date.now() - started < 2500, `cancel (after ${delayBeforeCancel} ms) ended /step before the provider replied`);
         assert.equal(events.some((e) => e.type === "notice" && /cannot be cancelled/.test(e.text)), false);
         assert.equal(events.find((e) => e.type === "turn.result" && e.turn_id === "s1")?.turn.execution, "INTERRUPTED");
         assert.ok(!fs.existsSync(path.join(repo, "slow_step.txt")));

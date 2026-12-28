@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tui_diff_driver import DiffSession, has  # noqa: E402
+from tui_diff_driver import DiffSession, has, wait_gate_replies  # noqa: E402
 from tui_pty_driver import T0, count_events, pty_env, wait_events  # noqa: E402
 
 
@@ -59,7 +59,7 @@ def main():
         result.setdefault("screens", {})[name] = session.color.lines()
 
     s = DiffSession(argv, env, 120, 36, cast)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.4)
     shot(s, "01-startup")
 
@@ -80,7 +80,7 @@ def main():
 
     # Slow inference, then tools: read, failed read, large command output, an edit; steering while busy.
     s.send("Inspect the repository and add the cache module.\r", settle=0.1)
-    s.wait_screen(lambda lines: "thinking" in lines[-5], 15, "the inference strip")
+    s.wait_screen(lambda lines: any("[Esc stop]" in row for row in lines[-6:]), 15, "the inference strip")
     shot(s, "04-slow-inference")
     s.send("prefer an LRU policy\r", settle=0.2)
     s.pump(0.3)
@@ -208,7 +208,8 @@ def main():
     wait_events(events, "turn.result", 8, 30, s)
     s.wait_idle()
     # The idle prompt precedes the asynchronous WP7 reply for this main checkout.
-    s.wait_screen(lambda lines: has(lines, "N/A · no worktree"), 15, "settled worktree gate")
+    s.wait_screen(lambda lines: has(lines, "[v to inspect]"), 15, "settled worktree gate")
+    wait_gate_replies(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
 
     # Idle: nothing redrawn.
     before = len(s.raw)
@@ -225,7 +226,7 @@ def main():
     # The draft is not empty, so `r` would be text (D-19); ctrl+r is the restart the crash screen names for that case.
     s.send("\x12", settle=0.3)
     # Wait on the current screen, not the output history (which still holds the hint from before the crash).
-    s.wait_screen(lambda lines: has(lines, "enter send"), 30, "the restarted agent's idle hint")
+    s.wait_screen(lambda lines: has(lines, "Enter send"), 30, "the restarted agent's idle hint")
     s.pump(0.5)
     shot(s, "23-restarted")
     # The recovery the crash screen names: /resume reloads the saved conversation in the new agent.

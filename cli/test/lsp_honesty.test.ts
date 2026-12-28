@@ -180,3 +180,21 @@ test("shutdownAll during a server start leaves no server running", async () => {
     delete process.env.FAKE_PIDFILE;
   }
 });
+
+test("invalid severities are errors before sorting and truncating", async () => {
+  const { open, publish, diag } = await import("./helpers/lsp_scripted.js");
+  const items = [
+    ...Array.from({ length: 60 }, () => diag(4, "hint")),
+    diag(undefined, "missing"), diag(3.5, "fraction"), diag("4" as any, "string"), diag(2, "warning"),
+  ];
+  const s = open({ on: { "textDocument/didOpen": [publish(items)] } }, { "a.ts": "x" });
+  try {
+    const result = await s.mgr.diagnostics("a.ts", 3000);
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    for (const name of ["missing", "fraction", "string"]) {
+      assert.equal(result.diagnostics.find(d => d.message === name)?.severity, "error");
+    }
+    assert.equal(result.diagnostics.find(d => d.message === "warning")?.severity, "warning");
+  } finally { await s.close(); }
+});

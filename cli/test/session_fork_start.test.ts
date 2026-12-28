@@ -20,7 +20,7 @@ import type { ChatMessage } from "../src/types.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { routeSlash } from "../src/slash/router.js";
 import type { SlashHost, SlashReply } from "../src/slash/catalog.js";
-import { forkStartError, startFork } from "../src/core/fork_start.js";
+import { forkStartError, forkStartNotice, startFork } from "../src/core/fork_start.js";
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/index.js");
 const skip = fs.existsSync(CLI) ? false : "cli/dist is not built";
@@ -87,6 +87,19 @@ describe("startFork", () => {
     assert.equal(s.loadSession(r.id)!.messages.length, r.atMessage);
     assert.equal(s.loadSession(r.id)!.forkedFrom?.sessionId, "src");
     assert.equal(digest(s, "src"), before);
+  });
+  test("reports the requested point and says so when the cut moved back", () => {
+    const s = mk("moved");
+    const call = { role: "assistant", content: "", tool_calls: [{ id: "x", type: "function", function: { name: "read_file", arguments: "{}" } }] } as ChatMessage;
+    const u = (c: string) => ({ role: "user", content: c }) as ChatMessage;
+    seed(s, "src2", { messages: [u("q"), call, u("later"), u("again")] });
+    const moved = startFork(s, { forkSession: "src2", forkAt: "3" });
+    assert.equal(moved.atMessage, 1);
+    assert.equal(moved.requested, 3);
+    assert.match(forkStartNotice(moved), /at message 1\b.*moved back from message 3 to 1/);
+    const whole = startFork(s, { forkSession: "src2" });
+    assert.equal(whole.atMessage, 4);
+    assert.doesNotMatch(forkStartNotice(whole), /moved back/);
   });
   test("an unknown source is a clear error and creates nothing", () => {
     const s = mk("unknown");

@@ -65,8 +65,8 @@ test("kill the client CLI: the job continues and completes, in its own process t
     try {
       const operation = loadJobOperation(ended)!;
       assert.deepEqual(operation.origin, { kind: "job", jobId: id, unattended: true });
-      // An in-process wait of the operation can never outlive the job (the default would be twelve hours).
-      assert.ok(operation.policy.maxWaitMs <= 120 * 60_000, String(operation.policy.maxWaitMs));
+      assert.equal(operation.policy.maxWaitMs, undefined);
+      assert.equal(ended.deadlineAt, undefined);
     } finally {
       delete process.env.NEXUS_STATE_DIR;
     }

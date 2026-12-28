@@ -53,5 +53,15 @@
     "schema_version": 4,
     "schemaSha256": "6c03156cf486984ba67af5a72cdfc2ba0e94b06bc6d9bc59a0811b9fcad968d8",
     "note": "ACP v4 verification receipts accept both historical verify-result schema v3 documents and current v4 documents, preserving earlier receipts while adding the Seatbelt engine."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "da83e7c4b6b5fa9e6cf9dc9a4a34676142408a8a32bd0132ad545543c319c236",
+    "note": "Clarify turn receipt keys and the latest-turn alias for shared validation receipts. Description-only update; the wire contract and schema version remain unchanged."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "29a724219d4429e45444534e17287f4e7b8fb7b21b3a0574f7bf2d0cd952b8ec",
+    "note": "Add the optional composite proof to verification receipts. The field is additive and existing meanings are unchanged, so schema_version stays 4."
   }
 ]

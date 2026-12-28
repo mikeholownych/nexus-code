@@ -59,6 +59,9 @@ function openGuardFile(guardPath: string, label: string): number {
  * critical section. Never unlink or replace a guard: process exit releases the
  * lock in the kernel.
  */
+/** Longest pause between two attempts on a held guard. */
+const MAX_BACKOFF_MS = 8;
+
 export function acquireFileGuard(guardPath: string, options: FileGuardOptions = {}): FileGuard | null {
   const label = options.label ?? "File guard";
   const waitMs = options.waitMs ?? 0;
@@ -68,7 +71,9 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
   const flags = options.mode === "shared" ? "shnb" : "exnb";
   const deadline = Date.now() + waitMs;
   try {
-    while (true) {
+    // Holders cycle the lock faster than any fixed slow poll can observe (#1637): start short, stay short, and
+    // jitter so that waiters do not fall into step with a holder.
+    for (let backoffMs = 1; ; backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)) {
       try {
         lock(fd, flags);
         validateGuardIdentity(guardPath, fd, label);
@@ -80,7 +85,7 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) { fs.closeSync(fd); return null; }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining));
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(backoffMs * (0.5 + Math.random() / 2), remaining));
       }
     }
   } catch (error) {
@@ -91,6 +96,16 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
 
 export function releaseFileGuard(guard: FileGuard | null): void {
   if (!guard || released.has(guard)) return;
+  // A failed close may already have released the descriptor. Never close it twice.
   released.add(guard);
-  try { fs.closeSync(guard.fd); } catch {}
+  fs.closeSync(guard.fd);
+}
+
+export function releaseFileGuards(guards: Iterable<FileGuard | null>): void {
+  const errors: unknown[] = [];
+  for (const guard of guards) {
+    try { releaseFileGuard(guard); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "Could not release all file guards");
 }

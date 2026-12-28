@@ -12,7 +12,7 @@ import path from "node:path";
 import { SecurityManager } from "../src/security.js";
 import { DEFAULT_JOB_BUDGETS, runnerPaths, RunnerStoreError } from "../src/core/runner_store.js";
 import {
-  ensureScheduleDir, listSchedules, MAX_MISSED_GAPS, MAX_SCHEDULES, newScheduleState, parseScheduleRecord, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_RECEIPTS,
+  ensureScheduleDir, listSchedules, SCHEDULE_FILE_VERSION, MAX_MISSED_GAPS, MAX_SCHEDULES, newScheduleState, parseScheduleRecord, pruneMissedReceipts, readSchedule, sameScheduleInstance, scheduleSiblingKey, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_RECEIPTS,
   type ScheduleRecord,
 } from "../src/core/schedule_store.js";
 
@@ -27,7 +27,7 @@ function world() {
 
 function record(id = "nightly", overrides: Partial<ScheduleRecord> = {}): ScheduleRecord {
   return {
-    format: "nexus-schedule", version: 1, id, createdAt: "2026-11-24T00:00:00.000Z", enabled: true, workspace: "/work/repo",
+    format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id, createdAt: "2026-11-24T00:00:00.000Z", enabled: true, workspace: "/work/repo",
     trigger: { kind: "cron", expr: "0 3 * * 1-5" }, task: { prompt: "look at the failing test" }, policy: "read-only", verifier: null, deliverables: [], provider: {},
     budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: null, onMissed: "run-once", state: newScheduleState("2026-11-25T03:00:00.000Z"), ...overrides,
   };
@@ -66,7 +66,7 @@ test("a record the reader does not recognise is refused, one field at a time", (
     ["policy full-access", mutate((r) => { r.policy = "full-access"; }), /policy must be one of read-only, worktree-write/],
     ["policy auto", mutate((r) => { r.policy = "auto"; }), /policy must be one of/],
     ["another format", mutate((r) => { r.format = "nexus-job"; }), /format must be nexus-schedule/],
-    ["another version", mutate((r) => { r.version = 2; }), /unsupported version 2/],
+    ["another version", mutate((r) => { r.version = 4; }), /unsupported version 4/],
     ["a relative workspace", mutate((r) => { r.workspace = "repo"; }), /absolute, normalized/],
     ["a workspace that climbs out", mutate((r) => { r.workspace = "/work/../etc"; }), /absolute, normalized/],
     ["a non-boolean enabled", mutate((r) => { r.enabled = "yes"; }), /enabled must be true or false/],
@@ -227,4 +227,37 @@ test("the agent's file tools refuse every schedule path, absolute or relative, e
     assert.equal(security.isPathProtected(path.join(w.root, "docs", "schedules", "notes.md")).protected, false);
     assert.equal(security.isPathProtected(path.join(w.root, "nexus-schedule-notes.md")).protected, false);
   } finally { w.cleanup(); }
+});
+
+// DR45 review: a schedule has a durable identity that no clock decides.
+test("the instance id is optional, strict, and what tells a replaced schedule from the one that was read", () => {
+  const w = world();
+  try {
+    const first = record("nightly", { instanceId: "a".repeat(16) });
+    assert.deepEqual(parseScheduleRecord(raw(first)), first);
+    assert.deepEqual(parseScheduleRecord(raw(record())), record(), "a record from before instance ids still reads");
+    for (const bad of ["", "A".repeat(16), "a".repeat(15), "a".repeat(17), 7]) assert.throws(() => parseScheduleRecord({ ...raw(first), instanceId: bad }), RunnerStoreError, JSON.stringify(bad));
+
+    writeSchedule(w.paths, first);
+    assert.equal(sameScheduleInstance(w.paths, first), true);
+    writeSchedule(w.paths, record("nightly", { instanceId: "b".repeat(16), createdAt: first.createdAt }));
+    assert.equal(sameScheduleInstance(w.paths, first), false, "replaced with the very same creation time");
+    fs.rmSync(w.paths.record("nightly"));
+    assert.equal(sameScheduleInstance(w.paths, first), false, "removed");
+
+    const job = (instanceId?: string) => ({ workspace: "/work/repo", origin: { kind: "schedule" as const, scheduleId: "nightly", dueAt: "2026-11-25T03:00:00.000Z", ...(instanceId ? { instanceId } : {}) } });
+    assert.equal(scheduleSiblingKey(job("a".repeat(16)), first), scheduleSiblingKey(job("a".repeat(16)), first));
+    assert.notEqual(scheduleSiblingKey(job("b".repeat(16)), first), scheduleSiblingKey(job("a".repeat(16)), first));
+    assert.notEqual(scheduleSiblingKey(job(), first), scheduleSiblingKey(job("a".repeat(16)), first), "a job without an instance is an earlier schedule's");
+    assert.equal(scheduleSiblingKey(job(), record()), scheduleSiblingKey(job(), record()), "records and jobs from before instance ids share one");
+  } finally { w.cleanup(); }
+});
+
+
+test("latest pointers preserve attempt identity and read older pointers", async () => {
+  const { parseSchedulePointer } = await import("../src/core/schedule_store.js");
+  const pointer = { format: "nexus-schedule-latest", version: 2, scheduleId: "nightly", jobId: "job-012345abcdef", receipt: "/tmp/receipt.json", outcome: "BLOCKED", integrationBranch: null, at: "2026-11-24T00:00:00.000Z" };
+  assert.deepEqual(parseSchedulePointer(pointer), { ...pointer, version: SCHEDULE_FILE_VERSION });
+  assert.equal(parseSchedulePointer({ ...pointer, attempts: 2 }).attempts, 2);
+  assert.throws(() => parseSchedulePointer({ ...pointer, attempts: -1 }), /pointer\.attempts must be an integer from 0 to 64\./);
 });

@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { delegateProfile } from "./specialist_profiles.js";
+import { activeDelegate } from "./delegation_preflight.js";
 import { ToolCall } from "../types.js";
 import { type ExecutionReceipt } from "./spine.js";
 import { admitToolCall, afterToolCall, confirmToolCall, decideToolCall, executeToolCall, parseToolArguments } from "./tool_pipeline.js";
@@ -10,6 +12,22 @@ function toolPresentation(tool: string, args: Record<string, unknown>) {
     return { profile, subject: profile };
   }
   return { subject: String(args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? "").replace(/\s+/g, " ").slice(0, 120) };
+}
+
+/** One id for this spawn. The handler reads the same slot; it does not mint another. */
+function delegateChildId(slot: { childId?: string } | undefined): string | undefined {
+  if (slot) slot.childId ??= randomUUID();
+  return slot?.childId;
+}
+
+/** The receipt of an edit that waits until the model has read the rules for the file. */
+function heldReceipt(agent: { currentTaskId: string; config: { dryRun?: boolean } }, call: ToolCall, actor: "agent" | "subagent", toolName: string, error: string): ExecutionReceipt {
+  return {
+    invocationId: call.id, taskId: agent.currentTaskId, actor, toolName,
+    executionDomain: actor === "subagent" ? "subagent" : "agent", capabilityId: toolName, targetResources: [],
+    status: "BLOCKED", success: false, output: "", error,
+    durationMs: 0, candidateMutated: false, simulated: Boolean(agent.config.dryRun), timestamp: new Date().toISOString(),
+  };
 }
 
 async function denyByPermissionHook(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>): Promise<ExecutionReceipt | undefined> {
@@ -72,10 +90,16 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
     return receipt;
   };
 
+  const heldForRules = this.editHeldForRules(toolName, args);
+  if (heldForRules) return { receipt: recordReceipt(heldReceipt(this, call, actor, toolName, heldForRules)), shouldExit: false };
+
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;
+  const delegate = activeDelegate.get(this);
+  if (toolName === "spawn_subagent" && delegate) delegate.dispatch = dispatch;
   const { subject, ...metadata } = toolPresentation(toolName, args);
-  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata });
+  const childId = toolName === "spawn_subagent" ? delegateChildId(delegate) : undefined;
+  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata, ...(childId ? { child_id: childId } : {}) });
   this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });
 
   const decision = decideToolCall.call(this, {

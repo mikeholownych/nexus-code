@@ -260,12 +260,21 @@ export class LocalTraceRecorder {
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
           }
-          const fd = fs.openSync(this.filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+          const fd = fs.openSync(this.filePath, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
           try {
             const stat = fs.fstatSync(fd);
             if (!stat.isFile() || stat.nlink !== 1) return false;
             fs.fchmodSync(fd, 0o600);
-            fs.writeSync(fd, `${record}\n`, undefined, "utf8");
+            // A failed earlier export can leave a torn fragment: separate it so this span stays a readable line.
+            const size = stat.size;
+            const last = Buffer.alloc(1);
+            const separator = size > 0 && fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a ? "\n" : "";
+            const line = Buffer.from(`${separator}${record}\n`, "utf8");
+            for (let offset = 0; offset < line.byteLength;) {
+              const written = fs.writeSync(fd, line, offset, line.byteLength - offset, null);
+              if (written <= 0) return false;
+              offset += written;
+            }
           } finally {
             fs.closeSync(fd);
           }

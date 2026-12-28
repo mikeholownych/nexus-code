@@ -185,6 +185,8 @@ test("ACP verification uses operator settings, pins its base, names what it cove
     send({ jsonrpc: "2.0", id: 6, method: "_nexus/receipt/get", params: { sessionId: "session_20261123_010098_abcdefgh", receiptId: summary.receipt_id } });
     const crossSession = await until(output, (items) => items.some((item) => item.id === 6 && item.error));
     assert.equal(crossSession.find((item) => item.id === 6).error.code, -32602);
+    // A later turn can alias the same validation receipt. Explicit verification lookup must still win.
+    server["receiptAliases"].set(summary.receipt_id, "turn:missing:later");
     send({ jsonrpc: "2.0", id: 7, method: "_nexus/receipt/get", params: { sessionId, receiptId: summary.receipt_id } });
     const explicitReceipt = await until(output, (items) => items.some((item) => item.id === 7 && item.result?.receipt_id));
     const receipt = explicitReceipt.find((item) => item.id === 7).result;
@@ -438,4 +440,40 @@ test("concurrent session creation cannot exceed the per-connection session limit
   } finally {
     await server.close();
   }
+});
+
+test("close waits for opening sessions and shares cleanup even when startup fails", async () => {
+  const repo = makeRepo();
+  try {
+    for (const fail of [false, true]) {
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      let leases = 0, shutdowns = 0;
+      const server = new AcpStdioServer({
+        config: { workspace: repo, model: "m" } as any, version: "test", write() {},
+        acquireSessionLease: () => { leases++; return { release() { leases--; } }; },
+        createSidecar: (_config, _resume, write) => ({
+          start() {
+            if (fail) throw new Error("startup failed");
+            write(encodeEvent({ type: "session.state", session: "s", busy: false } as any));
+          },
+          async handleLine(line) { if (JSON.parse(line).type === "shutdown") { shutdowns++; await gate; } },
+        }),
+      });
+      const send = (m: object) => server.push(Buffer.from(encodeMessage(m)));
+      send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "test", version: "1" }, clientCapabilities: {} } });
+      send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: repo, mcpServers: [] } });
+      const closing = server.close();
+      assert.equal(server.close(), closing);
+      let done = false;
+      void closing.then(() => { done = true; });
+      await new Promise(r => setImmediate(r));
+      assert.equal(done, false);
+      assert.equal(shutdowns, 1);
+      release();
+      await closing;
+      assert.equal(leases, 0);
+      assert.equal(shutdowns, 1);
+    }
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });

@@ -176,3 +176,88 @@ test("commitChanges removes pre-staged .nexus entries from the commit without de
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+for (const [owned, siblings] of [
+  ["[id].tsx", ["i.tsx", "d.tsx"]],
+  ["-leading space.txt", ["other.txt"]],
+  ...process.platform === "win32" ? [] : [["a*.txt", ["also.txt"]], ["a?.txt", ["ab.txt"]]],
+] as [string, string[]][]) {
+  test(`DR10 only stages the literal filename ${owned}`, t => {
+    const repo = makeRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    for (const file of [owned, ...siblings]) fs.writeFileSync(path.join(repo, file), "base");
+    git("add", "-A");
+    git("commit", "-qm", "fixture");
+    const before = git("ls-files", "--stage", "-z", "--", ...siblings);
+    for (const file of [owned, ...siblings]) fs.writeFileSync(path.join(repo, file), "changed");
+    const result = commitChanges(repo, "literal", { paths: [owned] });
+    assert.ok(result.success, result.error);
+    assert.equal(git("show", "HEAD:" + owned), "changed");
+    assert.equal(git("ls-files", "--stage", "-z", "--", ...siblings), before);
+    for (const sibling of siblings) {
+      assert.equal(git("show", "HEAD:" + sibling), "base");
+      assert.equal(fs.readFileSync(path.join(repo, sibling), "utf8"), "changed");
+    }
+  });
+}
+
+for (const [prefix, name] of [["", "café.txt"], ["dir/", "file"], ["dir/", " leading"], ...process.platform === "win32" ? [] : [["", "line\nbreak "]]]) {
+  test(`DR10 staged names use exact repository coordinates for ${JSON.stringify(prefix + name)}`, t => {
+    const repo = makeRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const cwd = path.join(repo, prefix);
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(cwd, name), "owned");
+    execFileSync("git", ["add", "--", name], { cwd });
+    const result = commitChanges(cwd, "staged", { paths: [name] });
+    assert.ok(result.success, result.error);
+    assert.equal(execFileSync("git", ["show", "HEAD:" + prefix + name], { cwd: repo, encoding: "utf8" }), "owned");
+  });
+}
+
+test("DR10 rejects a staged namesake outside the workspace", t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const cwd = path.join(repo, "dir");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, "base.txt"), "owned");
+  fs.writeFileSync(path.join(repo, "base.txt"), "outside");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  git("add", "base.txt");
+  const before = git("ls-files", "--stage");
+  const head = git("rev-parse", "HEAD");
+  const result = commitChanges(cwd, "refuse", { paths: ["base.txt"] });
+  assert.equal(result.code, "CONFLICT_UNOWNED_STAGED");
+  assert.equal(git("ls-files", "--stage"), before);
+  assert.equal(git("rev-parse", "HEAD"), head);
+  assert.equal(fs.readFileSync(path.join(cwd, "base.txt"), "utf8"), "owned");
+});
+
+test("DR10 refuses when Git cannot enumerate staged files", { skip: process.platform === "win32" }, t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const bin = path.join(repo, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(repo, "base.txt"), "changed");
+  const original = process.env.PATH!;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const before = git("ls-files", "--stage");
+  const head = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+case " $* " in *" diff --cached "*) exit 73;; esac
+PATH="$DR10_PATH" exec git "$@"
+`, { mode: 0o755 });
+  process.env.DR10_PATH = original;
+  process.env.PATH = bin + path.delimiter + original;
+  try {
+    const result = commitChanges(repo, "refuse", { paths: ["base.txt"] });
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /staged/i);
+    assert.equal(git("ls-files", "--stage"), before);
+    assert.equal(git("rev-parse", "HEAD"), head);
+  } finally {
+    process.env.PATH = original;
+    delete process.env.DR10_PATH;
+  }
+});

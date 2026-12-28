@@ -1,15 +1,17 @@
+import { captureChildMemory, withChildMemory, type ChildMemorySnapshot, parseDistillation, queueChildFindings, assertChildMemoryCurrent } from "./child_memory.js";
 import { eligibleDiff } from "./delegation_preflight.js";
 import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AutonomousAgent } from "../agent.js";
 import { LocalLlmClient, mayBindCredential } from "../client.js";
 import { providerDefinition } from "../providers.js";
 import { providerApiKey } from "../credentials.js";
 import type { ChatMessage, HarnessConfig } from "../types.js";
-import type { TaskRecoveryResult } from "./state.js";
+import { WorkspacePath } from "./workspace_path.js";
+import { DurableStateManager, isUnresolvedOperation, type DurableTaskState, type InFlightOperationRecord, type TaskRecoveryResult } from "./state.js";
 import { unitBaseTask, type OperationMessage, type QualityChangeBinding, type QualityReviewerRole, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { messagesBlock } from "./operation_messages.js";
 import { boundedRedactedInput, debuggerInputs, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
@@ -18,6 +20,7 @@ import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, 
 import { applyProviderCatalog, ResourceRegistry, type ResourceConditionRecord, type ResourceDescriptor } from "./resources.js";
 import { turnSucceeded, type InferenceFailure, type TurnResult } from "./turn.js";
 import type { InputContext, UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
+import { refreshChildGate } from "./child_detail_gate.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
@@ -35,6 +38,28 @@ import {
 /** Roles whose result is an independent review verdict rather than an artifact. */
 export function isReviewRole(role: AgentRole | undefined): boolean {
   return role === "reviewer" || role === "acceptance_reviewer";
+}
+
+function operatorDecisionCoversUnresolved(
+  unit: WorkUnit,
+  ctx: UnitRunContext,
+  state: DurableTaskState | undefined,
+  op: InFlightOperationRecord,
+): boolean {
+  const decision = ctx.operatorDecision;
+  if (decision?.restart) return true;
+  if (decision && /^continue after inspection$/i.test(decision.label)) return true;
+  if (state?.decisionHistory?.some((entry) =>
+    entry.invocationId === op.invocationId
+    && (op.seq === undefined || entry.seq === op.seq)
+    && (entry.type === "continue" || entry.type === "retry_authorized"))) return true;
+  const startedAt = Date.parse(op.startedAt);
+  return Boolean(unit.decisions?.some((entry) => {
+    if (entry.action.kind !== "retry") return false;
+    const at = Date.parse(entry.at);
+    if (Number.isFinite(at) && Number.isFinite(startedAt) && at < startedAt) return false;
+    return Boolean(entry.action.restart) || /continue after inspection/i.test(entry.label);
+  }));
 }
 
 /**
@@ -248,6 +273,23 @@ function unsubmittedMessages(history: ChatMessage[], messages?: OperationMessage
   return messages.filter((message) => !prompts.some((prompt) => promptCarriesMessage(prompt, message)));
 }
 
+/** Where a specialist reports memory findings: beside, never instead of, the fields its contract requires. */
+const MEMORY_FINDINGS_FIELD = "memory_findings";
+
+/** Separates the optional findings from a specialist's result object. Anything unreadable is left for the contract check to reject. */
+function splitSpecialistFindings(raw: string | undefined): { summary?: string; memoryFindings?: string } {
+  if (!raw) return { summary: raw };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = extractQualityReviewerJsonObject(raw);
+  } catch {
+    return { summary: raw };
+  }
+  if (!(MEMORY_FINDINGS_FIELD in parsed)) return { summary: raw };
+  const { [MEMORY_FINDINGS_FIELD]: findings, ...result } = parsed;
+  return { summary: JSON.stringify(result), memoryFindings: JSON.stringify(findings) };
+}
+
 /**
  * Runs a work unit as one truthful agent turn pinned to the chosen resource. The unit's conversation is its own
  * durable task, so a parked or rerouted unit resumes from its history (tools already run are not repeated) on
@@ -265,6 +307,29 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       ...(verificationCommands ? { verificationCommands } : {}),
       sandbox: this.opts.baseConfig.sandbox,
     };
+  }
+
+  private taskStateForUnresolvedGate(taskId: string): DurableTaskState | undefined {
+    try {
+      const workspace = this.opts.baseConfig.workspace ?? process.cwd();
+      const identity = WorkspacePath.fromSelectedWorkspace(path.resolve(workspace));
+      const manager = new DurableStateManager({ workspacePaths: [identity] });
+      if (!manager.hasTaskState(taskId)) return undefined;
+      return manager.loadTaskState(taskId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Whether the persisted durable task still holds an unresolved side-effect operation. */
+  taskHasUnresolvedOperation(taskId: string): boolean {
+    return isUnresolvedOperation(this.taskStateForUnresolvedGate(taskId)?.currentOperation);
+  }
+
+  taskUnresolvedOperationDetails(taskId: string): { toolName?: string; completedAt?: string } | undefined {
+    const op = this.taskStateForUnresolvedGate(taskId)?.currentOperation;
+    if (!isUnresolvedOperation(op)) return undefined;
+    return { ...(op.toolName ? { toolName: op.toolName } : {}), ...(op.completedAt ? { completedAt: op.completedAt } : {}) };
   }
 
   configFor(resource: ResourceDescriptor, unit?: WorkUnit, workspace?: string): HarnessConfig {
@@ -581,6 +646,32 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const { inputs: effectiveInputs, why: inputWhy } = ctx.preparedInputs ? { inputs: ctx.preparedInputs, why: {} } : this.collectSpecialistInputs(unit, ctx, config.workspace, config.authoritativeVerifierCommand?.trim() || undefined);
       const inputFailure = this.specialistInputFailure(unit, effectiveInputs, inputWhy);
       if (inputFailure) return inputFailure;
+      if (ctx.onDelegateDetail && unit.role) {
+        const detail = ctx.onDelegateDetail;
+        const gate = () => refreshChildGate(config.workspace, detail);
+        gate();
+        detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: inputWhy, inputs: effectiveInputs ?? {} }), null, 2));
+        let lastRules: string | undefined;
+        const rules = () => {
+          const sources = agent.getSystemPromptContextSources?.();
+          if (!sources) return;
+          const text = sources.filter(s => s.sourceType === "project_rules")
+            .map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included";
+          if (text !== lastRules) { lastRules = text; detail("rules", text); }
+        };
+        agent.addObserver?.({
+          onActivity: e => { rules(); detail("progress", `${e.phase} · step ${e.step}`); },
+          onToolStart: e => {
+            rules();
+            const subject = e.args.path ?? e.args.file_path;
+            detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
+          },
+          onToolEnd: e => {
+            detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
+            gate();
+          },
+        });
+      }
       // Prompts render the effective inputs (collected, then the caller's); the stored unit keeps only the caller's.
       const promptUnit: WorkUnit = effectiveInputs === unit.inputs ? unit : { ...unit, inputs: effectiveInputs };
       if (unit.agentTaskId) {
@@ -596,18 +687,39 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }
-        // A general retry (for example, after the step limit) does not acknowledge a side effect whose result is
-        // unknown. Only the interruption-specific choice or an authorized restart may move past this decision.
-        if (recovered?.interrupted && ctx.operatorDecision?.label !== "continue after inspection" && !ctx.operatorDecision?.restart) {
-          const op = recovered.interruptedOperation;
-          const what = op?.completedAt ? "finished, but its result was not saved before the process stopped" : "was in flight when the process stopped";
+        // A persisted unresolved operation gates every resume, including one after recovery already wrote
+        // status "interrupted" in an earlier crashed process. Only a matching operator decision may move past it.
+        const stateManager = agent.getStateManager?.();
+        const persistedOp = recovered?.state?.currentOperation ?? (stateManager?.hasTaskState?.(unit.agentTaskId)
+          ? stateManager.loadTaskState(unit.agentTaskId).currentOperation
+          : null);
+        const unresolvedOp = isUnresolvedOperation(persistedOp) ? persistedOp : undefined;
+        if (unresolvedOp && !operatorDecisionCoversUnresolved(unit, ctx, recovered?.state, unresolvedOp)) {
+          const what = unresolvedOp.completedAt
+            ? "finished, but its result was not saved before the process stopped"
+            : "was in flight when the process stopped";
           return {
             kind: "failed",
             cause: "INTERRUPTED",
-            reason: `tool ${op?.toolName ?? "?"} ${what}`,
-            question: `${unit.title}: tool '${op?.toolName ?? "?"}' may have partially run before Nexus stopped. Inspect and continue, or stop?`,
+            reason: `tool ${unresolvedOp.toolName || "?"} ${what}`,
+            question: `${unit.title}: tool '${unresolvedOp.toolName || "?"}' may have partially run before Nexus stopped. Inspect and continue, or stop?`,
             options: [{ label: "continue after inspection", action: { kind: "retry" } }],
           };
+        }
+        if (unresolvedOp && ctx.operatorDecision && recovered?.state && stateManager?.recordOperationDecision && !recovered.state.decisionHistory?.some((entry) =>
+          entry.invocationId === unresolvedOp.invocationId && (entry.type === "continue" || entry.type === "retry_authorized"))) {
+          try {
+            stateManager.recordOperationDecision(unit.agentTaskId, {
+              decisionId: `decision-${randomUUID()}`,
+              type: "continue",
+              actor: "operator",
+              reason: ctx.operatorDecision.note || `Operator chose ${ctx.operatorDecision.label}.`,
+              invocationId: unresolvedOp.invocationId,
+              seq: unresolvedOp.seq ?? 0,
+              toolName: unresolvedOp.toolName,
+              ...(unresolvedOp.argsHash ? { argsHash: unresolvedOp.argsHash } : {}),
+            });
+          } catch {}
         }
         // Only a record that tracks obligations can show that nothing happened; without one, earlier work is unknown.
         const notStarted =
@@ -683,14 +795,27 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const tddEnabled = this.opts.tdd === true || this.opts.baseConfig.tdd === true || process.env.NEXUS_TDD === "1";
       const tdd = tddEnabled && (unit.role === undefined || unit.role === "implementer");
       if (tdd && (ctx.operatorDecision?.restart || unusable)) this.clearTddEvidence(agent);
+      const captureMemory = (batch?: object) => captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", batch, {
+        paths: unit.authorizedScope,
+        stage: unit.role === "tester" ? "test" : unit.taskClass === "release" ? "release" : "dev",
+        tools: typeof agent.getEffectiveTools === "function" ? agent.getEffectiveTools().map(tool => tool.function.name) : [],
+      });
+      // The stored system prompt was built before the child scope existed, so it is rebuilt inside that scope.
+      const runScoped = <T>(memory: ChildMemorySnapshot, run: () => T): T =>
+        withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () => {
+          agent.refreshMemoryPromptSection?.();
+          return run();
+        });
       let redEvidence = tdd ? this.readTddEvidence(agent, unit, config.workspace) : undefined;
       let redVerifiedNow = false;
       if (tdd && !redEvidence) {
         const beforeRed = this.tddTestSnapshot(agent, config.workspace);
         const redPrompt = `${prompt}\n\n${TDD_RED_PROTOCOL}`;
-        const budgetFailure = this.contextBudgetFailure(agent, unit, redPrompt, promptUnit.inputs);
+        // RED changes the workspace the batch snapshot is bound to, so it reads its own snapshot.
+        const redMemory = captureMemory();
+        const budgetFailure = runScoped(redMemory, () => this.contextBudgetFailure(agent, unit, redPrompt, promptUnit.inputs));
         if (budgetFailure) return budgetFailure;
-        const redTurn = await agent.runTurn(redPrompt, undefined, { signal: ctx.signal, resume: isResume, tddRed: true });
+        const redTurn = await runScoped(redMemory, () => agent.runTurn(redPrompt, undefined, { signal: ctx.signal, resume: isResume, tddRed: true }));
         if (redTurn.capacity?.pendingMessageRetained !== false && redTurn.persistence?.durable !== false) {
           ctx.messagesSubmitted?.();
           this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -761,9 +886,17 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         }
       }
       const greenPrompt = tdd && redEvidence ? `${prompt}\n\n${tddGreenProtocol(redEvidence)}` : prompt;
-      const budgetFailure = this.contextBudgetFailure(agent, unit, greenPrompt, promptUnit.inputs);
+      const memory = captureMemory(ctx.memoryBatch);
+      const child = unit.id, attempt = unit.agentTaskId ?? unit.id;
+      const refs = ctx.memoryEvidenceRefs ?? [];
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\n${isSpecialistRole(unit.role) ? `Keep the required result object and add a top-level "${MEMORY_FINDINGS_FIELD}" field to it: a` : "You may return only a"} JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. ${isSpecialistRole(unit.role) ? "Use" : "Return"} [] if none.` : "";
+      const submittedPrompt = greenPrompt + instruction;
+      const budgetFailure = runScoped(memory, () => this.contextBudgetFailure(agent, unit, submittedPrompt, promptUnit.inputs));
       if (budgetFailure) return budgetFailure;
-      const turn = await agent.runTurn(greenPrompt, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) });
+      if (memory.entries.length) assertChildMemoryCurrent(memory);
+      const turn = await runScoped(memory, () =>
+        agent.runTurn(submittedPrompt, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
       if (turn.capacity?.pendingMessageRetained !== false && turn.persistence?.durable !== false) {
         ctx.messagesSubmitted?.();
         this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -787,8 +920,16 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         }
       }
       const completion = agent.getCompletionSummary();
-      const summary = completion?.summary;
+      // A specialist's findings travel inside its result object; they are taken out before its contract is checked.
+      const { summary, memoryFindings } = instruction && isSpecialistRole(unit.role)
+        ? splitSpecialistFindings(completion?.summary)
+        : { summary: completion?.summary, memoryFindings: completion?.summary };
       const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence, completion?.notes);
+      if (outcome.kind === "completed" && instruction && memoryFindings && ctx.memoryBatch && !ctx.signal?.aborted) {
+        try { queueChildFindings(ctx.memoryBatch, { snapshot: memory, findings: parseDistillation(memoryFindings, binding),
+          refs, scope: unit.authorizedScope ?? [] }); }
+        catch { /* Invalid output has no memory authority. */ }
+      }
       if (!turn.verification?.command) return outcome;
       const verification = {
         command: turn.verification.command,

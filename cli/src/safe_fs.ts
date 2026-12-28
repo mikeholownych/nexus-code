@@ -19,6 +19,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isPathStrictlyWithin } from "./path_within.js";
+import { writeFully } from "./core/durable_file.js";
 
 export class SafePathError extends Error {
   constructor(message: string) {
@@ -181,7 +182,8 @@ export function mkdirVerified(root: string, target: string): string[] {
  * Creates `file` exclusively (never through a final link or over an existing entry) with mode 0600, verifies where it
  * was created, and only then writes `content`. Returns its identity, for a verified removal later. If a parent is
  * redirected during creation, the unexpected empty file is left in place and an error is reported; cleanup by path
- * could unlink a different file if an attacker replaced the name after verification failed.
+ * could unlink a different file if an attacker replaced the name after verification failed. The content is written in
+ * full or the call fails; a failed write removes the file it created, by identity.
  */
 export function writeExclusiveVerified(root: string, file: string, content: string): Identity {
   const problem = ancestryProblem(root, file);
@@ -190,11 +192,21 @@ export function writeExclusiveVerified(root: string, file: string, content: stri
   let stat: fs.Stats;
   try {
     stat = verifyDescriptor(fd, root, file);
-    fs.writeSync(fd, content);
-  } finally {
+  } catch (err) {
     fs.closeSync(fd);
+    throw err;
   }
-  return { dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
+  const identity = { dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
+  try {
+    writeFully(fd, Buffer.from(content, "utf8"), "Could not write the complete content of the exclusively created file.");
+  } catch (err) {
+    fs.closeSync(fd);
+    // Verified at creation, so this process owns the file: remove that object, and only while it is still that object.
+    try { unlinkVerified(root, file, identity); } catch { /* left for the next prune; never removed by path alone */ }
+    throw err;
+  }
+  fs.closeSync(fd);
+  return identity;
 }
 
 /** Reads `file` only if it is a real, user-owned file at the expected place. */

@@ -37,7 +37,7 @@ describe("endpoints are persisted without credentials", () => {
       onState: () => {},
     };
     const c = new ProviderRecoveryController({ ...DEFAULT_RECOVERY_POLICY, deadlineMs: 120_000 }, fakeClock(), 1, { endpoint: RAW });
-    await assert.rejects(() => c.run("rid-0", hooks));
+    await assert.rejects(() => c.run("rid-0", hooks), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.equal(c.record?.state, "EXHAUSTED");
     assert.equal(c.record?.endpoint, CLEAN);
     assert.match(c.record?.reason ?? "", /host\.example:8443\/v1\)/);
@@ -67,7 +67,7 @@ describe("endpoints are persisted without credentials", () => {
     const client = new LocalLlmClient({ model: "m", endpoint: "http://127.0.0.1:1/v1?api_key=SECRET", fallbackEndpoints: ["http://127.0.0.1:2/v1?api_key=SECRET"], apiKey: "k" } as any, {
       diagnosticHandler: (_level, message) => diagnostics.push(message),
     });
-    await assert.rejects(() => client.listModels());
+    await assert.rejects(() => client.listModels(), /^TypeError: fetch failed/);
     noSecret(diagnostics);
     assert.ok(diagnostics.some((d) => d.includes("127.0.0.1:2/v1")), `a failover diagnostic names the backup: ${diagnostics.join(" | ")}`);
   });

@@ -11,7 +11,9 @@
 import { after } from "node:test";
 import childProcess from "node:child_process";
 import { RustCoreBridge } from "../../src/tools.js";
+import { gateProbesSettled } from "../../src/worktrunk/gate_async.js";
 import { survivors, trackResource, clearTracked } from "./leak_registry.js";
+import { signalIfAlive } from "./expected_errors.js";
 
 export { trackResource };
 
@@ -21,7 +23,7 @@ proto.spawn = function (this: childProcess.ChildProcess, ...args: unknown[]) {
   const result = originalSpawn.apply(this, args);
   const command = [String((this as any).spawnfile ?? ""), ...((this as any).spawnargs ?? []).slice(1)].join(" ").slice(0, 120);
   trackResource("child process", `pid ${this.pid} ${command}`, () => this.exitCode === null && this.signalCode === null, () => {
-    try { process.kill(-(this.pid as number), "SIGKILL"); } catch { this.kill("SIGKILL"); }
+    if (!signalIfAlive(-(this.pid as number), "SIGKILL")) this.kill("SIGKILL");
   });
   return result;
 };
@@ -43,13 +45,15 @@ export function describeSurvivors(): string[] {
 queueMicrotask(() => {
   baselineTimers = activeTimers();
   after(async () => {
+    // A gate probe ends by itself, within its own time limit, and can outlast the grace below on a loaded host.
+    await gateProbesSettled();
     let lines = describeSurvivors();
     for (let i = 0; i < 20 && lines.length; i++) {
       await new Promise((r) => setTimeout(r, 100));
       lines = describeSurvivors();
     }
     if (!lines.length) return;
-    for (const s of survivors()) await Promise.resolve(s.release()).catch(() => {});
+    for (const s of survivors()) await Promise.resolve(s.release());
     (RustCoreBridge as any).shutdownAllGlobal();
     clearTracked();
     setTimeout(() => process.stdout.write("", () => process.exit(1)), 5_000).unref();

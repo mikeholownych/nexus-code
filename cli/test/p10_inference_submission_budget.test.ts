@@ -5,7 +5,7 @@ import { AutonomousAgent } from "../src/agent.js";
 import { continuationBudget, inferenceSubmissionLimit } from "../src/config.js";
 import { ExecutionTracker, normalizeTracking } from "../src/core/execution_tracking.js";
 import { activateInferenceSubmissionAdmissionScope, admitCurrentInferenceSubmission, beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission, withInferenceSubmissionAdmissionScope } from "../src/core/inference_admission.js";
-import { DEFAULT_CONTINUATION, DEFAULT_MAX_INFERENCE_SUBMISSIONS, type HarnessConfig } from "../src/types.js";
+import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import "./helpers/leak_guard.js";
 import { startGateway, makeRepo, type Reply } from "./helpers/fixtures.js";
 
@@ -28,11 +28,11 @@ const config = (endpoint: string, workspace: string, options: Partial<HarnessCon
 
 const fileWrite = (name: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: name, content: "written" } }] });
 
-test("inference submission ceilings have finite defaults, accept overrides, and reject values above the hard maximum", () => {
+test("inference submission ceilings are opt-in, accept overrides, and reject values above the hard maximum", () => {
   const saved = process.env.NEXUS_MAX_INFERENCE_SUBMISSIONS;
   delete process.env.NEXUS_MAX_INFERENCE_SUBMISSIONS;
   try {
-    assert.equal(inferenceSubmissionLimit({}), DEFAULT_MAX_INFERENCE_SUBMISSIONS);
+    assert.equal(inferenceSubmissionLimit({}), undefined);
     assert.equal(inferenceSubmissionLimit({ maxInferenceSubmissions: "12" }), 12);
     assert.equal(continuationBudget({ maxInferenceSubmissions: "8" })?.maxInferenceSubmissions, 8);
     process.env.NEXUS_MAX_INFERENCE_SUBMISSIONS = "9";
@@ -41,7 +41,7 @@ test("inference submission ceilings have finite defaults, accept overrides, and 
     assert.throws(() => inferenceSubmissionLimit({}), /expected a positive integer/);
     assert.throws(() => inferenceSubmissionLimit({ maxInferenceSubmissions: "10001" }), /maximum is 10000/);
     assert.throws(() => inferenceSubmissionLimit({ maxInferenceSubmissions: "1.5" }), /positive integer/);
-    assert.equal(DEFAULT_CONTINUATION.maxInferenceSubmissions, DEFAULT_MAX_INFERENCE_SUBMISSIONS);
+    assert.equal(DEFAULT_CONTINUATION.maxInferenceSubmissions, undefined);
   } finally {
     if (saved !== undefined) process.env.NEXUS_MAX_INFERENCE_SUBMISSIONS = saved;
   }

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { acquireClientLease, releaseClientLease } from "./client_lease.js";
-import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
+import { acquireFileGuard, releaseFileGuards, type FileGuard } from "./file_guard.js";
 import { STATE_RESTORE_PENDING_FILE, STATE_STORE_GUARD_FILE } from "./state_store_guard.js";
 
 type RestoreStore = "state" | "config";
@@ -339,7 +339,7 @@ function ensureStoreLocks<T>(home: string, stores: Record<RestoreStore, RestoreM
       guards.push(guard);
     }
     return action();
-  } finally { for (const guard of guards.reverse()) releaseFileGuard(guard); }
+  } finally { releaseFileGuards(guards.reverse()); }
 }
 
 function writeStoreMarkers(home: string, active: ActiveRestore): void {

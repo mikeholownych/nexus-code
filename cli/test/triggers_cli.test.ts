@@ -195,11 +195,7 @@ test("approve shows everything the approval authorises, in full, before it asks"
   // Compare parsed origins (CodeQL js/incomplete-url-substring-sanitization): substring includes() is not host-safe.
   const shownOrigins = new Set(
     [...shown.matchAll(/https?:\/\/[^\s"'<>]+/gi)].flatMap((match) => {
-      try {
-        return [new URL(match[0]!).origin];
-      } catch {
-        return [];
-      }
+      return URL.canParse(match[0]!) ? [new URL(match[0]!).origin] : [];
     }),
   );
   const expectedOrigins = [new URL("https://ci.example.com").origin, new URL("https://evil.example.net").origin];
@@ -329,4 +325,18 @@ test("the docs' example file parses and every key in it is accepted", async () =
   const listed = JSON.parse((await nexusTriggers(["list", "-w", workspace, "--json"])).out);
   assert.ok(listed.triggers.length >= 1);
   assert.equal(listed.triggers[0].problem, undefined, JSON.stringify(listed));
+});
+
+test("DR213 approve and revoke report an oversized store and preserve its bytes", async () => {
+  writeTriggerFile({ version: 1, triggers: [validSpec] });
+  const file = path.join(home, ".config/nexus/trigger_trust.json");
+  const bytes = Buffer.alloc(256 * 1024 + 1, 32);
+  fs.writeFileSync(file, bytes, { mode: 0o600 });
+  for (const args of [["approve"], ["revoke", "lint-on-save"]]) {
+    const result = await nexusTriggers([...args, "-w", workspace], true);
+    assert.notEqual(result.exitCode, 0);
+    assert.match(result.out, /256 KiB/);
+    assert.doesNotMatch(result.out, /There was no approval|Approved 1 trigger/);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
 });

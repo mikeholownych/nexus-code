@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
+import { echoInput } from "./echo_input.js";
 import { envWithoutConfiguredHooks } from "./git_hook_guard.js";
 import { tryStateStoreGuard } from "./state_store_guard.js";
 import { ensurePrivateDir, writePrivateFile, fsyncDirectoryDurably } from "./durable_file.js";
@@ -35,6 +36,7 @@ export interface RetentionItem {
   sizeBytes: number;
   mtimeMs: number;
   pinned?: boolean;
+  protectionUnknown?: boolean;
   current?: boolean;
   testPollution?: boolean;
   reason?: "expired_age" | "size_cap_exceeded" | "test_pollution";
@@ -49,11 +51,25 @@ export interface RetentionPolicyOptions {
   deadline?: number;
   currentSessionId?: string;
   home?: string;
+  /** Root holding `tasks/` and `sessions/`. Defaults to `NEXUS_STATE_DIR` when no explicit `home` is given. */
+  stateDir?: string;
   workspace?: string;
+}
+
+/**
+ * The state root the task and session stores live under: an explicit `stateDir`, else `NEXUS_STATE_DIR` (which the
+ * stores honour) unless the caller named a `home`, else `<home>/.nexus`. Checkpoints, flights and the GC state stay
+ * under `<home>/.nexus`: they are located independently of the task and session stores.
+ */
+export function resolveStateRoot(options: { home?: string; stateDir?: string }): string {
+  if (options.stateDir) return options.stateDir;
+  if (!options.home && process.env.NEXUS_STATE_DIR) return process.env.NEXUS_STATE_DIR;
+  return path.join(options.home || os.homedir(), ".nexus");
 }
 
 export interface RetentionPlan {
   reclaimableItems: RetentionItem[];
+  protectionUnknownItems: RetentionItem[];
   reclaimableBytes: number;
   reclaimableCount: number;
   totalScannedBytes: number;
@@ -89,9 +105,27 @@ export interface GcState {
   };
 }
 
+/**
+ * The shapes test helpers give their throwaway directories: `fs.mkdtemp(<temp root>/<prefix>-)` appends exactly six
+ * random `[A-Za-z0-9]` characters. `nexus-app-test-` (app tests) and `nexus-test-<kind>-` (home, shards, pkg) are the
+ * current prefixes; `perm-ws-` and `perm-home-` are the legacy permission-suite ones. None can be told apart from a
+ * real project without the random tail, so a bare prefix selects nothing.
+ */
+const TEST_DIRECTORY_SHAPE = /^(?:nexus-app-test|nexus-test-[a-z]{2,12}|perm-(?:ws|home))-[A-Za-z0-9]{6}$/;
+
+/**
+ * A workspace that only a test run creates: exactly one generated directory (see above) directly under the temp root
+ * (`/tmp` or this process's `os.tmpdir()`). The match is on the literal, already-normal absolute path: a trailing slash,
+ * a nested path, `.`/`..` segments, a different case or a relative path is not a test record. Selection is opt-in
+ * (`gc --only-test-pollution`) and still skips pinned and current records.
+ */
 export function isTestPollutionPath(wsPath?: string): boolean {
-  if (!wsPath) return false;
-  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-/.test(wsPath);
+  if (typeof wsPath !== "string" || !path.posix.isAbsolute(wsPath)) return false;
+  const base = path.posix.basename(wsPath);
+  const parent = path.posix.dirname(wsPath);
+  if (wsPath !== `${parent === "/" ? "" : parent}/${base}`) return false;
+  const roots = new Set(["/tmp", os.tmpdir().replace(/\/+$/, "")]);
+  return roots.has(parent) && TEST_DIRECTORY_SHAPE.test(base);
 }
 
 function safeStat(p: string): fs.Stats | null {
@@ -128,6 +162,14 @@ function computeDirSize(dir: string, deadline?: number): number {
   return size;
 }
 
+function isCompanionJsonName(name: string): boolean {
+  return (
+    name.endsWith(".diff-ledger.json")
+    || name.endsWith(".review-snapshot.json")
+    || name.endsWith(".review-ledger.json")
+  );
+}
+
 /** Index companion files once; scanning all names for every task would be quadratic. */
 function recordCompanions(directory: string, names: string[], deadline?: number): {
   records: Map<string, { files: string[]; bytes: number; mtimeMs: number }>;
@@ -137,17 +179,26 @@ function recordCompanions(directory: string, names: string[], deadline?: number)
   for (const name of names) {
     if (deadline && Date.now() >= deadline) return { records, timedOut: true };
     let identity: string | undefined;
+    let directoryCompanion = false;
     if (name.endsWith(".messages.jsonl")) identity = name.slice(0, -".messages.jsonl".length);
     else if (name.endsWith(".history.jsonl")) identity = name.slice(0, -".history.jsonl".length);
-    else identity = /^(.+)\.json\.pre-migration-v(?:0|[1-9]\d*)$/.exec(name)?.[1];
+    else if (name.endsWith(".approvals.jsonl")) identity = name.slice(0, -".approvals.jsonl".length);
+    else if (name.endsWith(".diff-ledger.json")) identity = name.slice(0, -".diff-ledger.json".length);
+    else if (name.endsWith(".review-snapshot.json")) identity = name.slice(0, -".review-snapshot.json".length);
+    else if (name.endsWith(".review-ledger.json")) identity = name.slice(0, -".review-ledger.json".length);
+    else if (name.endsWith(".diffs")) {
+      identity = name.slice(0, -".diffs".length);
+      directoryCompanion = true;
+    } else identity = /^(.+)\.json\.pre-migration-v(?:0|[1-9]\d*)$/.exec(name)?.[1];
     if (!identity) continue;
     const file = path.join(directory, name);
     try {
       const stat = fs.lstatSync(file);
-      if (!stat.isFile()) continue;
+      // A per-operation diff directory is a companion; a link of that name is never followed or collected.
+      if (directoryCompanion ? !stat.isDirectory() : !stat.isFile()) continue;
       const record = records.get(identity) ?? { files: [], bytes: 0, mtimeMs: 0 };
       record.files.push(file);
-      record.bytes += stat.size;
+      record.bytes += directoryCompanion ? computeDirSize(file, deadline) : stat.size;
       record.mtimeMs = Math.max(record.mtimeMs, stat.mtimeMs);
       records.set(identity, record);
     } catch { /* A concurrently removed companion is already absent. */ }
@@ -158,12 +209,12 @@ function recordCompanions(directory: string, names: string[], deadline?: number)
 /** Retain/account for failed first publications and interrupted cleanup without inventing an age grace. */
 function orphanCompanions(
   directory: string, names: string[], records: Map<string, { files: string[]; bytes: number; mtimeMs: number }>,
-  kind: "task" | "session", currentSessionId?: string, deadline?: number,
+  kind: "task" | "session", currentSessionId?: string, deadline?: number, liveIds: ReadonlySet<string> = new Set(),
 ): { items: RetentionItem[]; timedOut: boolean } {
   const present = new Set(names), items: RetentionItem[] = [];
   for (const [id, record] of records) {
     if (deadline && Date.now() >= deadline) return { items, timedOut: true };
-    if (present.has(`${id}.json`) || !/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") continue;
+    if (present.has(`${id}.json`) || liveIds.has(id) || !/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") continue;
     const primaryFile = record.files[0];
     items.push({ kind, id, primaryFile, primaryIdentity: fileIdentity(primaryFile) ?? undefined,
       recordFile: path.join(directory, `${id}.json`), orphan: true,
@@ -176,6 +227,7 @@ function orphanCompanions(
 interface EnvelopeMetadata {
   workspace?: string;
   pinned: boolean;
+  protectionKnown: boolean;
   sessionId?: string;
   taskId?: string;
   id?: string;
@@ -192,14 +244,14 @@ function readEnvelopeMetadata(
   deadline?: number
 ): { metadata: EnvelopeMetadata; timedOut: boolean } {
   if (deadline && Date.now() >= deadline) {
-    return { metadata: { pinned: false }, timedOut: true };
+    return { metadata: { pinned: true, protectionKnown: false }, timedOut: true };
   }
 
   // Bounded streaming scanner for large legacy/unmigrated files.
   // Avoids buffering multi-megabyte inline messages or allocating memory proportional to file size.
   let fd: number | undefined;
   let timedOut = false;
-  const result: EnvelopeMetadata = { pinned: false };
+  const result: EnvelopeMetadata = { pinned: false, protectionKnown: false };
   const buf = Buffer.alloc(MAX_SCAN_CHUNK_BYTES);
   let unknownMetadata = false;
 
@@ -219,9 +271,11 @@ function readEnvelopeMetadata(
       }
       if (size <= MAX_DIRECT_ENVELOPE_READ_BYTES) {
         const parsed = JSON.parse(small.subarray(0, size).toString("utf8"));
+        const pinKnown = true;
         return { metadata: {
           workspace: typeof parsed.workspacePath === "string" ? parsed.workspacePath : (typeof parsed.workspace === "string" ? parsed.workspace : undefined),
           pinned: Boolean(parsed.pinned),
+          protectionKnown: pinKnown,
           sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
           taskId: typeof parsed.taskId === "string" ? parsed.taskId : undefined,
           id: typeof parsed.id === "string" ? parsed.id : undefined,
@@ -230,6 +284,7 @@ function readEnvelopeMetadata(
       // Positional reads leave fd at offset zero for the streaming fallback.
     }
     let depth = 0;
+    let rootClosed = false;
     let inString = false;
     let escaped = false;
     let key = "";
@@ -252,8 +307,10 @@ function readEnvelopeMetadata(
     };
     const finishPinnedScalar = () => {
       if (!scalar) return;
-      try { result.pinned = Boolean(JSON.parse(scalar)); }
-      catch { unknownMetadata = true; }
+      try {
+        const value = JSON.parse(scalar);
+        result.pinned = Boolean(value);
+      } catch { unknownMetadata = true; result.pinned = true; }
       scalar = ""; key = ""; afterColon = false;
     };
 
@@ -316,6 +373,9 @@ function readEnvelopeMetadata(
 
         if (byte === 123 || byte === 91) { // { or [
           if (depth === 1 && afterColon && key === "pinned") {
+            // Valid JSON arrays and objects are truthy under the established
+            // persisted semantics. The outer JSON parser is intentionally
+            // avoided for large envelopes, so conservatively preserve them.
             result.pinned = true; key = ""; afterColon = false;
           }
           depth++;
@@ -324,7 +384,7 @@ function readEnvelopeMetadata(
         if (byte === 125 || byte === 93) { // } or ]
           if (depth === 1) finishPinnedScalar();
           depth--;
-          if (depth === 0) break;
+          if (depth === 0) { rootClosed = true; break; }
           continue;
         }
 
@@ -344,15 +404,20 @@ function readEnvelopeMetadata(
       }
       if (depth === 0) break;
     }
+    if (!rootClosed || unknownMetadata) result.pinned = true;
+    if (rootClosed && !unknownMetadata) result.protectionKnown = true;
   } catch {
-    // Read errors retain existing defaults
+    // Unknown protection metadata always fails closed. Collection must never
+    // infer an unpinned record from a failed or malformed read.
+    result.pinned = true;
+    result.protectionKnown = false;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
     }
   }
 
-  return { metadata: unknownMetadata ? { ...result, pinned: true } : result, timedOut };
+  return { metadata: unknownMetadata ? { ...result, pinned: true, protectionKnown: false } : result, timedOut };
 }
 
 export function scanTasks(tasksDir: string, checkTestPollution: boolean = false, deadline?: number, currentSessionId?: string): { items: RetentionItem[]; timedOut: boolean } {
@@ -369,7 +434,7 @@ export function scanTasks(tasksDir: string, checkTestPollution: boolean = false,
         timedOut = true;
         break;
       }
-      if (!name.endsWith(".json") || name.startsWith(".corrupt-")) continue;
+      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
 
       const fullPath = path.join(tasksDir, name);
       const stat = safeStat(fullPath);
@@ -400,7 +465,7 @@ export function scanTasks(tasksDir: string, checkTestPollution: boolean = false,
         primaryIdentity: statIdentity(stat),
         associatedFiles,
         workspace: ws,
-        pinned, current,
+        pinned, protectionUnknown: !metadata.protectionKnown, current,
         sizeBytes: totalSize,
         mtimeMs: stat.mtimeMs,
         testPollution: isPollution,
@@ -423,112 +488,46 @@ export function scanSessions(
   let timedOut = false;
   if (!fs.existsSync(sessionsDir)) return { items, timedOut };
   let entries: string[];
-  try { entries = fs.readdirSync(sessionsDir); }
-  catch { return { items, timedOut }; }
+  try { entries = fs.readdirSync(sessionsDir); } catch { return { items, timedOut }; }
   const companions = recordCompanions(sessionsDir, entries, deadline);
   if (companions.timedOut) return { items: [], timedOut: true };
-  const presentNames = new Set(entries);
-
-  // Fast path: try index.json if present
-  const indexPath = path.join(sessionsDir, "index.json");
-  const knownFromIndex = new Set<string>();
-
-  if (fs.existsSync(indexPath)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-      if (raw && raw.version === 1 && typeof raw.sessions === "object") {
-        for (const [cleanId, entry] of Object.entries(raw.sessions as Record<string, any>)) {
-          if (deadline && Date.now() >= deadline) {
-            timedOut = true;
-            break;
-          }
-          if (!presentNames.has(`${cleanId}.json`)) continue;
-          const primaryFile = path.join(sessionsDir, `${cleanId}.json`);
-          const stat = safeStat(primaryFile);
-          if (!stat) continue;
-
-          // Cached pin/workspace/identity fields are advisory: expiry must use
-          // the current envelope even if an index timestamp appears newer.
-          const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(primaryFile, stat, deadline);
-          if (readTimedOut) {
-            timedOut = true;
-            break;
-          }
-          const actualId = metadata.sessionId || metadata.taskId || metadata.id || cleanId;
-          const workspace = metadata.workspace;
-          knownFromIndex.add(cleanId);
-          const companion = companions.records.get(cleanId);
-          const associatedFiles = companion?.files ?? [];
-
-          const isCurrent = Boolean(currentSessionId && (currentSessionId === cleanId || currentSessionId === actualId));
-          const isPollution = checkTestPollution ? isTestPollutionPath(workspace) : false;
-
-          items.push({
-            kind: "session",
-            id: actualId,
-            primaryFile,
-            primaryIdentity: statIdentity(stat),
-            associatedFiles,
-            workspace,
-            sizeBytes: stat.size + (companion?.bytes ?? 0),
-            mtimeMs: stat.mtimeMs,
-            pinned: metadata.pinned,
-            current: isCurrent,
-            testPollution: isPollution,
-          });
-        }
-      }
-    } catch {}
+  const liveIds = new Set<string>();
+  for (const name of entries) {
+    if (deadline && Date.now() >= deadline) { timedOut = true; break; }
+    if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
+    const primaryFile = path.join(sessionsDir, name);
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(primaryFile); } catch { continue; }
+    if (!stat.isFile()) continue;
+    const physicalId = name.slice(0, -".json".length);
+    const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(primaryFile, stat, deadline);
+    if (readTimedOut) { timedOut = true; break; }
+    const aliases = new Set([physicalId, metadata.taskId, metadata.sessionId, metadata.id]
+      .filter((value): value is string => typeof value === "string" && value.length > 0));
+    for (const alias of aliases) liveIds.add(alias);
+    const associated = new Set<string>();
+    for (const alias of aliases) for (const file of companions.records.get(alias)?.files ?? []) associated.add(file);
+    const associatedFiles = [...associated];
+    const companionBytes = associatedFiles.reduce((total, file) => {
+      try {
+        const companionStat = fs.lstatSync(file);
+        return total + (companionStat.isDirectory() ? computeDirSize(file, deadline) : companionStat.size);
+      } catch { return total; }
+    }, 0);
+    const realId = metadata.sessionId || metadata.taskId || metadata.id || physicalId;
+    const workspace = metadata.workspace;
+    items.push({
+      kind: "session", id: realId, primaryFile, primaryIdentity: statIdentity(stat), associatedFiles,
+      workspace, sizeBytes: stat.size + companionBytes,
+      mtimeMs: Math.max(stat.mtimeMs, ...associatedFiles.map(file => safeStat(file)?.mtimeMs ?? 0)),
+      pinned: metadata.pinned, protectionUnknown: !metadata.protectionKnown,
+      current: Boolean(currentSessionId && aliases.has(currentSessionId)),
+      testPollution: checkTestPollution ? isTestPollutionPath(workspace) : false,
+    });
   }
-
-  // Scan any session files not found in the index
-  try {
-    for (const name of entries) {
-      if (deadline && Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
-      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-")) continue;
-      const cleanId = name.replace(/\.json$/, "");
-      if (knownFromIndex.has(cleanId)) continue;
-
-      const fullPath = path.join(sessionsDir, name);
-      const stat = safeStat(fullPath);
-      if (!stat || !stat.isFile()) continue;
-
-      const companion = companions.records.get(cleanId);
-      const associatedFiles = companion?.files ?? [];
-
-      const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(fullPath, stat, deadline);
-      if (readTimedOut) {
-        timedOut = true;
-        break;
-      }
-      const realId = metadata.sessionId || metadata.taskId || metadata.id || cleanId;
-      const ws = metadata.workspace;
-      const pinned = metadata.pinned;
-
-      const isCurrent = Boolean(currentSessionId && (currentSessionId === cleanId || currentSessionId === realId));
-      const isPollution = checkTestPollution ? isTestPollutionPath(ws) : false;
-
-      items.push({
-        kind: "session",
-        id: realId,
-        primaryFile: fullPath,
-        primaryIdentity: statIdentity(stat),
-        associatedFiles,
-        workspace: ws,
-        sizeBytes: stat.size + (companion?.bytes ?? 0),
-        mtimeMs: stat.mtimeMs,
-        pinned,
-        current: isCurrent,
-        testPollution: isPollution,
-      });
-    }
-  } catch {}
-
-  const orphans = orphanCompanions(sessionsDir, entries, companions.records, "session", currentSessionId, deadline);
-  items.push(...orphans.items); timedOut ||= orphans.timedOut;
+  const orphans = orphanCompanions(sessionsDir, entries, companions.records, "session", currentSessionId, deadline, liveIds);
+  items.push(...orphans.items);
+  timedOut ||= orphans.timedOut;
   return { items, timedOut };
 }
 
@@ -667,31 +666,42 @@ export function scanFlights(flightsDir: string, deadline?: number): { items: Ret
   const items: RetentionItem[] = [];
   let timedOut = false;
   if (!fs.existsSync(flightsDir)) return { items, timedOut };
-
   try {
-    const files = fs.readdirSync(flightsDir);
-    for (const file of files) {
-      if (deadline && Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
+    for (const file of fs.readdirSync(flightsDir)) {
+      if (deadline && Date.now() >= deadline) { timedOut = true; break; }
       if (!file.endsWith(".flightlog")) continue;
       const fullPath = path.join(flightsDir, file);
-      const stat = safeStat(fullPath);
-      if (!stat || !stat.isFile()) continue;
-
-      const flightId = file.replace(/\.flightlog$/, "");
+      let stat: fs.Stats;
+      try { stat = fs.lstatSync(fullPath); } catch { continue; }
+      if (!stat.isFile()) continue;
+      let closed = false;
+      try {
+        // Inspect a bounded tail only. A terminal event is the last non-empty
+        // record, regardless of how many resumed session_start events precede it.
+        const fd = fs.openSync(fullPath, "r");
+        try {
+          const length = Math.min(stat.size, 64 * 1024);
+          const buffer = Buffer.alloc(length);
+          fs.readSync(fd, buffer, 0, length, Math.max(0, stat.size - length));
+          const lines = buffer.toString("utf8").split("\n").filter(line => line.trim());
+          const last = lines.at(-1);
+          if (last) {
+            try {
+              const event = JSON.parse(last);
+              closed = event?.type === "session_end";
+            } catch {}
+          }
+        } finally { fs.closeSync(fd); }
+      } catch {}
       items.push({
-        kind: "flight",
-        id: flightId,
-        primaryFile: fullPath,
-        associatedFiles: [],
-        sizeBytes: stat.size,
-        mtimeMs: stat.mtimeMs,
+        kind: "flight", id: file.slice(0, -".flightlog".length), primaryFile: fullPath,
+        primaryIdentity: statIdentity(stat), associatedFiles: [], sizeBytes: stat.size, mtimeMs: stat.mtimeMs,
+        // A recent unterminated log may have an active writer. Old abandoned
+        // logs remain eligible by age even when they lack a terminal event.
+        current: !closed && Date.now() - stat.mtimeMs < 60 * 60 * 1000,
       });
     }
   } catch {}
-
   return { items, timedOut };
 }
 
@@ -707,11 +717,17 @@ function fileIdentity(file: string): string | null {
 }
 
 function captureRecordIdentities(item: RetentionItem): void {
+  if (item.kind === "flight") {
+    item.fileIdentities = { [item.primaryFile]: fileIdentity(item.primaryFile) };
+    if (item.primaryIdentity !== item.fileIdentities[item.primaryFile]) item.fileIdentities[item.primaryFile] = "changed-during-scan";
+    return;
+  }
   if (item.kind !== "task" && item.kind !== "session") return;
   const recordFile = item.recordFile ?? item.primaryFile;
   const stem = recordFile.replace(/\.json$/, "");
   const files = new Set([recordFile, item.primaryFile, ...item.associatedFiles,
-    `${stem}.messages.jsonl`, `${stem}.history.jsonl`,
+    `${stem}.messages.jsonl`, `${stem}.history.jsonl`, `${stem}.approvals.jsonl`, `${stem}.diff-ledger.json`,
+    `${stem}.review-snapshot.json`, `${stem}.review-ledger.json`, `${stem}.diffs`,
     `${recordFile}.pre-migration-v0`, `${recordFile}.pre-migration-v1`]);
   item.fileIdentities = Object.fromEntries([...files].map(file => [file, fileIdentity(file)]));
   // A record replaced between scan and identity capture must never inherit the
@@ -719,10 +735,40 @@ function captureRecordIdentities(item: RetentionItem): void {
   if (item.primaryIdentity !== item.fileIdentities[item.primaryFile]) item.fileIdentities[item.primaryFile] = "changed-during-scan";
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const BYTES_PER_MIB = 1024 * 1024;
+
+function isWholeLimit(value: unknown, unit: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && Number.isSafeInteger(value * unit);
+}
+
+/** Reject a retention limit that is not a whole, non-negative number whose converted value is still a safe integer. */
+export function assertRetentionLimits(options: Pick<RetentionPolicyOptions, "maxAgeDays" | "maxSizeBytes">): void {
+  const { maxAgeDays, maxSizeBytes } = options;
+  if (maxAgeDays !== undefined && !isWholeLimit(maxAgeDays, MS_PER_DAY)) {
+    throw new RangeError(`Invalid maxAgeDays ${echoInput(maxAgeDays)}: expected a whole number of days from 0 to ${Math.floor(Number.MAX_SAFE_INTEGER / MS_PER_DAY)}.`);
+  }
+  if (maxSizeBytes !== undefined && !isWholeLimit(maxSizeBytes, 1)) {
+    throw new RangeError(`Invalid maxSizeBytes ${echoInput(maxSizeBytes)}: expected a whole number of bytes from 0 to ${Number.MAX_SAFE_INTEGER}.`);
+  }
+}
+
+/** Parse a command-line `--max-age-days` / `--max-size-mb` value: digits only, and safe once converted. */
+export function parseRetentionLimit(raw: string, unit: "days" | "mib"): number {
+  const factor = unit === "days" ? MS_PER_DAY : BYTES_PER_MIB;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!isWholeLimit(value, factor)) {
+    const max = Math.floor(Number.MAX_SAFE_INTEGER / factor);
+    throw new RangeError(`expected a whole number from 0 to ${max} ${unit === "days" ? "days" : "MiB"}`);
+  }
+  return value;
+}
+
 /**
  * Plan garbage collection according to age, size cap, and test pollution rules (REQ-PER-102, DEC-11).
  */
 export function planRetention(options: RetentionPolicyOptions = {}): RetentionPlan {
+  assertRetentionLimits(options);
   const startTime = Date.now();
   const home = options.home || os.homedir();
   const maxAgeDays = options.maxAgeDays !== undefined ? options.maxAgeDays : DEFAULT_RETENTION_MAX_AGE_DAYS;
@@ -732,8 +778,9 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
     : (options.timeBudgetMs !== undefined ? startTime + options.timeBudgetMs : undefined);
 
   const nexusDir = path.join(home, ".nexus");
-  const tasksDir = path.join(nexusDir, "tasks");
-  const sessionsDir = path.join(nexusDir, "sessions");
+  const stateRoot = resolveStateRoot(options);
+  const tasksDir = path.join(stateRoot, "tasks");
+  const sessionsDir = path.join(stateRoot, "sessions");
   const checkpointsDir = path.join(nexusDir, "checkpoints");
   const flightsDir = options.workspace ? path.join(options.workspace, ".nexus", "flights") : path.join(nexusDir, "flights");
 
@@ -823,7 +870,7 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
           timedOut = true;
           break;
         }
-        if (survivingBytes <= maxSizeBytes) break;
+        if (survivingBytes <= maxSizeBytes && !(maxSizeBytes === 0 && item.sizeBytes === 0)) break;
         item.reason = "size_cap_exceeded";
         reclaimable.push(item);
         reclaimableSet.add(item.primaryFile);
@@ -852,6 +899,7 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
 
   return {
     reclaimableItems: reclaimable,
+    protectionUnknownItems: allItems.filter(item => item.protectionUnknown),
     reclaimableBytes,
     reclaimableCount: reclaimable.length,
     totalScannedBytes,
@@ -1151,7 +1199,10 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
   let deletedCount = 0;
   let deletedBytes = 0;
   const deletedItems: RetentionItem[] = [];
-  const errors: Array<{ path: string; error: string }> = [];
+  const errors: Array<{ path: string; error: string }> = (plan.protectionUnknownItems ?? []).map(item => ({
+    path: item.primaryFile,
+    error: "Protection metadata could not be read; record was preserved",
+  }));
   let timedOut = Boolean(plan.timedOut);
 
   const byKind: Record<RetentionItemKind, { count: number; bytes: number }> = {
@@ -1178,7 +1229,7 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
       continue;
     }
 
-    if (item.kind === "task" || item.kind === "session") {
+    if (item.kind === "task" || item.kind === "session" || item.kind === "flight") {
       const identities = item.fileIdentities;
       if (!identities || Object.entries(identities).some(([file, identity]) => fileIdentity(file) !== identity)) {
         errors.push({ path: item.primaryFile, error: "Record changed since planning; collection skipped" });
@@ -1307,7 +1358,7 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
 
     if (success) {
       if (item.kind === "session") {
-        sessionsRemoved.push(item.id);
+        sessionsRemoved.push(path.basename(item.primaryFile).replace(/\.json$/, ""));
       }
 
       deletedCount++;
@@ -1370,12 +1421,26 @@ export function runRetentionGc(options: RetentionPolicyOptions = {}): GcExecutio
   return result;
 }
 
+/** Why a run did not finish everything it set out to do: skipped or failed items, or an exhausted time budget. */
+export function gcIncompleteReasons(result: Pick<GcExecutionResult, "errors" | "timedOut">): string[] {
+  const reasons = result.errors.map((entry) => `${entry.path}: ${entry.error}`);
+  if (result.timedOut) reasons.push("the time budget ran out before every record was considered");
+  return reasons;
+}
+
 export function getGcState(home: string = os.homedir()): GcState {
   const stateFile = path.join(home, ".nexus", "gc_state.json");
   if (fs.existsSync(stateFile)) {
     try {
       const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-      if (raw && raw.version === 1) return raw as GcState;
+      if (raw && raw.version === 1) {
+        // Only a literal `true` acknowledges: "false", objects and numbers are truthy but are not a deliberate opt-in.
+        const state: GcState = { version: 1, acknowledged: raw.acknowledged === true };
+        if (typeof raw.acknowledgedAt === "string") state.acknowledgedAt = raw.acknowledgedAt;
+        if (typeof raw.lastRunAt === "string") state.lastRunAt = raw.lastRunAt;
+        if (raw.lastRunSummary && typeof raw.lastRunSummary === "object" && !Array.isArray(raw.lastRunSummary)) state.lastRunSummary = raw.lastRunSummary;
+        return state;
+      }
     } catch {}
   }
   return { version: 1, acknowledged: false };
@@ -1398,7 +1463,7 @@ export function acknowledgeDailyGc(home: string = os.homedir()): GcState {
 /**
  * Background daily GC runner with first-run acknowledgement check (REQ-PER-102, DEC-11).
  */
-export async function maybeRunDailyGc(options: { home?: string; force?: boolean; timeBudgetMs?: number; deadline?: number } = {}): Promise<{
+export async function maybeRunDailyGc(options: { home?: string; stateDir?: string; force?: boolean; timeBudgetMs?: number; deadline?: number; currentSessionId?: string } = {}): Promise<{
   status: "ran" | "already_ran_today" | "disabled" | "needs_acknowledgement";
   summary?: GcExecutionResult;
   notice?: string;
@@ -1408,6 +1473,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   const home = options.home || os.homedir();
+  const stateDir = resolveStateRoot(options);
   const gcState = getGcState(home);
 
   if (process.env.NEXUS_GC === "auto" && !gcState.acknowledged) {
@@ -1417,9 +1483,21 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
-    const dryRunPlan = planRetention({ home, dryRun: true });
+    // Every launch would otherwise walk the store (up to the whole budget on a large one) just to repeat the same
+    // notice: estimate and show it once a day. The time lives in its own marker so gc_state.json stays untouched.
+    const noticeMarker = path.join(home, ".nexus", "gc_notice_at");
+    try {
+      if (Date.now() - fs.statSync(noticeMarker).mtimeMs < 24 * 60 * 60 * 1000) return { status: "needs_acknowledgement" };
+    } catch {}
+    // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
+    const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
+    const dryRunPlan = planRetention({ home, stateDir, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
-    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    const estimate = dryRunPlan.timedOut
+      ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
+      : `${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable`;
+    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${estimate}). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    try { ensurePrivateDir(path.dirname(noticeMarker)); writePrivateFile(noticeMarker, new Date().toISOString()); } catch {}
     return { status: "needs_acknowledgement", notice };
   }
 
@@ -1441,9 +1519,11 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   // reaches its deadline.
   const result = runRetentionGc({
     home,
+    stateDir,
     dryRun: false,
     deadline,
     timeBudgetMs: budgetMs,
+    currentSessionId: options.currentSessionId,
   });
 
   gcState.lastRunAt = new Date().toISOString();

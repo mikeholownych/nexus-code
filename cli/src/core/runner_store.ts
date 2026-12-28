@@ -13,9 +13,9 @@ import { MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_INFERENCE_SUBMISS
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import { parseStrictJson, StrictJsonError } from "./strict_json.js";
 
-export const JOB_RECORD_VERSION = 1;
+export const JOB_RECORD_VERSION = 3;
 /** Version of the runner's other files: requests, the runner and worker records, the worker result and the frozen spec. */
-export const RUNNER_FILE_VERSION = 1;
+export const RUNNER_FILE_VERSION = 2;
 /** Size bound of a job record, a request and the runner's small state files. */
 export const RUNNER_JSON_LIMIT = 64 * 1024;
 /** Size bound of a job receipt. */
@@ -40,7 +40,7 @@ export const JOB_POLICIES: readonly JobPolicy[] = ["read-only", "worktree-write"
  */
 export type JobOrigin =
   | { kind: "cli" }
-  | { kind: "schedule"; scheduleId: string; dueAt: string }
+  | { kind: "schedule"; scheduleId: string; dueAt: string; /** The schedule record's durable identity; absent on a job a record without one made. */ instanceId?: string }
   | { kind: "trigger"; triggerId: string; eventId: string; eventKind: "file-change" | "webhook"; approvedSha256: string };
 
 export interface JobProvider {
@@ -51,17 +51,17 @@ export interface JobProvider {
 
 export interface JobBudgets {
   /** Objective-wide, counted across attempts. */
-  maxTotalSteps: number;
-  maxToolInvocations: number;
-  maxInferenceSubmissions: number;
+  maxTotalSteps?: number;
+  maxToolInvocations?: number;
+  maxInferenceSubmissions?: number;
   /** One attempt's turn deadline. */
-  maxTurnMinutes: number;
+  maxTurnMinutes?: number;
   /** The whole job, from `createdAt`; `deadlineAt` is derived from it once. */
-  timeoutMinutes: number;
+  timeoutMinutes?: number;
 }
 
-/** Lower than the interactive defaults: nobody is watching an unattended job. */
-export const DEFAULT_JOB_BUDGETS: JobBudgets = { maxTotalSteps: 200, maxToolInvocations: 300, maxInferenceSubmissions: 300, maxTurnMinutes: 60, timeoutMinutes: 120 };
+/** Execution limits are opt-in for detached jobs too. */
+export const DEFAULT_JOB_BUDGETS: JobBudgets = {};
 
 export type JobAttemptEndReason = "exited" | "crashed" | "reboot" | "runner_stop" | "deadline" | "stopped";
 export const JOB_ATTEMPT_END_REASONS: readonly JobAttemptEndReason[] = ["exited", "crashed", "reboot", "runner_stop", "deadline", "stopped"];
@@ -107,13 +107,17 @@ export interface JobRecord {
   provider: JobProvider;
   budgets: JobBudgets;
   /** Absolute, so it survives runner and machine restarts. */
-  deadlineAt: string;
+  deadlineAt?: string;
   state: JobState;
   attempts: JobAttempt[];
   /** Crash resumes used; reboots and orderly runner stops are not counted. */
   autoResumes: number;
   maxAutoResumes: number;
   outcome?: JobOutcome;
+  /** First durable stop decision. Older STOPPING records have no decision. */
+  stop?: { reason: "stopped" | "deadline" | "runner_stop" | "log_limit"; at: string };
+  /** A committed resume request, retained to make inbox replay idempotent. */
+  lastResumeRequest?: string;
 }
 
 /** The document `docs/protocol/job-v<N>.schema.json` describes. */
@@ -142,6 +146,8 @@ export interface RunnerPaths {
   runnerJson: string;
   inbox: string;
   rejected: string;
+  /** `inbox/accepted/<request id>.json`: the runner's durable answer to a request it carried out. */
+  accepted: string;
   jobs: string;
   request(requestId: string): string;
   jobDir(id: string): string;
@@ -167,6 +173,7 @@ export function runnerPaths(root: string = runnerRoot()): RunnerPaths {
     runnerJson: path.join(root, "runner.json"),
     inbox: path.join(root, "inbox"),
     rejected: path.join(root, "inbox", "rejected"),
+    accepted: path.join(root, "inbox", "accepted"),
     jobs,
     request: (requestId) => {
       if (!REQUEST_ID.test(requestId)) throw new RunnerStoreError(`'${requestId.slice(0, 80)}' is not a request id.`);
@@ -205,7 +212,7 @@ export function assertPrivateDir(dir: string, owner: number | undefined = euid()
 /** Creates the runner's directories (0700) and checks every one, the existing job directories included. */
 export function ensureRunnerTree(root: string = runnerRoot(), owner: number | undefined = euid()): RunnerPaths {
   const paths = runnerPaths(root);
-  const dirs = [paths.root, paths.inbox, paths.rejected, paths.jobs];
+  const dirs = [paths.root, paths.inbox, paths.rejected, paths.accepted, paths.jobs];
   for (const dir of dirs) {
     ensurePrivateDir(dir);
     assertPrivateDir(dir, owner);
@@ -279,6 +286,8 @@ const OPERATION_ID = /^bg-[0-9a-f]{12}$/;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SCHEDULE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** Durable identity of one schedule record (`ScheduleRecord.instanceId`); a removed and re-added name gets a new one. */
+export const SCHEDULE_INSTANCE_ID = /^[0-9a-f]{16}$/;
 const TRIGGER_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const EVENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
@@ -331,13 +340,13 @@ function minutes(label: string, value: unknown): number {
 }
 
 export function parseJobBudgets(label: string, value: unknown): JobBudgets {
-  const b = strictObject(label, value, ["maxTotalSteps", "maxToolInvocations", "maxInferenceSubmissions", "maxTurnMinutes", "timeoutMinutes"]);
+  const b = strictObject(label, value, [], ["maxTotalSteps", "maxToolInvocations", "maxInferenceSubmissions", "maxTurnMinutes", "timeoutMinutes"]);
   return {
-    maxTotalSteps: integer(`${label}.maxTotalSteps`, b.maxTotalSteps, 1, MAX_CONTINUATION_STEPS),
-    maxToolInvocations: integer(`${label}.maxToolInvocations`, b.maxToolInvocations, 1, MAX_TOOL_INVOCATIONS),
-    maxInferenceSubmissions: integer(`${label}.maxInferenceSubmissions`, b.maxInferenceSubmissions, 1, MAX_INFERENCE_SUBMISSIONS),
-    maxTurnMinutes: minutes(`${label}.maxTurnMinutes`, b.maxTurnMinutes),
-    timeoutMinutes: minutes(`${label}.timeoutMinutes`, b.timeoutMinutes),
+    ...(b.maxTotalSteps === undefined ? {} : { maxTotalSteps: integer(`${label}.maxTotalSteps`, b.maxTotalSteps, 1, MAX_CONTINUATION_STEPS) }),
+    ...(b.maxToolInvocations === undefined ? {} : { maxToolInvocations: integer(`${label}.maxToolInvocations`, b.maxToolInvocations, 1, MAX_TOOL_INVOCATIONS) }),
+    ...(b.maxInferenceSubmissions === undefined ? {} : { maxInferenceSubmissions: integer(`${label}.maxInferenceSubmissions`, b.maxInferenceSubmissions, 1, MAX_INFERENCE_SUBMISSIONS) }),
+    ...(b.maxTurnMinutes === undefined ? {} : { maxTurnMinutes: minutes(`${label}.maxTurnMinutes`, b.maxTurnMinutes) }),
+    ...(b.timeoutMinutes === undefined ? {} : { timeoutMinutes: minutes(`${label}.timeoutMinutes`, b.timeoutMinutes) }),
   };
 }
 
@@ -348,8 +357,11 @@ function parseOrigin(label: string, value: unknown): JobOrigin {
     return { kind };
   }
   if (kind === "schedule") {
-    const o = strictObject(label, value, ["kind", "scheduleId", "dueAt"]);
-    return { kind, scheduleId: text(`${label}.scheduleId`, o.scheduleId, 40, SCHEDULE_ID), dueAt: timestamp(`${label}.dueAt`, o.dueAt) };
+    const o = strictObject(label, value, ["kind", "scheduleId", "dueAt"], ["instanceId"]);
+    return {
+      kind, scheduleId: text(`${label}.scheduleId`, o.scheduleId, 40, SCHEDULE_ID), dueAt: timestamp(`${label}.dueAt`, o.dueAt),
+      ...(o.instanceId === undefined ? {} : { instanceId: text(`${label}.instanceId`, o.instanceId, 16, SCHEDULE_INSTANCE_ID) }),
+    };
   }
   if (kind === "trigger") {
     const o = strictObject(label, value, ["kind", "triggerId", "eventId", "eventKind", "approvedSha256"]);
@@ -427,9 +439,9 @@ function parseAttempt(label: string, value: unknown): JobAttempt {
 /** A stored job record, validated in full. Throws `RunnerStoreError` naming the first field that is wrong. */
 export function parseJobRecord(value: unknown): JobRecord {
   const label = "job record";
-  const j = strictObject(label, value, ["format", "version", ...SUBMISSION_KEYS, "createdAt", "updatedAt", "deadlineAt", "state", "attempts", "autoResumes", "maxAutoResumes"], ["outcome"]);
+  const j = strictObject(label, value, ["format", "version", ...SUBMISSION_KEYS, "createdAt", "updatedAt", "state", "attempts", "autoResumes", "maxAutoResumes"], ["outcome", "deadlineAt", "stop", "lastResumeRequest"]);
   if (j.format !== "nexus-job") throw new RunnerStoreError(`${label}: format must be nexus-job.`);
-  if (j.version !== JOB_RECORD_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(j.version)} (this build reads version ${JOB_RECORD_VERSION}).`);
+  if (j.version !== 1 && j.version !== 2 && j.version !== JOB_RECORD_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(j.version)} (this build reads version ${JOB_RECORD_VERSION}).`);
   if (!Array.isArray(j.attempts) || j.attempts.length > MAX_JOB_ATTEMPTS) throw new RunnerStoreError(`${label}.attempts must be a list of at most ${MAX_JOB_ATTEMPTS} attempts.`);
   const record: JobRecord = {
     format: "nexus-job",
@@ -437,12 +449,15 @@ export function parseJobRecord(value: unknown): JobRecord {
     ...submissionFields(label, j),
     createdAt: timestamp(`${label}.createdAt`, j.createdAt),
     updatedAt: timestamp(`${label}.updatedAt`, j.updatedAt),
-    deadlineAt: timestamp(`${label}.deadlineAt`, j.deadlineAt),
+    ...(j.deadlineAt === undefined ? {} : { deadlineAt: timestamp(`${label}.deadlineAt`, j.deadlineAt) }),
     state: oneOf(`${label}.state`, j.state, JOB_STATES),
     attempts: j.attempts.map((a, i) => parseAttempt(`${label}.attempts[${i}]`, a)),
     autoResumes: integer(`${label}.autoResumes`, j.autoResumes, 0, 16),
     maxAutoResumes: integer(`${label}.maxAutoResumes`, j.maxAutoResumes, 0, 16),
   };
+  if ((record.budgets.timeoutMinutes === undefined) !== (record.deadlineAt === undefined)) {
+    throw new RunnerStoreError("job timeout and deadline must be set together");
+  }
   if (j.outcome !== undefined) {
     const o = strictObject(`${label}.outcome`, j.outcome, ["status", "receipt"], ["reason"]);
     record.outcome = {
@@ -451,6 +466,22 @@ export function parseJobRecord(value: unknown): JobRecord {
       receipt: text(`${label}.outcome.receipt`, o.receipt, 64, /^[A-Za-z0-9._-]+$/),
     };
   }
+  if (j.lastResumeRequest !== undefined) record.lastResumeRequest = text("lastResumeRequest", j.lastResumeRequest, 20, REQUEST_ID);
+  if (j.stop !== undefined) {
+    const stop = strictObject("job record.stop", j.stop, ["reason", "at"]);
+    record.stop = { reason: oneOf("stop.reason", stop.reason, ["stopped", "deadline", "runner_stop", "log_limit"] as const), at: timestamp("stop.at", stop.at) };
+    if (record.state !== "STOPPING") throw new RunnerStoreError("only STOPPING jobs may have a stop decision");
+  }
+  const charged = record.attempts.slice(0, -1).filter(a => a.end?.reason === "crashed").length;
+  if (record.autoResumes > record.maxAutoResumes) throw new RunnerStoreError("job autoResumes exceeds its limit");
+  if (record.autoResumes !== charged) throw new RunnerStoreError("job crash resume count is inconsistent with its attempts");
+  if (record.attempts.some((a, i) => a.n !== i + 1 || Boolean(a.end) !== Boolean(a.endedAt) || (i < record.attempts.length - 1 && !a.end)))
+    throw new RunnerStoreError("job attempt history is inconsistent");
+  if (isTerminal(record.state) ? record.outcome?.status !== record.state || record.outcome?.receipt !== "receipt.json" : record.outcome !== undefined)
+    throw new RunnerStoreError("job state and outcome are inconsistent");
+  if ((record.state === "STARTING" || record.state === "RUNNING") && !record.attempts.length)
+    throw new RunnerStoreError("active job must have an open attempt");
+  if (record.state === "QUEUED" && record.attempts.some(a => !a.end)) throw new RunnerStoreError("queued job has an open attempt");
   return record;
 }
 
@@ -465,12 +496,25 @@ export function newJobRecord(submission: JobSubmission, now: Date): JobRecord {
     ...submission,
     createdAt: at,
     updatedAt: at,
-    deadlineAt: new Date(now.getTime() + submission.budgets.timeoutMinutes * 60_000).toISOString(),
+    ...(submission.budgets.timeoutMinutes === undefined ? {} : { deadlineAt: new Date(now.getTime() + submission.budgets.timeoutMinutes * 60_000).toISOString() }),
     state: "QUEUED",
     attempts: [],
     autoResumes: 0,
     maxAutoResumes: DEFAULT_MAX_AUTO_RESUMES,
   };
+}
+
+/** Reserve space for the entire bounded attempt history before accepting a submission. */
+export function assertJobRecordCapacity(job: JobRecord): void {
+  const attempts: JobAttempt[] = Array.from({ length: MAX_JOB_ATTEMPTS }, (_, i) => ({
+    n: i + 1, startedAt: "2199-12-31T23:59:59.999Z", endedAt: "2199-12-31T23:59:59.999Z",
+    pid: 2147483647, startTicks: "9".repeat(32), bootId: "a".repeat(64),
+    end: { code: 255, signal: "SIG" + "A".repeat(13), reason: "runner_stop" },
+  }));
+  const worst = { ...job, lastResumeRequest: "req-" + "f".repeat(16), attempts, state: "TIMED_OUT", stop: { reason: "runner_stop", at: "2199-12-31T23:59:59.999Z" },
+    outcome: { status: "TIMED_OUT", reason: "X".repeat(200), receipt: "receipt.json" } };
+  if (Buffer.byteLength(JSON.stringify(worst, null, 2) + "\n") > RUNNER_JSON_LIMIT)
+    throw new RunnerStoreError("Job submission leaves insufficient space for its attempt history.");
 }
 
 /**
@@ -479,9 +523,9 @@ export function newJobRecord(submission: JobSubmission, now: Date): JobRecord {
  */
 const TRANSITIONS: Record<JobState, readonly JobState[]> = {
   QUEUED: ["STARTING", "CANCELLED", "TIMED_OUT", "FAILED"],
-  STARTING: ["RUNNING", "STARTING", "STOPPING", "COMPLETE", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT"],
-  RUNNING: ["STARTING", "STOPPING", "COMPLETE", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT"],
-  STOPPING: ["CANCELLED", "COMPLETE", "BLOCKED", "FAILED", "TIMED_OUT"],
+  STARTING: ["QUEUED", "RUNNING", "STARTING", "STOPPING", "COMPLETE", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT"],
+  RUNNING: ["QUEUED", "STARTING", "STOPPING", "COMPLETE", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT"],
+  STOPPING: ["QUEUED", "CANCELLED", "COMPLETE", "BLOCKED", "FAILED", "TIMED_OUT"],
   BLOCKED: ["QUEUED"],
   COMPLETE: [],
   FAILED: [],
@@ -503,6 +547,7 @@ export function transition(job: JobRecord, to: JobState, now: Date, patch: Parti
   const next: JobRecord = { ...job, ...patch, state: to, updatedAt: now.toISOString() };
   // A requeued job has no outcome until it ends again.
   if (!isTerminal(to)) delete next.outcome;
+  if (to !== "STOPPING") delete next.stop;
   return next;
 }
 
@@ -520,7 +565,10 @@ export function readJob(paths: RunnerPaths, id: string): JobRecord | undefined {
 export function writeJob(paths: RunnerPaths, job: JobRecord): void {
   const dir = paths.jobDir(job.id);
   ensurePrivateDir(dir);
-  writePrivateJson(path.join(dir, "job.json"), parseJobRecord(job));
+  const parsed = parseJobRecord(job);
+  const encoded = JSON.stringify(parsed, null, 2) + "\n";
+  if (Buffer.byteLength(encoded) > RUNNER_JSON_LIMIT) throw new RunnerStoreError("Job record exceeds its size limit.");
+  writePrivateJson(path.join(dir, "job.json"), parsed);
 }
 
 export interface JobListing {
@@ -614,7 +662,7 @@ export type RunnerFileDocument = RunnerRequest | RunnerInfo | WorkerInfo | Worke
 
 function header(label: string, o: Json, format: string): void {
   if (o.format !== format) throw new RunnerStoreError(`${label}: format must be ${format}.`);
-  if (o.version !== RUNNER_FILE_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(o.version)} (this build reads version ${RUNNER_FILE_VERSION}).`);
+  if (o.version !== 1 && o.version !== RUNNER_FILE_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(o.version)} (this build reads version ${RUNNER_FILE_VERSION}).`);
 }
 
 function plainObject(label: string, value: unknown): Record<string, unknown> {

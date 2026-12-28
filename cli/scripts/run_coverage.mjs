@@ -19,8 +19,10 @@ const lcovDir = path.join(reports, "report");
 const out = resolveCoverageOut(process.argv, process.env, cli);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 
+const isUnitTier = process.argv.includes("--tier=unit");
 const env = {
   ...process.env,
+  ...(isUnitTier ? { NEXUS_TEST_TIER: "unit" } : {}),
   HOME: home,
   XDG_CONFIG_HOME: path.join(home, ".config"),
   XDG_DATA_HOME: path.join(home, ".local", "share"),
@@ -28,6 +30,8 @@ const env = {
   XDG_CACHE_HOME: path.join(home, ".cache"),
   NEXUS_TEST_REAL_HOME: realHome,
 };
+// As in run_tests.mjs: the session bus reaches the operator's keyring whatever HOME says.
+delete env.DBUS_SESSION_BUS_ADDRESS;
 for (const [key, dir] of [["CARGO_HOME", ".cargo"], ["RUSTUP_HOME", ".rustup"]]) {
   if (!env[key] && fs.existsSync(path.join(realHome, dir))) env[key] = path.join(realHome, dir);
 }

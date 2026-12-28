@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { isBwrapAvailable, npmRuntimePlan, wrapSandboxedCommand } from "../src/sandbox.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 function openWorkspaceFd(workspace: string): number {
   return fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
@@ -325,11 +326,7 @@ describe("read-only command path confinement", () => {
       assert.doesNotMatch(result.stdout, /REPLACED_WORKSPACE_CANARY_DO_NOT_READ/);
     } finally {
       fs.closeSync(workspaceFd);
-      try {
-        fs.unlinkSync(workspacePath);
-      } catch {
-        // The workspace pathname may still be the original directory if setup failed.
-      }
+      fs.rmSync(workspacePath, { force: true });
       fs.rmSync(rootPath, { recursive: true, force: true });
     }
   });
@@ -517,12 +514,12 @@ describe("read-only command path confinement", () => {
       let npmRoot = path.dirname(npmEntry);
       let foundNpmRoot = false;
       while (npmRoot !== path.dirname(npmRoot)) {
-        try {
-          if (JSON.parse(fs.readFileSync(path.join(npmRoot, "package.json"), "utf8")).name === "npm") {
-            foundNpmRoot = true;
-            break;
-          }
-        } catch { /* Walk up from npm's installed entry point to its package root. */ }
+        // Walk up from npm's installed entry point to its package root.
+        const manifest = onlyCodes(["ENOENT"], () => fs.readFileSync(path.join(npmRoot, "package.json"), "utf8"), undefined);
+        if (manifest && JSON.parse(manifest).name === "npm") {
+          foundNpmRoot = true;
+          break;
+        }
         npmRoot = path.dirname(npmRoot);
       }
       assert.ok(foundNpmRoot, `the installed npm package root could not be located from ${npmEntry}`);

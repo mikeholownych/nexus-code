@@ -22,19 +22,24 @@ export function forkStartError(options: ForkStartOptions): string | undefined {
 }
 
 /** Forks the named session; bound sessions receive a separate worktree checkout. */
-export function startFork(sessions: SessionManager, options: ForkStartOptions): { id: string; sourceId: string; atMessage: number; worktreePath?: string; branch?: string } {
+export function startFork(sessions: SessionManager, options: ForkStartOptions): { id: string; sourceId: string; atMessage: number; requested: number; worktreePath?: string; branch?: string } {
   const bad = forkStartError(options);
   if (bad) throw new Error(bad);
   if (options.forkSession === undefined) throw new Error("--fork-session needs a session id");
   const forked = sessions.forkSession(options.forkSession, options.forkAt === undefined ? {} : { atMessage: Number(options.forkAt) });
   return {
-    id: forked.id, sourceId: forked.sourceId, atMessage: forked.atMessage,
+    id: forked.id, sourceId: forked.sourceId, atMessage: forked.atMessage, requested: forked.requested,
     ...(forked.worktreePath ? { worktreePath: forked.worktreePath } : {}),
     ...(forked.branch ? { branch: forked.branch } : {}),
   };
 }
 
+/** Says so when the fork point was moved back, so the operator knows the fork holds less than they asked for. */
+export function forkCutNote(f: { atMessage: number; requested: number }): string {
+  return f.atMessage < f.requested ? ` The fork point was moved back from message ${f.requested} to ${f.atMessage} so the fork does not end inside an unfinished tool exchange.` : "";
+}
+
 /** The line that tells the operator which session they are now in. */
-export function forkStartNotice(f: { id: string; sourceId: string; atMessage: number; worktreePath?: string }): string {
-  return `Forked ${f.sourceId} at message ${f.atMessage} into ${f.id}; continuing in the fork (the original is unchanged${f.worktreePath ? "; the fork has a separate working checkout" : ""}).`;
+export function forkStartNotice(f: { id: string; sourceId: string; atMessage: number; requested: number; worktreePath?: string }): string {
+  return `Forked ${f.sourceId} at message ${f.atMessage} into ${f.id}; continuing in the fork (the original is unchanged${f.worktreePath ? "; the fork has a separate working checkout" : ""}).${forkCutNote(f)}`;
 }

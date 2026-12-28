@@ -29,7 +29,7 @@ def main():
     events, commands = plan["env"]["NEXUS_RECORD_EVENTS"], plan["env"]["NEXUS_RECORD_COMMANDS"]
     argv = [plan["tui"], "--live", "--sidecar", plan["recorder"], "--node", plan["node"], "--"] + plan["sidecar_args"]
     s = DiffSession(argv, env, 100, 30, None)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.3)
     s.send("Write the two files.\r", settle=0.1)
     wait_events(events, "approval.request", 1, 20, s)

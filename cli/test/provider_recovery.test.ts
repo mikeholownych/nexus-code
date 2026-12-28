@@ -194,14 +194,14 @@ describe("recovery controller", () => {
     const clock = fakeClock(undefined, 0);
     const h = hooks(async () => { throw refused(); }, () => false);
     const c = new ProviderRecoveryController(policy({ deadlineMs: 600_000, jitterRatio: 1 }), clock, 1);
-    await assert.rejects(() => c.run("rid-0", h));
+    await assert.rejects(() => c.run("rid-0", h), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.ok(clock.sleeps.every((ms) => ms >= DEFAULT_RECOVERY_POLICY.minDelayMs), "every wait honours the floor");
     assert.ok(clock.sleeps.length <= 600_000 / DEFAULT_RECOVERY_POLICY.minDelayMs);
     assert.equal(h.submitted.length, 1, "probes, not resubmissions, while down");
 
     const clock2 = fakeClock();
     const h2 = hooks(async () => { throw refused(); }, () => false);
-    await assert.rejects(() => new ProviderRecoveryController(policy({ deadlineMs: 600_000 }), clock2, 1).run("rid-0", h2));
+    await assert.rejects(() => new ProviderRecoveryController(policy({ deadlineMs: 600_000 }), clock2, 1).run("rid-0", h2), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.ok(clock2.sleeps.length < 600_000 / (DEFAULT_RECOVERY_POLICY.maxDelayMs * 0.5) + 6, `exponential spacing bounds attempts: ${clock2.sleeps.length}`);
     assert.ok(clock2.sleeps.slice(-3).every((ms) => ms >= DEFAULT_RECOVERY_POLICY.maxDelayMs * 0.5), "late waits are near the cap");
   });
@@ -222,7 +222,7 @@ describe("recovery controller", () => {
     const clock = fakeClock();
     const limited = new InferenceError("http_error", "provider", "HTTP 429", { httpStatus: 429, condition: "RATE_LIMITED", execution: "NOT_EXECUTED", hints: { retryAfterMs: 3_600_000 } });
     const c = new ProviderRecoveryController(policy(), clock, 1);
-    await assert.rejects(() => c.run("rid-0", hooks(async () => { throw limited; })));
+    await assert.rejects(() => c.run("rid-0", hooks(async () => { throw limited; })), /HTTP 429/);
     assert.equal(clock.sleeps.length, 0);
     assert.equal(c.record?.state, "EXHAUSTED");
   });
@@ -267,7 +267,7 @@ describe("recovery controller", () => {
     const clock = fakeClock();
     const h = hooks(async () => { throw reset(); }, (n) => n !== 1);
     const c = new ProviderRecoveryController(policy({ maxUnknownReplays: 2 }), clock, 1);
-    await assert.rejects(() => c.run("rid-0", h));
+    await assert.rejects(() => c.run("rid-0", h), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.equal(h.submitted.length, 3, "initial + 2 replays, then stop");
     assert.equal(c.record?.state, "EXHAUSTED");
     assert.match(c.record?.reason ?? "", /replay budget/);
@@ -280,14 +280,14 @@ describe("recovery controller", () => {
 
     const h0 = hooks(async () => { throw reset(); });
     const c0 = new ProviderRecoveryController(policy({ maxUnknownReplays: 0 }), fakeClock(), 1);
-    await assert.rejects(() => c0.run("rid-0", h0));
+    await assert.rejects(() => c0.run("rid-0", h0), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.equal(h0.submitted.length, 1, "with no replay budget an ambiguous failure is final");
     assert.equal(h0.probes.length, 0);
   });
 
   test("recovery disabled (deadline 0) and foreign errors are surfaced unchanged", async () => {
     const c = new ProviderRecoveryController(policy({ deadlineMs: 0 }), fakeClock(), 1);
-    await assert.rejects(() => c.run("rid-0", hooks(async () => { throw refused(); })));
+    await assert.rejects(() => c.run("rid-0", hooks(async () => { throw refused(); })), /fetch failed \(cause: ECONNREFUSED\)/);
     assert.equal(c.record?.state, "NOT_RECOVERABLE");
     const foreign = new Error("egress denied");
     const c2 = new ProviderRecoveryController(policy(), fakeClock(), 1);
@@ -376,16 +376,78 @@ test("the default wait between probes is capped at 15 s, so recovery resumes soo
   for (let n = 1; n <= 40; n++) assert.ok(backoffDelayMs(n, DEFAULT_RECOVERY_POLICY, () => 1) <= 15_000);
 });
 
-import { rejectedContextWindow } from "../src/core/provider_recovery.js";
+import { classifyHttpFailure as classifyFailure, parseContextCeilingRejection, providerHints as parseHints, rejectedContextWindow } from "../src/core/provider_recovery.js";
 test("the context window a capacity rejection names is read from the common server wordings", () => {
   for (const [text, window] of [
     ['{"error":{"n_ctx":16384,"n_prompt_tokens":18000}}', 16384],
+    ['{"error":{"code":"context_window_exceeded","message":"fallback worker ceiling","available_fallback_context":65536}}', 65536],
+    ['{"available_fallback_context":65536,"error":"prompt exceeds fallback context"}', 65536],
     ["n_ctx = 8192", 8192],
     ["This model's maximum context length is 32768 tokens. However, you requested 40000 tokens", 32768],
+    ["prompt has 74200 tokens, but the configured context size is 65536 tokens", 65536],
+    ["input is too large for model with 65536 maximum context length", 65536],
     ["the request exceeds the available context size (4096 tokens)", 4096],
     ["Context size has been exceeded: context size (12288)", 12288],
     ["context window of 131072 tokens exceeded", 131072],
     ["prompt too long", undefined],
     ["maximum context length is 12 tokens", undefined],
   ] as const) assert.equal(rejectedContextWindow(text), window, text);
+
+  const fallbackMeta = parseContextCeilingRejection(
+    JSON.stringify({
+      error: {
+        code: "context_window_exceeded",
+        message: "Primary 128k worker busy; prompt exceeds fallback context ceiling",
+        available_fallback_context: 65536,
+        prompt_tokens: 78400,
+      },
+    }),
+  );
+  assert.equal(fallbackMeta.availableFallbackContext, 65536);
+  assert.equal(fallbackMeta.contextWindow, 65536);
+  assert.equal(fallbackMeta.rejectedPromptTokens, 78400);
+
+  const body400 = JSON.stringify({ error: { code: "context_window_exceeded", message: "Prompt exceeds context", available_fallback_context: 65536 } });
+  assert.deepEqual(classifyFailure(400, parseHints(undefined, body400), body400), { condition: "CAPACITY_REJECTED", execution: "NOT_EXECUTED" });
+  // Output max_tokens parameter validation and Bedrock throttling wording must not misclassify as context overflow
+  assert.deepEqual(classifyFailure(400, {}, "max_tokens must be less than 8192 (too many tokens)"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
+  assert.deepEqual(classifyFailure(400, {}, "Too many tokens per day, please wait before retrying"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
+});
+
+test("DR25 accepts complete worker counts and rejects ambiguous or requested lengths", () => {
+  for (const [message, expected] of [
+    ["maximum context length is 262,144 tokens", 262144],
+    ["maximum context length is 512k tokens", undefined],
+    ["maximum context length is 512 k tokens", undefined],
+    ["context length (10000) exceeds the available context size (4096 tokens)", 4096],
+    ["context length (10000) exceeds capacity", undefined],
+    ["requested context size: 8192 tokens", undefined],
+    ["available context size (32,768 tokens), context length (51000)", 32768],
+    ["maximum context length is 262,14 tokens", undefined],
+    ["maximum context length is 262,144,00 tokens", undefined],
+    ["maximum context length is 1,000,000 tokens", 1000000],
+    ["maximum context length is 4096.75 tokens", undefined],
+    ["maximum context length is 4096e3", undefined],
+    ["maximum context length is 4096. Please retry.", 4096],
+    ["maximum context length is 4096, but you requested 6000", 4096],
+    ["maximum context length is 4096 or 8192 tokens", undefined],
+    ["maximum context length is 4096, maximum context length is 8192", undefined],
+    ["n_ctx = 8192, maximum context length is 8192", 8192],
+    ['{"error":{"n_ctx":32768,"n_prompt_tokens":42000}}', 32768],
+    ["n_ctx: 256", 256],
+    ["n_ctx: 255", undefined],
+    ["n_ctx: 100000001", undefined],
+  ] as const) assert.equal(rejectedContextWindow(message), expected, message);
+});
+
+test("an adversarial upstream error body is classified in bounded time (no quadratic capacity-regex scan)", () => {
+  // `input length` repeated with no `exceeds` forced the unbounded `input length.*exceeds` alternative to rescan
+  // the rest of the body at every occurrence: ~34 s for a 416 KB body. The gap is now bounded.
+  const body = "input length ".repeat(32_768);
+  const started = performance.now();
+  const failure = classifyFailure(400, {}, body);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `classifying a ${body.length}-byte body took ${Math.round(elapsed)} ms`);
+  assert.notEqual(failure.condition, "CAPACITY_REJECTED", "text without an exceeds clause is not a capacity rejection");
+  assert.equal(classifyFailure(400, {}, "input length 9000 exceeds the context").condition, "CAPACITY_REJECTED");
 });

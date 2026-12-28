@@ -30,7 +30,6 @@ import type { HarnessConfig } from "../types.js";
 
 export const ENGINEERING_REVIEW_VERSION = 1;
 export const MAX_STORED_ENGINEERING_REVIEWS = 10;
-export const DEFAULT_REVIEW_MAX_STEPS = 8;
 export const MAX_REVIEW_MAX_STEPS = 12;
 export const DEFAULT_REVIEW_MAX_RETRIES = 1;
 export const MIN_REVIEW_CONTEXT_TOKENS = 4096;
@@ -220,11 +219,12 @@ export interface EngineeringReviewReport {
 }
 
 export interface EngineeringReviewBudget {
+  /** Present in historical reports with a reviewer-specific step limit. */
+  maxSteps?: number;
   contextLimit: number;
   outputAllowance: number;
   maxDiffChars: number;
   maxInlineFiles: number;
-  maxSteps: number;
   maxRetries: number;
   insufficientContext: boolean;
 }
@@ -286,8 +286,14 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function safeSessionFileStem(sessionId: string): string {
+function legacySessionFileStem(sessionId: string): string {
   return sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "session";
+}
+
+function safeSessionFileStem(sessionId: string, workspace: string): string {
+  const readable = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48) || "session";
+  const identity = createHash("sha256").update(`${sessionId}\0${path.resolve(workspace)}`).digest("hex").slice(0, 32);
+  return `${readable}-${identity}`;
 }
 
 function normalizeEndpoint(endpoint?: string): string {
@@ -588,7 +594,6 @@ export function computeReviewBudget(
     outputAllowance: normalizedOutput,
     maxDiffChars,
     maxInlineFiles: 25,
-    maxSteps: DEFAULT_REVIEW_MAX_STEPS,
     maxRetries: DEFAULT_REVIEW_MAX_RETRIES,
     insufficientContext: normalizedContext < MIN_REVIEW_CONTEXT_TOKENS,
   };
@@ -1303,14 +1308,14 @@ export async function runIndependentEngineeringReview(
     approvalMode: "read-only",
     fullAccess: false,
     yes: false,
-    maxSteps: budget.maxSteps,
-    continuation: undefined,
     plannerModel: undefined,
     coderModel: undefined,
     plannerEndpoint: undefined,
     coderEndpoint: undefined,
     plannerProvider: undefined,
     coderProvider: undefined,
+    // The review runs on reviewerTarget only: a role route would use a different model than the one the report names.
+    roleRoutes: undefined,
     taskClass: "review",
     plannerTaskClass: "review",
   };
@@ -1374,7 +1379,7 @@ export async function runIndependentEngineeringReview(
       isolation.deniedAttempts = collectDeniedAttempts(reviewerAgent);
 
       if (!result.completed) {
-        lastError = result.reason || "Reviewer did not complete its bounded review turn.";
+        lastError = result.reason || "Reviewer did not complete its review turn.";
         if (options.signal?.aborted) break;
         continue;
       }
@@ -1457,7 +1462,7 @@ export class EngineeringReviewStore {
   }
 
   public getLedgerPath(sessionId: string = this.sessionId): string {
-    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId)}.review-ledger.json`);
+    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId, this.workspace)}.review-ledger.json`);
   }
 
   public rebind(nextSessionId: string, sessionsDir?: string): void {
@@ -1476,21 +1481,24 @@ export class EngineeringReviewStore {
 
   private loadLedger(sessionId: string): ReviewLedgerData {
     const ledgerPath = this.getLedgerPath(sessionId);
-    try {
-      if (fs.existsSync(ledgerPath)) {
-        const parsed = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
-        if (parsed && typeof parsed === "object" && Array.isArray(parsed.reviews)) {
+    const legacyPath = path.join(this.sessionsDir, `${legacySessionFileStem(sessionId)}.review-ledger.json`);
+    for (const candidate of [ledgerPath, ...(legacyPath === ledgerPath ? [] : [legacyPath])]) {
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+        if (parsed && typeof parsed === "object" && parsed.sessionId === sessionId &&
+            typeof parsed.workspace === "string" && path.resolve(parsed.workspace) === this.workspace && Array.isArray(parsed.reviews)) {
           return {
             version: ENGINEERING_REVIEW_VERSION,
             sessionId,
-            workspace: typeof parsed.workspace === "string" ? parsed.workspace : this.workspace,
+            workspace: parsed.workspace,
             updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
             reviews: parsed.reviews.slice(-MAX_STORED_ENGINEERING_REVIEWS),
           };
         }
+      } catch {
+        // Corrupt or ambiguous legacy review state is not imported into this identity.
       }
-    } catch {
-      // Fall back to empty ledger if corrupted or unreadable
     }
     return {
       version: ENGINEERING_REVIEW_VERSION,

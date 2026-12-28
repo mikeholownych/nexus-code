@@ -20,6 +20,7 @@ import {
 } from "../src/core/operation_git.js";
 import type { IntegrationReceipt, OperationGitState, UnitRunResult, WorkUnit } from "../src/core/operation.js";
 import { isSandboxAvailable } from "../src/sandbox.js";
+import { exitZero } from "./helpers/expected_errors.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -110,12 +111,7 @@ function writeA(worktree: string): void {
 }
 
 function shell(cwd: string, command: string): boolean {
-  try {
-    execFileSync("bash", ["-c", command], { cwd, stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
+  return exitZero(() => execFileSync("bash", ["-c", command], { cwd, stdio: "ignore" }));
 }
 
 /** The integration branch is where it was, with nothing left over from a refused merge. */

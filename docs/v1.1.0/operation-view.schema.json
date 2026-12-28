@@ -33,7 +33,7 @@
       ],
       "properties": {
         "schemaVersion": {
-          "const": 4
+          "const": 5
         },
         "id": {
           "type": "string"
@@ -62,8 +62,6 @@
           "additionalProperties": false,
           "required": [
             "elapsedMs",
-            "limitMs",
-            "remainingMs",
             "historyComplete",
             "intervalOpen"
           ],

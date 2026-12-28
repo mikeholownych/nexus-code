@@ -1,7 +1,8 @@
 /**
  * Who a process is, for code that later signals, adopts or waits on it. The kernel reuses pids, so a pid alone names
  * whatever process holds it now: identity is the pid, the time the kernel started it and the boot it belongs to.
- * Linux only (`/proc`); elsewhere every reader answers undefined and nothing matches.
+ * `systemProcessIdentity` is Linux only (`/proc`): elsewhere it answers undefined and nothing matches.
+ * `hostProcessIdentity` also identifies processes on macOS, for callers that opt in.
  */
 import * as fs from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -64,6 +65,37 @@ export function bootId(): string | undefined {
 
 export const systemProcessIdentity: ProcessIdentityReader = { startTicks: processStartTicks, bootId };
 
+/** Runs one read-only system command and returns its output, or undefined when it fails. */
+export type IdentityCommandRunner = (command: string, args: readonly string[]) => string | undefined;
+
+const runIdentityCommand: IdentityCommandRunner = (command, args) => {
+  // A fixed locale and zone: the start time is compared as text, possibly between processes with different environments.
+  const result = spawnSync(command, [...args], { encoding: "utf8", timeout: 5_000, env: { LC_ALL: "C", TZ: "UTC" } });
+  return result.status === 0 ? result.stdout : undefined;
+};
+
+/**
+ * macOS identities: the boot session UUID and the start time `ps` reports (to the second). A zombie counts as gone,
+ * as on Linux, and anything that cannot be read matches nothing.
+ */
+export function darwinProcessIdentity(run: IdentityCommandRunner = runIdentityCommand): ProcessIdentityReader {
+  let boot: string | undefined;
+  return {
+    startTicks(pid) {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+      const line = run("/bin/ps", ["-o", "stat=,lstart=", "-p", String(pid)])?.trim();
+      const match = line ? /^(\S+)\s+(.+)$/.exec(line) : null;
+      return match && !match[1].startsWith("Z") ? match[2] : undefined;
+    },
+    bootId() {
+      boot ??= run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])?.trim() || undefined;
+      return boot;
+    },
+  };
+}
+
+export const hostProcessIdentity: ProcessIdentityReader = process.platform === "darwin" ? darwinProcessIdentity() : systemProcessIdentity;
+
 /** The identity of a live process, or undefined when it is gone or cannot be identified. */
 export function identityOf(pid: number, reader: ProcessIdentityReader = systemProcessIdentity): ProcessIdentity | undefined {
   const startTicks = reader.startTicks(pid);
@@ -122,13 +154,16 @@ export const startedAt = processStartTicks;
 export class ProcessTreeMemory {
   private readonly seen = new Map<number, string>();
 
+  /** The host reader by default: without a start time nothing is remembered, and macOS has no `/proc` to read one from. */
+  constructor(private readonly reader: Pick<ProcessIdentityReader, "startTicks"> = hostProcessIdentity) {}
+
   /** Lists what is below `root` (when it is still ours to search) and below everything remembered, and remembers it. */
   remember(root: number | undefined): void {
     const roots = [...(root === undefined ? [] : [root]), ...this.survivors()];
     if (!roots.length) return;
     for (const pid of descendants(roots)) {
       if (this.seen.has(pid)) continue;
-      const started = startedAt(pid);
+      const started = this.reader.startTicks(pid);
       if (started !== undefined) this.seen.set(pid, started);
     }
   }
@@ -139,14 +174,14 @@ export class ProcessTreeMemory {
     for (const line of (listing.stdout ?? "").split("\n")) {
       const [pid, group] = line.trim().split(/\s+/).map(Number);
       if (group !== pgid || !(pid > 0) || this.seen.has(pid)) continue;
-      const started = startedAt(pid);
+      const started = this.reader.startTicks(pid);
       if (started !== undefined) this.seen.set(pid, started);
     }
   }
 
   /** The remembered processes that are still the same processes. */
   survivors(): number[] {
-    return [...this.seen].filter(([pid, started]) => startedAt(pid) === started).map(([pid]) => pid);
+    return [...this.seen].filter(([pid, started]) => this.reader.startTicks(pid) === started).map(([pid]) => pid);
   }
 
   /** Signals every remembered process that is still the same process. */

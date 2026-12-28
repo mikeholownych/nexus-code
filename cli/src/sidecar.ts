@@ -1,6 +1,16 @@
+import { OperationStore } from "./core/operation_runner.js";
+import { latestWorkspaceSessionId } from "./session.js";
+import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
+import { SnapshotCounter, type MemorySummary, type RulesSummary } from "./session_summaries.js";
+import { sessionGoalAttachment } from "./goal.js";
+import type { GoalRecord } from "./goal_reducer.js";
+import type { GoalProgressState } from "./core/goal_progress.js";
+import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
+import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { inspectGateAsync } from "./worktrunk/gate_async.js";
 import { forIntegrator } from "./core/context_admission.js";
@@ -11,9 +21,9 @@ import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
-import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
+import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError, providerKey } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
-import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
+import { auditCompactionsOnResume, type ApprovalDecisionContext } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
 import { isNexusDirPermissive } from "./doctor.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
@@ -26,9 +36,8 @@ import { DENIED_BY_OPERATOR, EvidenceLedger, LastTurn, MAX_DETAIL, MAX_DIFF_DETA
 import { countDiffLines, previewDiff, visibleControls } from "./file_diff.js";
 import type { ChatMessage, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
-import { STEERING_PREFIX } from "./core/objective.js";
 import type { ValidationReceipt } from "./core/candidate.js";
-import { UsageLedger, type InferenceReceipt } from "./usage.js";
+import { UsageLedger, type TurnUsageReceipt } from "./usage.js";
 import type { TurnUsage } from "./protocol.js";
 
 /** A receipt is attributable only to this turn's own passing verification and still-valid candidate. */
@@ -49,7 +58,7 @@ export function bindTurnReceiptId(receipt: ValidationReceipt | null, turn: TurnR
 }
 
 /** Sum complete provider-reported fields for one turn; ambiguous requests suppress the aggregate. */
-export function sumTurnUsage(receipts: readonly InferenceReceipt[]): TurnUsage | undefined {
+export function sumTurnUsage(receipts: readonly TurnUsageReceipt[]): TurnUsage | undefined {
   if (receipts.length === 0 || receipts.some((receipt) => receipt.usageConfidence !== "provider" || receipt.usage === undefined)) {
     return undefined;
   }
@@ -86,11 +95,12 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   const value = args.trim().toLowerCase();
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
-  if (name === "review") return true;
+  if (name === "review" || name === "rules") return true;
+  if (name === "init") return value === "--preview";
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
-  if (name === "batch") return /^(?:plan\s+show)(?:\s|$)/.test(value);
   if (name === "knowledge") return !value || /^(?:suggestions|show-suggestion|show-source|audit)(?:\s|$)/.test(value);
   if (name === "plan" || name === "requirements") return !value;
   if (name === "skill") return !value || !/^(init)(?:\s|$)/.test(value);
@@ -134,22 +144,30 @@ import { SlashHost, SlashOutcome, SlashSpec, errorText, findSlash, secondaryWork
 import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
-import { cancelLocalEndpointSetup, clearLocalEndpointSetup, clearLocalEndpointSetupAfterSelectionFailure, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { originOf } from "./providers.js";
+import { explicitOverrideMessage, refreshSavedProviderManifestAtStart, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import type { DiscoveryWaterfallOptions, TofuPromptContext } from "./provider/discovery.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
-import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
+import { AmbiguousSessionResumeError, SessionIdentityMismatchError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
 import { verifyFlightLog } from "./flight.js";
 
+/** The two forms of a line whose content depends on what each socket client negotiated. */
+export interface SocketLines { readonly plain: string; readonly negotiated: string }
+
 export interface SidecarOptions {
   sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
-  write: (line: string) => void;
+  write: (line: string, controllerOnly?: boolean, socketLines?: SocketLines) => void;
+  /** Whether a socket client that negotiated is attached: it receives goal, rules and memory even if the stdio parent never negotiates. */
+  negotiatedClientAttached?: () => boolean;
   mode?: ApprovalMode;
   onShutdown?: () => void;
   /** Session to continue: an id, or "latest". */
@@ -160,19 +178,29 @@ export interface SidecarOptions {
   historyFile?: string;
   /** Experimental features this sidecar offers; defaults to EXPERIMENTAL_FEATURES (tests inject a list). */
   experimentalFeatures?: readonly string[];
+  /** Where auto-discovery looks for servers, in place of the local network and the usual ports. */
+  discovery?: Pick<DiscoveryWaterfallOptions, "mdns" | "disableMdns" | "localhostCandidates">;
 }
 
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
 export class SidecarServer {
   private readonly app: ApplicationCore;
-  private readonly write: (line: string) => void;
+  private readonly write: NonNullable<SidecarOptions["write"]>;
+  private readonly negotiatedClientAttached: () => boolean;
   private readonly onShutdown: () => void;
   private mode: ApprovalMode;
   private alwaysApprove = false;
   private activeTurn?: Promise<void>;
   private turnAbort?: AbortController;
   private sideQuestionAbort?: AbortController;
-  private pendingApproval?: { requireOperatorDecision: boolean; id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
+  private pendingApproval?: {
+    requireOperatorDecision: boolean;
+    id: string;
+    tool: string;
+    markOperatorDeclined: () => void;
+    settle: (approved: boolean) => void;
+    event: SidecarEvent;
+  };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
   /** The last approval was settled by the operator's Deny, not by a cancel or a shutdown. */
@@ -184,21 +212,41 @@ export class SidecarServer {
   private readonly fullHistoryReplay: boolean;
   private readonly history: string[];
   private sessionId: string;
+  private goalSnapshot: GoalProgressSnapshot | null = null;
+  private readonly rulesCounter = new SnapshotCounter();
+  private readonly memoryCounter = new SnapshotCounter();
+  private goalSequence = 0;
+  private goalPublishTimer?: ReturnType<typeof setTimeout>;
+  private pendingGoalContinue?: { id: string; session: string };
+  private goalRecord?: GoalRecord;
+  /** When this session record was first created: fixed for the life of the id, so `updatedAt` alone advances on later saves. */
+  private sessionCreatedAt?: string = new Date().toISOString();
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
   private activeSpec?: SlashSpec;
   private readonly evidence = new EvidenceLedger();
+  private readonly childStream = new ChildDetailStream();
+  private readonly childSubscriptions = new Set<string>();
+  private readonly childTargets = new Map<string, number>();
+  private readonly childIds = new Map<string, number>();
+  private readonly childStableIds = new Map<number, string>();
+  private readonly sessionAttachments = new Map<string, string>();
+  private readonly steeringMessages = new Map<string, { text: string; attachment_ids?: string[] }>();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
+  /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
+  private readonly deniedCallIds = new Map<string, string>();
   private lastTurn: LastTurn | null = null;
   /** Steering ids already received: a resend is acknowledged, never applied twice. */
   private readonly steerSeen = new Set<string>();
   /** Steering that arrived as a turn was finishing: it starts a follow-up turn once that turn ends. */
-  private followUps: Array<{ id: string; text: string }> = [];
+  private followUps: Array<{ id: string; text: string; attachment_ids?: string[] }> = [];
+  private readonly turnCheckpoints = new Map<string, { id: string; turnId: string }>();
   /** /compact requests made while a command (not an agent turn) ran: run as their own job when it finishes. */
   private pendingCompactions: Array<{ ids: string[]; llm: boolean }> = [];
   /** Title of the session record (the latest turn's prompt), kept by saves made outside a turn. */
   private sessionTitle?: string;
   private readonly startupProbeAbort = new AbortController();
+  private readonly discovery: SidecarOptions["discovery"];
   /** Why start-up found no usable provider (D-07); cleared when a later probe succeeds. A prompt re-checks it before a turn starts. */
   private providerProblem?: StartupEndpointProblem;
   /** The start-up probe in flight (at most 3 s); a prompt waits for it so it is gated like any later one. */
@@ -215,12 +263,14 @@ export class SidecarServer {
   constructor(options: SidecarOptions) {
     this.app = options.app;
     this.write = options.write;
+    this.negotiatedClientAttached = options.negotiatedClientAttached ?? (() => false);
     const config = this.app.getConfig();
     this.mode = options.mode ?? config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review");
     this.app.getAgent().setIntegratorSessionKind?.(options.sessionKind ?? "sidecar");
     this.app.getAgent().setApprovalMode(this.mode);
     this.onShutdown = options.onShutdown ?? (() => {});
     this.resume = options.resume;
+    this.discovery = options.discovery;
     this.fullHistoryReplay = options.fullHistoryReplay ?? false;
     this.sessionId = this.app.getSessionManager().generateSessionId();
     this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
@@ -245,7 +295,8 @@ export class SidecarServer {
       const safe = event && formatSafeSidecarEvent(event);
       return safe ? [encodeEvent(safe)] : [];
     });
-    return { common: lines([this.helloEvent(), this.sessionStateEvent()]), controller: lines([this.pendingApproval?.event]) };
+    const state = this.sessionStateEvent();
+    return { common: lines([this.helloEvent(), plainState(state)]), controller: lines([this.pendingApproval?.event]) };
   }
 
   socketMayDriveTurns(): boolean {
@@ -260,8 +311,8 @@ export class SidecarServer {
     } catch (err) {
       resumed = { ok: false, message: `Could not resume ${this.resume ?? "latest"}: ${errorText(err)}` };
     }
-    // A resume that found nothing to restore is a fresh start: the model detection it skipped runs now.
-    if (this.resume && !resumed?.ok) void this.app.getAgent().detectPlaceholderModel();
+    // A failed requested resume remains blocked instead of silently creating a replacement conversation.
+    if (this.resume && !resumed?.ok) this.resumeRecoveryRequired = true;
     this.emitSessionState();
     if (resumed) this.emit({ type: "notice", text: resumed.message });
     if (isNexusDirPermissive()) {
@@ -275,6 +326,11 @@ export class SidecarServer {
         this.emit({ type: "notice", ...noProviderNotice(problem) });
       }
     }).catch(() => {});
+    void refreshSavedProviderManifestAtStart(this.app.getAgent(), {}, (text) => {
+      if (!this.shutdownPromise) this.emit({ type: "notice", text });
+    }).then((refreshed) => {
+      if (refreshed && !this.shutdownPromise) this.emitSessionState();
+    });
   }
 
   /** Resolves once no turn is running. */
@@ -354,8 +410,30 @@ export class SidecarServer {
           this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
           return;
         }
-        this.steer(command.id, command.text);
+        this.steer(command.id, command.text, command.attachment_ids);
         return;
+      case "attachment.store":
+        if ((!this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.size >= 256) ||
+            (this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.get(command.attachment_id) !== command.text)) {
+          this.emit({ type: "error", id: command.id, code: "BAD_REQUEST", message: "Attachment store is full or the id already names different content." });
+          return;
+        }
+        this.sessionAttachments.set(command.attachment_id, command.text);
+        this.emit({ type: "attachment.stored", id: command.id, attachment_id: command.attachment_id });
+        return;
+      case "child.steer": {
+        const ids = command.attachment_ids;
+        const dispatch = command.child_id ? this.childIds.get(command.child_id)
+          : command.key?.session === this.sessionId ? this.childTargets.get(childKey(command.key)) : undefined;
+        const context = this.attachmentContext(ids);
+        const status = dispatch === undefined || context === undefined
+          ? "rejected" : this.app.getAgent().steerDelegatedChild(dispatch, command.id, command.text, context);
+        this.emit({ type: "steer.ack", id: command.id, status,
+          ...(command.child_id ? { child_id: command.child_id } : {}),
+          message: status === "rejected" ? "Child steering was not accepted; your message is back in the composer." : "Child steering " + status + ".",
+          ...(status === "rejected" ? { text: command.text, ...(ids?.length ? { attachment_ids: ids } : {}) } : {}) });
+        return;
+      }
       case "cancel":
         this.cancel();
         return;
@@ -381,6 +459,24 @@ export class SidecarServer {
         }
         this.slash(command.id, command.command, command.args);
         return;
+      case "child.subscribe":
+      case "child.unsubscribe": {
+        const key = command.key;
+        const id = childKey(key);
+        if (command.type === "child.unsubscribe") {
+          this.childSubscriptions.delete(id);
+          return;
+        }
+        const snapshot = key.session === this.sessionId ? this.childStream.snapshot(key) : undefined;
+        if (!snapshot) {
+          this.emit({ type: "error", id: "child:" + key.child, code: "NOT_FOUND", message: "Child detail is unavailable for this session." });
+          return;
+        }
+        this.childSubscriptions.add(id);
+        if (this.childSubscriptions.size > 256) this.childSubscriptions.delete(this.childSubscriptions.values().next().value!);
+        this.emit({ type: "child.snapshot", snapshot });
+        return;
+      }
       case "tool.detail":
       case "receipt":
         try {
@@ -416,6 +512,7 @@ export class SidecarServer {
         this.modelLists.get(command.id)?.abort();
         this.signIns.get(command.id)?.cancel();
         this.signIns.delete(command.id);
+        this.endpointSetups.get(command.id)?.abort();
         cancelLocalEndpointSetup(command.id);
         return;
       case "provider.local-cancel":
@@ -460,6 +557,8 @@ export class SidecarServer {
     this.negotiated = { protocol, experimental: experimental ? this.experimentalOffered : [] };
     this.unsupportedProtocol = undefined;
     this.emit({ type: "initialized", id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [...this.negotiated.experimental] });
+    this.emitSessionState();
+    this.continueAttachedGoal();
   }
 
   /**
@@ -482,6 +581,13 @@ export class SidecarServer {
   /** Model-list fetches in flight, by request id: a new list, provider.cancel or shutdown stops them. */
   private modelLists = new Map<string, AbortController>();
 
+  /** Endpoint setups in progress, by request id: provider.cancel stops one, its open question included. */
+  private endpointSetups = new Map<string, AbortController>();
+  /** The search for a server that is in progress. A second one could replace what the first saved before the session moves to it. */
+  private discoverySetup?: AbortController;
+  /** Moves to another server that wait for the running turn to end, oldest first. */
+  private readonly pendingMoves = new Set<() => void>();
+
   private async modelsList(id: string): Promise<void> {
     // Only the newest list matters: the picker that asked for an older one is gone.
     for (const older of this.modelLists.values()) older.abort();
@@ -500,22 +606,90 @@ export class SidecarServer {
   /** Switching models between turns is the operator's choice; during a turn it is refused like any command. */
   private modelSelect(id: string, provider: string, model: string): void {
     if (this.rejectBusy(id)) return;
-    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model });
-    if (!r.ok && provider === "appliance") clearLocalEndpointSetupAfterSelectionFailure();
+    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model }, id);
+    if (!r.ok && provider === "appliance") clearLocalEndpointSetup(id);
     this.emit({ type: "model.result", id, success: r.ok, message: r.message });
     if (r.ok) this.emitSessionState();
+  }
+
+  private async promptTofuInSidecar(id: string, ctx: TofuPromptContext, signal: AbortSignal): Promise<boolean> {
+    return this.requestApproval(
+      `provider-tofu-${id}`,
+      signal,
+      DELIBERATE_APPROVAL,
+      {
+        action: ctx.prompt,
+        host: ctx.hostPort,
+        fingerprint: `SHA256:${ctx.fingerprint256}`,
+      },
+      true,
+    );
   }
 
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
+    if (this.endpointSetups.has(id)) { // a cancel names a setup by its id; no result here, which would seem to end the first one
+      this.emit({ type: "error", id, code: "BAD_REQUEST", message: `A connection request with id ${id} is not finished. Use another id.` });
+      return;
+    }
+    if (method === "auto-discover" && this.discoverySetup) {
+      result(false, "Another search for a server is not finished. Answer its question, wait until the current turn ends, or cancel it.");
+      return;
+    }
+    const setup = new AbortController();
+    if (method === "auto-discover") this.discoverySetup = setup;
+    this.endpointSetups.set(id, setup);
+    const signal = AbortSignal.any([setup.signal, this.startupProbeAbort.signal]);
     try {
+      if (method === "auto-discover") {
+        const discovered = await runAutoDiscoveryHandshake({
+          ...this.discovery,
+          ignoreSavedConfig: true,
+          persistPlainLocalhost: true,
+          signal,
+          callbacks: {
+            onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx, signal),
+            onPromptUse: (request) =>
+              this.requestApproval(`provider-use-${id}`, signal, DELIBERATE_APPROVAL, { action: request.prompt, host: request.origin }, true),
+            ...(key ? { onPromptApiKey: async () => key } : {}),
+          },
+        });
+        if (discovered.status === "configured") {
+          const { providerId, endpoint, model, displayName } = discovered;
+          const adopted = await this.adoptEndpoint(displayName, { provider: providerId, endpoint, model, apiKey: providerKey(providerId) }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
+          return;
+        }
+        if (discovered.status === "configured_localhost") {
+          const { displayName, endpoint, model = "local-model" } = discovered.local;
+          const adopted = await this.adoptEndpoint(displayName, { endpoint, model }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
+          return;
+        }
+        const msg =
+          "message" in discovered
+            ? discovered.message
+            : discovered.status === "explicit_override"
+            ? explicitOverrideMessage(discovered.source)
+            : discovered.status === "untrusted_tls"
+              ? `TLS certificate at ${discovered.hostPort} was not trusted.`
+              : "No LAN or localhost inference provider was discovered.";
+        result(false, msg);
+        return;
+      }
       if (provider === "appliance" && method === "local-endpoint") {
         if (!endpoint) {
           result(false, "An endpoint URL is required.");
           return;
         }
-        const prepared = await prepareLocalEndpoint(this.app.getConfig(), endpoint, key ?? "", id);
+        const prepared = await prepareLocalEndpoint(
+          this.app.getConfig(),
+          endpoint,
+          key ?? "",
+          id,
+          (ctx) => this.promptTofuInSidecar(id, ctx, signal),
+        );
         if (!prepared.cancelled) result(prepared.ok, prepared.message);
         return;
       }
@@ -544,11 +718,61 @@ export class SidecarServer {
     } catch (err) {
       this.signIns.delete(id);
       result(false, String((err as Error).message ?? err));
+    } finally {
+      this.endpointSetups.delete(id);
+      if (this.discoverySetup === setup) this.discoverySetup = undefined;
     }
   }
 
-  private steerAck(id: string, status: SteerStatus, message: string, text?: string): void {
-    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}) });
+  /**
+   * Moves the session to an endpoint the operator just accepted: they allowed task content to go there. A running turn
+   * keeps the server it started with, so the move waits for it. Returns false when the setup is cancelled before that.
+   */
+  private adoptEndpoint(name: string, target: EndpointTarget, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!this.activeTurn) {
+      this.moveToEndpoint(target);
+      return Promise.resolve(true);
+    }
+    this.emit({ type: "notice", text: `${name} is saved. This session moves to it when the current turn ends.` });
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => {
+        this.pendingMoves.delete(move);
+        resolve(false);
+      };
+      const move = () => {
+        signal.removeEventListener("abort", onAbort);
+        try {
+          this.moveToEndpoint(target);
+          resolve(true);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      this.pendingMoves.add(move);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private moveToEndpoint(target: EndpointTarget): void {
+    const origin = originOf(target.endpoint);
+    this.app.getAgent().setInferenceTarget({
+      ...target,
+      ...(target.apiKey && origin ? { credentialOrigin: origin } : {}),
+      authorizedDisclosureOrigins: [...new Set([...(this.app.getConfig().authorizedDisclosureOrigins ?? []), ...(origin ? [origin] : [])])],
+    });
+    this.emitSessionState();
+  }
+
+  private steerAck(id: string, status: SteerStatus, message: string, text?: string, attachment_ids?: string[]): void {
+    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}),
+      ...(attachment_ids?.length ? { attachment_ids } : {}) });
+  }
+
+  private attachmentContext(ids?: string[]): string | undefined {
+    if (!ids?.length) return "";
+    if (ids.some(id => !this.sessionAttachments.has(id))) return;
+    return ids.map(id => `\n\n[Attachment ${id}]\n${this.sessionAttachments.get(id)}`).join("");
   }
 
   /**
@@ -556,7 +780,12 @@ export class SidecarServer {
    * finishing it starts a follow-up turn; if nothing is running it starts a turn. Never applied twice, never dropped
    * without telling the client (which then gets the text back).
    */
-  private steer(id: string, text: string): void {
+  private steer(id: string, text: string, attachment_ids?: string[]): void {
+    const context = this.attachmentContext(attachment_ids);
+    if (context === undefined) {
+      this.steerAck(id, "rejected", "Unknown attachment; your message is back in the composer.", text, attachment_ids);
+      return;
+    }
     // Seen by this process, or recorded in the session's objective ledger (applied before a restart and resume).
     if (this.steerSeen.has(id) || this.app.getAgent().getObjective()?.steering.some((s) => s.id === id) || this.app.getAgent().getObjective()?.steeringConflicts?.some((c) => c.id === id)) {
       this.steerAck(id, "duplicate", "Already received; it is not applied again.");
@@ -564,33 +793,34 @@ export class SidecarServer {
     }
     this.steerSeen.add(id);
     if (this.shutdownPromise) {
-      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text);
+      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text, attachment_ids);
       return;
     }
     if (!this.activeTurn) {
       this.runJob(id, undefined, (signal) =>
-        this.gatedTurn(id, text, signal, {
+        this.gatedTurn(id, text + context, signal, {
           admitted: () => {
             this.history.push(text.trim());
             this.steerAck(id, "applied", "Nothing was running, so your message started a new turn.");
           },
-          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text),
+          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text, attachment_ids),
         }),
       );
       return;
     }
     if (this.activeSpec) {
       const name = this.activeSpec.name === "!" ? "!" : `/${this.activeSpec.name}`;
-      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text);
+      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text, attachment_ids);
       return;
     }
     // Messages already waiting for their own turn come first: a later one never overtakes them.
     if (this.followUps.length) {
-      this.followUps.push({ id, text });
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
-    const queued = this.app.getAgent().queueSteering(id, text);
+    this.steeringMessages.set(id, { text, attachment_ids });
+    const queued = this.app.getAgent().queueSteering(id, text + context);
     if (queued.status === "queued") {
       this.history.push(text.trim());
       this.steerAck(id, "queued", "Steering queued; the agent applies it at its next step.");
@@ -603,11 +833,15 @@ export class SidecarServer {
     if (queued.status === "conflict") {
       const negates = (queued.requirements ?? []).join(", ");
       if (queued.held) this.steerAck(id, "held", `Held: this would drop ${negates}. Nothing changed; decide on the approval prompt.`);
-      else this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text);
+      else {
+        this.steeringMessages.delete(id);
+        this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text, attachment_ids);
+      }
       return;
     }
     if (queued.status === "no_active_turn") {
-      this.followUps.push({ id, text });
+      this.steeringMessages.delete(id);
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
@@ -623,22 +857,21 @@ export class SidecarServer {
   private startFollowUp(): void {
     const next = this.followUps.shift()!;
     this.runJob(next.id, undefined, (signal) =>
-      this.gatedTurn(next.id, next.text, signal, {
+      this.gatedTurn(next.id, next.text + (this.attachmentContext(next.attachment_ids) ?? ""), signal, {
         admitted: () => {
           this.history.push(next.text.trim());
           this.steerAck(next.id, "applied", "Applied as a follow-up turn.");
         },
         refused: (message) => {
           // The messages behind it would be refused too: return them now, in order, rather than probing again for each.
-          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text);
+          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text, f.attachment_ids);
         },
       }),
     );
   }
 
   private cancel(): void {
-    for (const f of this.followUps) this.steerAck(f.id, "cancelled", "Cancelled with the turn before it could start; your message is back in the composer.", f.text);
-    this.followUps = [];
+    this.returnFollowUps();
     this.dropPendingCompactions("cancelled with the running work");
     const spec = this.activeSpec;
     if (this.activeTurn && spec && !spec.cancellable) {
@@ -647,6 +880,10 @@ export class SidecarServer {
       return;
     }
     this.turnAbort?.abort(new Error("operator cancel"));
+  }
+
+  private returnFollowUps(): void {
+    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text, f.attachment_ids);
   }
 
   /** Reports BUSY for `id` when a turn or command is running or the sidecar is shutting down. */
@@ -703,6 +940,9 @@ export class SidecarServer {
     void body(abort.signal)
       .catch((err) => this.emit({ type: "error", id, code: "INTERNAL", message: errorText(err) }))
       .finally(() => {
+        // Before anything else can start: the next turn, a queued one too, runs on the server that was chosen.
+        for (const move of [...this.pendingMoves]) move();
+        this.pendingMoves.clear();
         this.activeTurn = undefined;
         this.turnAbort = undefined;
         this.activeSpec = undefined;
@@ -713,8 +953,16 @@ export class SidecarServer {
           settle();
           this.runJob(pending[0].ids[0], findSlash("compact"), async (signal) => {
             for (const p of pending) {
-              const result = await this.app.getAgent().compactNow(p.llm, signal);
-              this.compactionResult(p.ids, result.ok, result.message);
+              if (signal.aborted || this.shutdownPromise) {
+                this.compactionResult(p.ids, false, "/compact was not run: cancelled.");
+                continue;
+              }
+              try {
+                const result = await this.app.getAgent().compactNow(p.llm, signal);
+                this.compactionResult(p.ids, result.ok, result.message);
+              } catch (error) {
+                this.compactionResult(p.ids, false, errorText(error));
+              }
             }
           });
           return;
@@ -728,6 +976,8 @@ export class SidecarServer {
         }
         this.emitSessionState();
         settle();
+        if (this.pendingGoalContinue && this.negotiated && !this.shutdownPromise)
+          queueMicrotask(() => this.continueAttachedGoal());
       });
   }
 
@@ -773,17 +1023,34 @@ export class SidecarServer {
 
   private observerFor(turnId: string, durable = false): AgentObserver {
     const open = new Map<number, string>();
+    const children = new Map<number, ChildKey>();
+    const childProfiles = new Map<number, string>();
     const refusals = new Set<number>();
     // The evidence ledger is a sink of its own, so its copy of the tool name is sanitized before it is stored; the events carry the raw name.
     return {
+      onChildDetail: ({ dispatch, kind, text }) => {
+        const key = children.get(dispatch);
+        if (key && key.session === this.sessionId) {
+          this.appendChildDetail(key, kind, text);
+          if (kind === "status" && (text === "running" || text === "needs_input"))
+            this.emit({ type: "child.status", key, ...(this.childStableIds.get(dispatch) ? { child_id: this.childStableIds.get(dispatch) } : {}), profile: childProfiles.get(dispatch) ?? "delegate", status: text });
+          if (this.anyNegotiated() && kind === "status" && text === "running") this.emitSessionState();
+        }
+      },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
-      onToolStart: ({ dispatch, callId, tool: rawTool, args }) => {
+      onToolStart: ({ dispatch, callId, tool: rawTool, args, child_id: childId }) => {
         const tool = rawTool;
         const subject = toolSubject(args, rawTool);
         const detail = tool === "spawn_subagent" ? delegateInputLabels(subject, args.inputs, durable) : args;
         const evidence = this.evidence.start(turnId, redactThenCap(rawTool, 200), subject, detail);
         open.set(dispatch, evidence);
-        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
+        if (tool === "spawn_subagent" && [this.sessionId, callId, evidence].every(v => v.length > 0 && Buffer.byteLength(v) <= 160)) {
+          children.set(dispatch, { session: this.sessionId, parent: callId, child: evidence });
+          this.childTargets.set(childKey(children.get(dispatch)!), dispatch);
+          childProfiles.set(dispatch, subject);
+          if (childId) { this.childIds.set(childId, dispatch); this.childStableIds.set(dispatch, childId); }
+        }
+        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(childId ? { child_id: childId } : {}), ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
       },
       onToolEnd: ({ dispatch, callId, tool: rawTool, success, output, error, denied, delegate }) => {
         const tool = rawTool;
@@ -793,9 +1060,30 @@ export class SidecarServer {
         const evidence = open.get(dispatch) ?? (refused ? this.evidence.start(turnId, tool, delegate.profile, {}) : "");
         if (tool === "spawn_subagent" && !evidence) return;
         open.delete(dispatch);
+        const child = children.get(dispatch);
+        if (child) {
+          const stableChildId = this.childStableIds.get(dispatch);
+          this.childTargets.delete(childKey(child));
+          childProfiles.delete(dispatch);
+          for (const [id, target] of this.childIds) if (target === dispatch) this.childIds.delete(id);
+          this.childStableIds.delete(dispatch);
+          const outcome = delegate?.outcome ?? (success ? "completed" : "failed");
+          const status = outcome === "invalid" || outcome === "not_started" || outcome === "denied" ? "blocked" : outcome;
+          this.appendChildDetail(child, "status", status);
+          this.emit({ type: "child.status", key: child, ...(stableChildId ? { child_id: stableChildId } : {}), profile: delegate?.profile ?? "delegate", status });
+          this.childStream.finish(child);
+          if (this.anyNegotiated()) this.emitSessionState();
+        }
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
         this.evidence.end(evidence, success, output, error, declined);
+        if (declined && evidence) {
+          this.deniedCallIds.set(evidence, callId);
+          const deniedRecord = this.readDeniedApprovalsFor(this.sessionId).find((entry) => entry.callId === callId);
+          if (deniedRecord?.proposedDiffPreview) {
+            this.evidence.attachDiff(evidence, deniedRecord.proposedDiffPreview);
+          }
+        }
         const record = this.evidence.get(evidence);
         if (record && tool === "spawn_subagent") {
           record.delegate = delegate ?? {profile: record.subject, outcome: declined ? "denied" : success ? "completed" : "failed"};
@@ -831,6 +1119,11 @@ export class SidecarServer {
           ...(subject ? { subject: subject } : {}),
         }),
       onFileChange: ({ dispatch, callId, path: file, change }) => {
+        const checkpoint = this.turnCheckpoints.get(turnId);
+        if (checkpoint) {
+          try { this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [file]); }
+          catch (error) { this.emit({ type: "notice", text: `Could not record the turn checkpoint path: ${errorText(error)}` }); }
+        }
         const evidence = open.get(dispatch) ?? "";
         const safe = formatSafeSidecarText(change.diff);
         const fullPath = this.keepOperationDiff(evidence, callId, safe);
@@ -864,29 +1157,51 @@ export class SidecarServer {
       onNotice: (text) => this.emit({ type: "notice", text: text }),
       onCompaction: ({ id, ok, message }) => this.compactionResult([id], ok, message),
       onSteering: ({ id, status, step, text, reason }) => {
+        const original = this.steeringMessages.get(id);
+        this.steeringMessages.delete(id);
         if (status === "applied") this.steerAck(id, "applied", `Applied at step ${step}.`);
-        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, text);
+        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, original?.text ?? text, original?.attachment_ids);
       },
     };
   }
 
+  private appendChildDetail(key: ChildKey, kind: ChildKind, text: string): void {
+    if (key.session !== this.sessionId) return;
+    // The first gate and input details arrive before "running"; only a call refused before it started leaves no history.
+    if (!this.childStream.has(key) && kind === "status" && text !== "running" && text !== "needs_input") return;
+    const event = this.childStream.append(key, kind, text);
+    if (event && this.childSubscriptions.has(childKey(key))) this.emit({ type: "child.detail", event });
+  }
+
   /** The running turn's budget as the client shows it: total steps (across segments) and the time limit. */
-  private budget(): { max_steps: number; max_minutes?: number } {
+  private budget(): { max_steps?: number; max_minutes?: number } {
     const config = this.app.getConfig();
     const continuation = config.continuation;
     // Only limits the operator set are shown as limits; an unbounded budget sends none (the client shows "step N").
     if (!continuation) return { max_steps: config.maxSteps };
     return {
       ...(Number.isFinite(continuation.maxTotalSteps) ? { max_steps: continuation.maxTotalSteps } : {}),
-      ...(Number.isFinite(continuation.maxTurnMinutes) ? { max_minutes: continuation.maxTurnMinutes } : {}),
-    } as { max_steps: number; max_minutes?: number };
+      ...(Number.isFinite(continuation.maxTurnMinutes) ? { max_minutes: Math.ceil(continuation.maxTurnMinutes!) } : {}),
+    } as { max_steps?: number; max_minutes?: number };
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
-    return (tool: string, args: Record<string, unknown>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
+    return (
+      tool: string,
+      args: Record<string, unknown>,
+      question?: AbortSignal,
+      options?: { requireOperatorDecision?: boolean; onApprovalContext?: (ctx: ApprovalDecisionContext) => void },
+    ) => {
       const requireOperatorDecision = options?.requireOperatorDecision === true;
       if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args, requireOperatorDecision);
+      return this.requestApproval(
+        turnId,
+        question ? AbortSignal.any([signal, question]) : signal,
+        tool,
+        args,
+        requireOperatorDecision,
+        options?.onApprovalContext,
+      );
     };
   }
 
@@ -907,10 +1222,12 @@ export class SidecarServer {
       let checkpointReady = false;
       while (!checkpointReady) {
         try {
-          this.app.getCheckpointManager().createCheckpoint(
+          const checkpointTurn = randomUUID();
+          const savedCheckpoint = this.app.getCheckpointManager().createCheckpoint(
             checkpoint,
-            allowSensitiveCheckpoint ? { allowSensitive: true } : undefined,
+            { turnId: checkpointTurn, ...(allowSensitiveCheckpoint ? { allowSensitive: true } : {}) },
           );
+          this.turnCheckpoints.set(turnId, { id: savedCheckpoint.id, turnId: checkpointTurn });
           const previousApprovalMode = agent.getApprovalMode();
           agent.setCheckpointReadOnlyFallback(false);
           if (agent.getApprovalMode() !== previousApprovalMode) this.emitSessionState();
@@ -971,15 +1288,22 @@ export class SidecarServer {
     this.sessionTitle = label;
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
-    const usageStart = UsageLedger.global().all().length;
     const droppedStart = agent.integratorEventsDropped();
     let turn: TurnResult;
+    let receipts: TurnUsageReceipt[];
     try {
-      turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
-    } catch (err) {
-      turn = failedTurnFromError(err, this.app.getConfig().maxSteps, agent.hasUnverifiedChanges());
+      const measured = await UsageLedger.global().withTurnUsage(async () => {
+        try {
+          return await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
+        } catch (err) {
+          return failedTurnFromError(err, this.budget().max_steps, agent.hasUnverifiedChanges());
+        }
+      });
+      turn = measured.value;
+      receipts = measured.receipts;
     } finally {
       agent.setObserver(undefined);
+      this.turnCheckpoints.delete(turnId);
       agent.setProgressListener(() => this.saveSession(this.sessionTitle));
     }
     let saved: boolean;
@@ -999,7 +1323,7 @@ export class SidecarServer {
     } catch {
       // A receipt lookup failure must not stop or mislabel a completed turn.
     }
-    const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
+    const usage = sumTurnUsage(receipts);
     const dropped = agent.integratorEventsDropped() - droppedStart;
     agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading: forIntegrator(heading), line: forIntegrator(line), execution: projected.execution });
     this.emit({
@@ -1018,18 +1342,44 @@ export class SidecarServer {
     });
   }
 
-  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+  private requestApproval(
+    turnId: string,
+    signal: AbortSignal,
+    tool: string,
+    args: Record<string, unknown>,
+    requireOperatorDecision = false,
+    onApprovalContext?: (ctx: ApprovalDecisionContext) => void,
+  ): Promise<boolean> {
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision));
+    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision, onApprovalContext));
     this.approvalTail = queued.catch(() => {});
-    return queued;
+    // A cancel also answers a question that still waits for another one. openApproval does not open it then.
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => resolve(false);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      queued.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
   }
 
-  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+  private openApproval(
+    turnId: string,
+    signal: AbortSignal,
+    tool: string,
+    args: Record<string, unknown>,
+    requireOperatorDecision = false,
+    onApprovalContext?: (ctx: ApprovalDecisionContext) => void,
+  ): Promise<boolean> {
     if (tool !== DELIBERATE_APPROVAL) this.operatorDeclined = false;
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     if (signal.aborted) return Promise.resolve(false);
     const id = `approval-${++this.approvalSeq}`;
+    let declinedByOperator = false;
+    onApprovalContext?.({
+      approvalId: id,
+      turnId,
+      isOperatorDenial: () => declinedByOperator,
+    });
     return new Promise<boolean>((resolve) => {
       const onAbort = () => settle(false);
       const settle = (approved: boolean) => {
@@ -1047,7 +1397,14 @@ export class SidecarServer {
         preview: redactedJson(args),
         review: approvalReview(tool, args, this.app.getConfig().workspace),
       };
-      this.pendingApproval = { requireOperatorDecision, id, tool, settle, event: request };
+      this.pendingApproval = {
+        requireOperatorDecision,
+        id,
+        tool,
+        markOperatorDeclined: () => { declinedByOperator = true; },
+        settle,
+        event: request,
+      };
       this.emit(request);
     });
   }
@@ -1067,7 +1424,10 @@ export class SidecarServer {
       this.emitSessionState();
     }
     // Only the operator's own Deny says "denied by you"; a cancelled turn or a shutdown settles the approval as false too.
-    if (pending.tool !== DELIBERATE_APPROVAL) this.operatorDeclined = !approved;
+    if (pending.tool !== DELIBERATE_APPROVAL) {
+      this.operatorDeclined = !approved;
+      if (!approved) pending.markOperatorDeclined();
+    }
     pending.settle(approved);
   }
 
@@ -1217,7 +1577,13 @@ export class SidecarServer {
     const units = new Map<string,number>();
     let sequence = 0;
     return {
-      onDelegate: ({unitId,profile,result,reason}) => {
+      onGoalProgress: record => this.publishGoalProgress(record),
+      onDelegate: ({unitId,profile,result,reason,detail}) => {
+        if (detail) {
+          const dispatch = units.get(unitId);
+          if (dispatch !== undefined) observer.onChildDetail?.({ dispatch, ...detail });
+          return;
+        }
         const dispatch = units.get(unitId) ?? ++sequence;
         const identity = {dispatch,callId:"team-" + dispatch,tool:"spawn_subagent"};
         if (!result) {
@@ -1233,18 +1599,36 @@ export class SidecarServer {
       app: this.app,
       mode: () => this.app.getAgent().getApprovalMode(),
       setMode: (mode) => {
-        this.mode = mode as ApprovalMode;
-        this.app.getAgent().setApprovalMode(this.mode);
+        const agent = this.app.getAgent();
+        if (!agent.setApprovalMode(mode as ApprovalMode)) return false;
+        this.mode = agent.getApprovalMode();
         if (this.mode !== "auto") this.alwaysApprove = false;
         this.emitSessionState();
+        return true;
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
+        clearTimeout(this.goalPublishTimer);
+        this.goalPublishTimer = undefined;
+        this.childStream.clear();
+        this.childSubscriptions.clear();
         this.sessionId = sessionId;
+        this.pendingGoalContinue = undefined;
+        this.goalRecord = undefined;
+        this.goalSnapshot = null;
+        // A new id is a new record: it is stamped when it is first saved.
+        this.sessionCreatedAt = undefined;
         this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
       },
       checkpoints: () => this.app.getCheckpointManager(),
-      setWorkspace: (dir) => this.setWorkspace(dir),
+      setWorkspace: (dir) => {
+        if (path.resolve(dir) === path.resolve(this.app.getConfig().workspace)) return;
+        this.saveSession("Snapshot");
+        this.setWorkspace(dir);
+        this.sessionId = this.app.getSessionManager().generateSessionId();
+        this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
+        this.saveSession("Workspace changed");
+      },
       saveSession: (title) => this.saveSession(title),
       resumeSession: (sessionId) => this.resumeSession(sessionId),
       history: () => this.history,
@@ -1302,6 +1686,37 @@ export class SidecarServer {
       }
     }
     if (!record) {
+      const mappedCallId = this.deniedCallIds.get(evidence);
+      const denied = this.readDeniedApprovalsFor(this.sessionId).find(
+        (entry) => entry.approvalId === evidence || entry.callId === evidence || (mappedCallId !== undefined && entry.callId === mappedCallId),
+      );
+      if (denied) {
+        const argsSummary = JSON.stringify({
+          targetPath: denied.targetPath,
+          decision: denied.decision,
+          approvalId: denied.approvalId,
+          actor: denied.actor,
+          ...(denied.subagentProfile ? { subagentProfile: denied.subagentProfile } : {}),
+          ...(denied.beforeSha256 ? { beforeSha256: denied.beforeSha256 } : {}),
+        }, null, 2);
+        this.observeDetail(evidence, denied.tool, "denied", argsSummary, DENIED_BY_OPERATOR);
+        this.emit({
+          type: "tool.detail",
+          id,
+          evidence,
+          ...(denied.subagentProfile ? { profile: denied.subagentProfile } : {}),
+          tool: denied.tool,
+          subject: denied.targetPath,
+          status: "denied",
+          args: argsSummary,
+          output: DENIED_BY_OPERATOR,
+          duration_ms: null,
+          ...(denied.proposedDiffPreview !== undefined
+            ? { diff: denied.proposedDiffPreview, diff_chars: denied.proposedDiffPreview.length }
+            : {}),
+        });
+        return;
+      }
       const message = `No record of tool call ${evidence}; only the latest ${MAX_EVIDENCE} are kept.`;
       this.emit({ type: "error", id, code: "NOT_FOUND", message });
       return;
@@ -1333,6 +1748,11 @@ export class SidecarServer {
   }
 
   private setWorkspace(dir: string): void {
+    if (path.resolve(dir) !== path.resolve(this.app.getConfig().workspace)) {
+      this.pendingGoalContinue = undefined;
+      this.goalRecord = undefined;
+      this.goalSnapshot = null;
+    }
     this.app.getAgent().setWorkspace(dir);
     this.app.getConfig().workspace = dir; // the app's checkpoint manager follows the workspace
   }
@@ -1345,22 +1765,47 @@ export class SidecarServer {
     const config = this.app.getConfig();
     const now = new Date().toISOString();
     const manager = this.app.getSessionManager();
+    if (!this.sessionCreatedAt) {
+      try {
+        const existing = manager.loadSession(this.sessionId);
+        if (existing?.id === this.sessionId && typeof existing.createdAt === "string" && !Number.isNaN(Date.parse(existing.createdAt))) {
+          this.sessionCreatedAt = existing.createdAt;
+        }
+      } catch {}
+    }
+    this.sessionCreatedAt ??= now;
     // Originals compaction replaced are archived beside the session by the agent's archive sink before this record
     // (which names the committed compactions in `history`) is written.
     const receipt = this.app.getActiveValidationReceipt();
     const lastTurn = turn ?? agent.getLastTurnResult();
     // The recovery fields live in the agent's durable checkpoint; the session record replaces the whole task record.
     const durableState = this.app.getTaskState();
+    const decisionMap = new Map<string, NonNullable<typeof durableState.decisionHistory>[number]>();
+    for (const entry of [...(durableState.decisionHistory ?? []), ...(agent.getDecisionHistory?.() ?? [])]) {
+      if (entry?.decisionId) decisionMap.set(entry.decisionId, entry);
+    }
+    const decisionHistory = [...decisionMap.values()];
+    const rawCurrent = agent.getCurrentOperation?.() ?? durableState.currentOperation ?? null;
+    const resolvedByHistory = rawCurrent ? decisionHistory.some((entry) =>
+      entry && (entry.invocationId === rawCurrent.invocationId || entry.retryOfInvocationId === rawCurrent.invocationId)
+      && (entry.type === "no_effect" || entry.type === "retry_authorized" || entry.type === "abandon")) : false;
+    const currentOperation = resolvedByHistory ? (durableState.currentOperation ?? null) : rawCurrent;
+    const agentUnresolved = resolvedByHistory
+      ? (durableState.unresolvedOperations ?? []).filter((entry) => entry.invocationId !== rawCurrent?.invocationId)
+      : agent.getUnresolvedOperations?.() ?? [];
     manager.saveSession(
       {
         id: this.sessionId,
         title: title ? title.slice(0, 60).replace(/\n/g, " ") : "Active Session",
-        createdAt: now,
+        createdAt: this.sessionCreatedAt,
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
+        ...agent.bypassMarker(durableState),
         endpoint: persistableEndpoint(config.endpoint),
         messages,
+        settledTurns: agent.getSettledTurns(),
+        sessionAttachments: Object.fromEntries(this.sessionAttachments),
         ...(typeof agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: agent.getInferenceContextManifests() } : {}),
         unverifiedChangesPending: agent.hasUnverifiedChanges(),
         tokenStats: agent.getTokenStats(),
@@ -1370,10 +1815,16 @@ export class SidecarServer {
         validationReceipts: receipt ? [receipt] : [],
         objective: agent.getObjective() ?? null,
         findings: agent.getFindings(),
+        ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
         history: agent.getHistoryCompleteness(),
         providerRecovery: durableState.providerRecovery,
         operation: durableState.operation,
         changeBaseline: durableState.changeBaseline,
+        compactionProvenance: durableState.compactionProvenance,
+        currentOperation,
+        unresolvedOperations: agentUnresolved.length ? agentUnresolved : (durableState.unresolvedOperations ?? (currentOperation ? [currentOperation] : [])),
+        decisionHistory: decisionHistory.length ? decisionHistory : durableState.decisionHistory,
+        operationHistory: durableState.operationHistory,
         ...(turn ? { status: lifecycleStatusForTurn(turn) } : {}),
         ...(lastTurn ? { lastTurn } : {}),
       },
@@ -1382,22 +1833,60 @@ export class SidecarServer {
     return true;
   }
 
+  private readDeniedApprovalsFor(sessionId: string): DeniedApprovalRecord[] {
+    const manager = this.app.getSessionManager() as { readDeniedApprovals?: (id: string) => DeniedApprovalRecord[] };
+    return typeof manager.readDeniedApprovals === "function" ? manager.readDeniedApprovals(sessionId) : [];
+  }
+
   private resumeSession(id?: string, protocolRequestId?: string, preloadedSession?: SessionData): { ok: boolean; message: string } {
     const manager = this.app.getSessionManager();
     let session: SessionData | null;
     try {
       session = preloadedSession ?? (!id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id));
-    } catch (err: any) {
-      return { ok: false, message: err.message };
+    } catch (err: unknown) {
+      return { ok: false, message: errorText(err) };
     }
     if (!session) return { ok: false, message: `Session not found: ${id || "latest"}` };
     if (!Array.isArray(session.messages)) return { ok: false, message: `Session ${session.id} is unreadable: it has no message list.` };
     if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
       return { ok: false, message: "The requested session belongs to a different workspace." };
     }
-    if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    const agent = this.app.getAgent();
+    const recovery = manager.recoverLoadedSession(session, {
+      expectedWorkspace: this.app.getConfig().workspace,
+      workspacePaths: [agent.getWorkspacePathIdentity()],
+      candidateTracker: agent.getCandidateTracker(),
+      worktreeManager: agent.getWorktreeManager(),
+      authorityEngine: agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.app.getConfig().readOnly, fullAccess: this.app.getConfig().fullAccess },
+    });
+    if (recovery.state.worktreeBinding) agent.restoreSessionWorktree(recovery);
+    else if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    else return { ok: false, message: `Session workspace is unavailable: ${session.workspace || "unknown"}` };
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
+    this.childStream.clear();
+    this.childSubscriptions.clear();
+    this.childTargets.clear();
+    this.childIds.clear();
+    this.childStableIds.clear();
+    this.sessionAttachments.clear();
+    for (const [id, text] of Object.entries(session.sessionAttachments ?? {})) {
+      if (/^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof text === "string" && Buffer.byteLength(text) <= 65536 && this.sessionAttachments.size < 256)
+        this.sessionAttachments.set(id, text);
+    }
     this.sessionId = session.id;
+    this.pendingGoalContinue = undefined;
+    this.goalRecord = undefined;
+    clearTimeout(this.goalPublishTimer);
+    this.goalPublishTimer = undefined;
+    this.goalSnapshot = null;
+    try {
+      const attached = sessionGoalAttachment(this.app.getConfig(), session);
+      this.pendingGoalContinue = attached.continueId ? { id: attached.continueId, session: session.id } : undefined;
+      if (attached.record) this.publishGoalProgress(attached.record);
+      if (attached.message) this.emit({ type: "notice", text: attached.message });
+    } catch (error) { this.emit({ type: "notice", text: `Goal recovery: ${errorText(error)}` }); }
+    this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
     // What compaction replaced stays searchable after a resume (read_archive): only compactions this record committed.
     const sessionHistory = session.history as (typeof session.history & { committedCompactions?: unknown[] }) | undefined;
@@ -1449,6 +1938,8 @@ export class SidecarServer {
     } catch (err) {
       if (err instanceof AmbiguousSessionResumeError) {
         this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else if (err instanceof SessionIdentityMismatchError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_PERMITTED", message: errorText(err) });
       } else {
         this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
       }
@@ -1469,6 +1960,7 @@ export class SidecarServer {
         return;
       }
       this.resumeRecoveryRequired = false;
+      if (this.negotiated) queueMicrotask(() => this.continueAttachedGoal());
       this.emitSessionState();
     } catch (err) {
       this.resumeRecoveryRequired = true;
@@ -1486,6 +1978,9 @@ export class SidecarServer {
     const text = (m: ChatMessage) => (typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("") : "");
     const replayableContent = (content: ChatMessage["content"]) => content == null || typeof content === "string" ||
       (Array.isArray(content) && content.every((part: any) => part && part.type === "text" && typeof part.text === "string"));
+    const deniedByCallId = new Map(
+      this.readDeniedApprovalsFor(sessionId).map((record) => [record.callId, record]),
+    );
     const entries: HistoryEntry[] = [];
     const historyToolIds = new Map<string, string>();
     let toolSequence = 0;
@@ -1494,40 +1989,67 @@ export class SidecarServer {
     for (const m of messages) {
       if (complete && (m.role === "user" || m.role === "assistant" || m.role === "tool") && !replayableContent(m.content)) unrepresentableContent = true;
       const body = text(m);
+      const replay = (m as ChatMessage & { nexusReplay?: { origin?: string; contextSuffix?: string; status?: string } }).nexusReplay;
       if (m.role === "user") {
-        if (!body.trim() || isHarnessNote(m)) continue;
-        // Steering is stored as "[Operator steering <id>]: text": shown as steering, without the marker.
-        const typed = body.replace(/(\n+\[(?:Git Status|Active Plan): [^\n]*\])+\s*$/, "");
-        if (typed.startsWith(STEERING_PREFIX)) entries.push({ role: "steering", text: typed.slice(typed.indexOf("]:") + 2).trim() });
-        else entries.push({ role: "user", text: typed });
+        if ((!complete && !body.trim()) || isHarnessNote(m)) continue;
+        let typed = body;
+        if (replay?.origin === "user" && replay.contextSuffix) {
+          if (typed.endsWith(replay.contextSuffix)) typed = typed.slice(0, -replay.contextSuffix.length);
+          else unrepresentableContent = true;
+        }
+        const marker = /^\[Operator steering [^\]\r\n]+\]: /.exec(typed);
+        if (replay?.origin === "steering" && marker) entries.push({ role: "steering", text: typed.slice(marker[0].length) });
+        else {
+          if (replay?.origin === "steering") unrepresentableContent = true;
+          entries.push({ role: "user", text: typed });
+        }
       } else if (m.role === "assistant") {
-        if (body.trim()) entries.push({ role: "assistant", text: body });
+        if (complete ? body.length > 0 : body.trim()) entries.push({ role: "assistant", text: body });
         for (const call of m.tool_calls ?? []) {
-          let args: Record<string, any> = {};
+          let args: Record<string, unknown> = {};
           try {
-            args = JSON.parse(call.function.arguments || "{}");
+            const parsed: unknown = JSON.parse(call.function.arguments || "{}");
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
           } catch {}
           const toolCallId = `hist-${++toolSequence}`;
+          if (historyToolIds.has(call.id)) unpairedToolResult = true;
           historyToolIds.set(call.id, toolCallId);
-          const entry: HistoryEntry = { role: "tool", tool: call.function.name, text: toolSubject(args, call.function.name) };
+          const deniedRecord = deniedByCallId.get(call.id);
+          const wasDenied = Boolean(deniedRecord);
+          const fullSubject = args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? args.name;
+          const subject = complete ? (typeof fullSubject === "string" ? fullSubject : call.function.arguments) : toolSubject(args, call.function.name);
+          const entry: HistoryEntry = { role: "tool", tool: call.function.name, text: subject };
           if (call.function.name === "run_command") entry.display_title = shellTitle(args);
-          if (complete) Object.assign(entry, { toolCallId, status: "pending" as const });
+          if (deniedRecord?.approvalId) entry.approvalId = deniedRecord.approvalId;
+          if (complete) {
+            Object.assign(entry, { toolCallId, status: "pending" as const });
+          } else if (wasDenied) {
+            entry.status = "denied";
+          }
           entries.push(entry);
         }
       } else if (m.role === "tool" && complete) {
-        const toolCallId = typeof m.tool_call_id === "string" ? historyToolIds.get(m.tool_call_id) : undefined;
+        const rawCallId = typeof m.tool_call_id === "string" ? m.tool_call_id : undefined;
+        const toolCallId = rawCallId ? historyToolIds.get(rawCallId) : undefined;
         if (!toolCallId) {
           unpairedToolResult = true;
           continue;
         }
-        const failed = body.startsWith("Error executing ") || body.startsWith(RECOVERY_REFUSAL_PREFIX) || body.startsWith("Not executed:") ||
-          body.startsWith("Cancelled by operator before execution.") || body.startsWith("No result was recorded for this call:");
-        entries.push({ role: "tool_result", toolCallId, status: failed ? "failed" : "completed", text: body });
+        const deniedRecord = rawCallId ? deniedByCallId.get(rawCallId) : undefined;
+        historyToolIds.delete(rawCallId!);
+        const status = replay?.status ?? (deniedRecord ? "denied" : undefined);
+        if (status !== "completed" && status !== "failed" && status !== "denied") unrepresentableContent = true;
+        entries.push({
+          role: "tool_result",
+          toolCallId,
+          status: status === "completed" || status === "denied" ? status : "failed",
+          ...(status === "denied" && deniedRecord?.approvalId ? { approvalId: deniedRecord.approvalId } : {}),
+          text: body,
+        });
       }
     }
     const conversation = entries.filter((entry) => entry.role !== "tool" && entry.role !== "tool_result" && entry.role !== "outcome").length;
-    const resultIds = new Set(entries.filter((entry) => entry.role === "tool_result").map((entry) => entry.toolCallId));
-    const unresolvedToolCall = complete && entries.some((entry) => entry.role === "tool" && !resultIds.has(entry.toolCallId));
+    const unresolvedToolCall = complete && historyToolIds.size > 0;
     if (complete && (unpairedToolResult || unresolvedToolCall || unrepresentableContent)) {
       this.emit({ type: "history", session: sessionId, total: conversation, page: 0, pages: 0, messages: [], error: "Retained session history cannot be replayed faithfully." });
       return;
@@ -1582,18 +2104,79 @@ export class SidecarServer {
     this.signIns.clear();
     for (const list of this.modelLists.values()) list.abort();
     this.shutdownPromise ??= (async () => {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
       this.startupProbeAbort.abort();
+      if (this.activeTurn || this.followUps.length) {
+        for (const text of this.app.getAgent().sweepWorktreesOnExit(Boolean(this.activeTurn), this.followUps.length > 0))
+          this.emit({ type: "notice", text });
+      }
+      this.returnFollowUps();
+      this.dropPendingCompactions("the sidecar is shutting down");
       this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
       await this.idle();
+      for (const text of this.app.getAgent().sweepWorktreesOnExit())
+        this.emit({ type: "notice", text });
       this.app.shutdown();
       this.onShutdown();
     })();
     return this.shutdownPromise;
   }
 
+  private continueAttachedGoal(): void {
+    if (this.activeTurn || this.shutdownPromise || !this.negotiated) return;
+    const pending = this.pendingGoalContinue;
+    this.pendingGoalContinue = undefined;
+    if (!pending || pending.session !== this.sessionId || this.app.getConfig().readOnly ||
+        this.app.getAgent().getApprovalMode() === "read-only") return;
+    this.slash(`goal-recovery-${pending.id}`, "goal", `resume ${pending.id}`);
+  }
+
+  private projectGoal(record: GoalRecord, sequence: number): GoalProgressSnapshot {
+    const workspace = this.app.getConfig().workspace;
+    let progress: GoalProgressState | undefined;
+    // The snapshot is still valid without the progress details, so an unreadable progress record only omits them.
+    try { progress = new OperationStore(workspace).loadGoalProgress(record.contract.goalId); } catch {}
+    return projectGoalProgress(record, workspace, this.sessionId, sequence, progress);
+  }
+
+  private publishGoalProgress(record: GoalRecord): void {
+    if (record.contract.sessionId !== this.sessionId) return;
+    this.goalRecord = record;
+    this.goalSnapshot = this.projectGoal(record, ++this.goalSequence);
+    if (!this.anyNegotiated()) return;
+    if (record.status !== "ACTIVE") {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
+      this.emitSessionState();
+    } else if (!this.goalPublishTimer) {
+      this.goalPublishTimer = setTimeout(() => {
+        this.goalPublishTimer = undefined;
+        this.emitSessionState();
+      }, 100);
+    }
+  }
+
   private emitSessionState(): void {
     this.emit(this.sessionStateEvent());
+  }
+
+  private rulesSummary(agent: ReturnType<ApplicationCore["getAgent"]>): RulesSummary | null {
+    const counts = agent.getRulesSummary?.();
+    return counts ? { session: this.sessionId, sequence: this.rulesCounter.next([this.sessionId, counts]), ...counts } : null;
+  }
+
+  private memorySummary(agent: ReturnType<ApplicationCore["getAgent"]>): MemorySummary | null {
+    const counts = agent.getMemorySummary?.();
+    if (!counts) return null;
+    // The child the client is watching, else the one started last.
+    const running = [...this.childStableIds].reverse();
+    const watched = new Set([...this.childTargets].filter(([key]) => this.childSubscriptions.has(key)).map(([, dispatch]) => dispatch));
+    const child = running.find(([dispatch]) => watched.has(dispatch)) ?? running[0];
+    const use = child && agent.getChildMemoryUse?.(child[0]);
+    const subagent = child && use ? { child_id: child[1], ...use } : null;
+    return { session_id: this.sessionId, revision: this.memoryCounter.next([this.sessionId, counts, subagent]), ...counts, subagent };
   }
 
   private sessionStateEvent(): SidecarEvent {
@@ -1605,11 +2188,21 @@ export class SidecarServer {
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
     // SB-1: the one describer, as /status and `nexus doctor` use it.
     const sandboxInput = sandboxPostureInputFromConfig(config);
+    if (this.goalRecord?.status === "SETTLED" && this.goalSnapshot) {
+      const refreshed = this.projectGoal(this.goalRecord, this.goalSequence + 1);
+      if (refreshed.gate !== this.goalSnapshot.gate) {
+        this.goalSequence++;
+        this.goalSnapshot = refreshed;
+      }
+    }
     return {
       type: "session.state",
+      settled_turns: agent.getSettledTurns(),
       workspace: config.workspace,
       workspace_name: path.basename(config.workspace),
       gate_status: true,
+      ...(this.goalSnapshot ? { goal: this.goalSnapshot } : {}),
+      ...(this.anyNegotiated() ? { rules: this.rulesSummary(agent), memory: this.memorySummary(agent) } : {}),
       ...(changes ? {session_files: {...changes, files: changes.files.map(file => ({
         ...file, path: redactThenCap(file.path, 512),
       }))}} : {}),
@@ -1625,24 +2218,63 @@ export class SidecarServer {
       context_tokens: facts.context_tokens,
       context_limit: facts.context_limit,
       endpoint_kind: facts.endpoint_kind,
+      ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
-        sandbox: sandboxPostureText(sandboxInput),
+        sandbox: config.dangerouslyBypassApprovalsAndSandbox ? "dangerously_bypassed" : sandboxPostureText(sandboxInput),
         trusted,
         profile: describeSandboxPosture(sandboxInput).profile,
+        ...(config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       },
     };
   }
 
   private emit(event: SidecarEvent): void {
     const safe = formatSafeSidecarEvent(event);
-    if (safe) this.write(encodeEvent(safe));
+    if (!safe) return;
+    // The stdio parent and each socket client negotiate separately, and each gets only what it negotiated.
+    if (event.type === "session.state") {
+      const plain = formatSafeSidecarEvent(plainState(event));
+      if (!plain) return;
+      const lines = { plain: encodeEvent(plain), negotiated: encodeEvent(safe) };
+      return this.write(this.negotiated ? lines.negotiated : lines.plain, false, lines);
+    }
+    this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
+      (event.type === "error" && event.id?.startsWith("child:") === true));
+  }
+
+  private anyNegotiated(): boolean {
+    return this.negotiated !== undefined || this.negotiatedClientAttached();
+  }
+
+  /** The current state with its goal, rules and memory, for a socket client that has just negotiated. */
+  negotiatedStateLine(): string | undefined {
+    const safe = formatSafeSidecarEvent(this.sessionStateEvent());
+    return safe ? encodeEvent(safe) : undefined;
   }
 }
+
+/** The state without the snapshots only a client that negotiated may be sent. */
+const plainState = (event: SidecarEvent): SidecarEvent =>
+  event.type === "session.state" ? { ...event, goal: undefined, rules: undefined, memory: undefined } : event;
+
+interface EndpointTarget {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+}
+
+const notAdopted = (name: string): string => `${name} is saved, but the setup was cancelled, so this session stays on its server.`;
 
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
+  if (name === "rules") return true;
+  if (name === "memory") {
+    const value = args.trim().toLowerCase();
+    return value === "" || /^(?:list|show)(?:\s|$)/.test(value);
+  }
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -1730,13 +2362,20 @@ function limitEventFields(event: any): void {
   for (const [field, max] of Object.entries(FIELD_LIMITS[event.type as SidecarEvent["type"]] ?? {})) {
     const value = event[field];
     if (typeof value !== "string") continue;
+    if (event.type === "slash.result" && field === "output" && event.format === "diff" && value.length > max) {
+      const newline = value.lastIndexOf("\n", max - 1);
+      event[field] = value.slice(0, newline > 0 ? newline + 1 : max);
+      event.format = "diff_truncated";
+      continue;
+    }
     // Already cut to this limit by its producer: keep the producer's count of what was dropped. A model- or tool-supplied
     // text that fakes the marker only spoofs that count; the skip is bounded, since the value is at most max + CAP_MARKER_ROOM.
     if (value.length <= max + CAP_MARKER_ROOM && CAP_MARKER.test(value)) continue;
     event[field] = capText(value, max);
   }
-  if (event.type === "history") {
+  if (event.type === "history" && event.pages === undefined) {
     for (const entry of event.messages as HistoryEntry[]) {
+      if (typeof entry.approvalId === "string") entry.approvalId = capText(entry.approvalId, 160);
       if (entry.role === "outcome") continue;
       if (entry.role === "tool") {
         if (typeof entry.tool === "string") entry.tool = capText(entry.tool, HISTORY_LIMITS.toolName);
@@ -1804,24 +2443,21 @@ function loadPromptHistory(file: string): string[] {
   }
 }
 
-/**
- * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
- * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
- */
-async function main(argv: string[]): Promise<void> {
-  const protocolWrite = process.stdout.write.bind(process.stdout);
-  const debug = process.env.NEXUS_DEBUG === "1";
-  const toStderr = (...args: unknown[]): void => {
-    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
-  };
-
-  const program = new Command()
+/** Options shared by the packaged sidecar entry point; exported so option parsing is testable without spawning. */
+export function createSidecarProgram(): Command {
+  return new Command()
     .allowExcessArguments(true) // as the nexus CLI: commander 13+ would otherwise reject extra arguments the sidecar always ignored
     .name("nexus-sidecar")
     .option("-e, --endpoint <url>", "Local LLM endpoint")
     .option("-m, --model <name>", "Model name")
     .option("-w, --workspace <path>", "Workspace directory")
     .option("-s, --max-steps <number>", "Steps per segment (continuation checkpoints there instead of stopping)")
+    .option("--continue", "Resume the latest session")
+    .option("--max-turns <number>", "Opt-in objective step limit")
+    .option("--time-limit <minutes>", "Opt-in active invocation limit")
+    .option("--max-task-minutes <number>", "Opt-in cumulative execution limit")
+    .option("--max-tool-invocations <number>", "Opt-in objective tool limit")
+    .option("--max-inference-submissions <number>", "Opt-in objective inference limit")
     .option("--max-total-steps <number>", "Continuation: an explicit total-step limit for one turn (default: none; progressing work continues)")
     .option("--strict-token-count", "Refuse a request the connection could not count on a worker (default: proceed on the labelled estimate)")
     .option("--max-turn-minutes <number>", "Continuation: an explicit wall-clock limit for one turn in minutes (default: none)")
@@ -1831,6 +2467,9 @@ async function main(argv: string[]): Promise<void> {
     .option("--shell <type>", "Shell for commands", "bash")
     .option("--fallback <urls>", "Comma-separated fallback LLM endpoints")
     .option("--context-limit <tokens>", "Model context window limit in tokens")
+    .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
+    .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
+    .option("--stage <stage>", "Workflow stage for Markdown rules: dev, test or release (default: dev)")
     .option("--dry-run", "Simulate file modifications without writing changes to disk")
     .option("--read-only", "Reject all mutating tool executions and commands")
     .option("--sandbox [mode]", "Isolate command execution using bubblewrap or Docker")
@@ -1844,12 +2483,27 @@ async function main(argv: string[]): Promise<void> {
     .option("--planner-endpoint <url>", "Inference endpoint for the planner model")
     .option("--coder-model <name>", "Model for code implementation")
     .option("--coder-endpoint <url>", "Inference endpoint for the coder model")
+    .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run without sandbox or approval prompts")
+    .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
     .option("--approve", "Require operator approval before edits and shell commands")
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
     .option("-r, --resume [id]", "Resume a saved session (the latest when no id is given)")
-    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval")
-    .parse(argv);
+    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval");
+}
+
+/**
+ * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
+ * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
+ */
+async function main(argv: string[]): Promise<void> {
+  const protocolWrite = process.stdout.write.bind(process.stdout);
+  const debug = process.env.NEXUS_DEBUG === "1";
+  const toStderr = (...args: unknown[]): void => {
+    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
+  };
+
+  const program = createSidecarProgram().parse(argv);
 
   // Commander help is ordinary CLI output, before protocol-only stdout
   // handling begins. Parsing help and metadata invocations is read-only: do
@@ -1881,7 +2535,11 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
-  const configured = buildConfig(options);
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
+  if (options.continue) options.resume ??= true;
+  const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+  const configured = buildConfig(options, { dangerousBypass });
+  if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
   if (sandboxRefusal) throw new Error(sandboxRefusal);
   const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });
@@ -1892,11 +2550,12 @@ async function main(argv: string[]): Promise<void> {
   const server = new SidecarServer({
     app,
     mode: config.approvalMode,
-    resume: typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
-    write: (line) => {
+    resume: options.continue ? (latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
+    write: (line, controllerOnly, socketLines) => {
       protocolWrite(line);
-      hub?.broadcast(line);
+      hub?.broadcast(socketLines?.plain ?? line, controllerOnly, socketLines?.negotiated ?? line);
     },
+    negotiatedClientAttached: () => hub?.hasNegotiatedClient() ?? false,
     onShutdown: () => {
       hub?.closeSync();
       process.exit(0);

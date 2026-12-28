@@ -37,14 +37,10 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
 
   afterEach(() => {
     for (const a of activeApps) {
-      try {
-        a.shutdown();
-      } catch {}
+      a.shutdown();
     }
     activeApps = [];
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   function createTestConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfig {
@@ -151,6 +147,10 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
       receipt,
     });
     app.checkpointState();
+    // A durable receipt alone is historical evidence, not the agent's active selection.
+    assert.equal(app.getActiveValidationReceipt(), null);
+    // Supply the selected receipt to exercise the dashboard projection independently of verification.
+    (app.getAgent() as unknown as { activeValidationReceipt: typeof receipt }).activeValidationReceipt = receipt;
 
     // Render snapshot directly from ApplicationCore
     const dashboard = new TerminalDashboard(app);
@@ -184,6 +184,65 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
     assert.ok(plainSnapshot.includes("Authentication rejects a missing principal"));
     assert.ok(plainSnapshot.includes("Model response"));
     assert.equal(plainSnapshot.includes(syntheticSecret), false, "TUI projection must redact sensitive values from view data");
+  });
+
+  test("DR82 snapshots show visible prose before tools and only completed changes", () => {
+    const app = createApp();
+    const calls = ["read_file", "write_file"].map((name, i) => ({
+      id: "call-" + i, type: "function" as const, function: { name, arguments: "{}" },
+    }));
+    const failures = [
+      "[Nexus refused: not executed] the turn stopped before this call. No action was taken.",
+      "[Nexus refused: not executed] recovery refusal",
+      "Not executed: batch interrupted",
+      "No result was recorded for this call: missing",
+      "Cancelled by operator before execution.",
+    ];
+    app.getAgent().setMessages([
+      { role: "assistant", content: "<thought>hidden</thought>Visible prose", tool_calls: calls },
+      ...failures.map(content => ({ role: "tool" as const, name: "write_file", content })),
+      { role: "tool", name: "write_file", content: "saved" },
+      { role: "assistant", content: "<think>hidden</think>" },
+      { role: "assistant", content: "<thought>hidden" },
+      { role: "assistant", content: [{ type: "reasoning", text: "hidden" }, { type: "text", text: "Finished" }] },
+    ]);
+    const dashboard = new TerminalDashboard(app);
+    const plain = dashboard.renderSnapshot(110, 40);
+    const state = dashboard["projectState"]();
+    assert.doesNotMatch(plain + JSON.stringify(state), /hidden/);
+    assert.deepEqual(state.activity.map(item => item.kind), [
+      "finding", "tool", "tool", ...failures.map(() => "failure"), "change", "finding",
+    ]);
+    assert.equal(state.activity.at(-1)?.summary, "Finished");
+    assert.equal(plain.split("Visible prose").length, 2);
+    assert.ok(plain.indexOf("Visible prose") < plain.indexOf("Reading file"));
+    assert.ok(plain.indexOf("Reading file") < plain.indexOf("Writing file"));
+    assert.equal(plain.split("Writing file complete").length, 2);
+    assert.equal(plain.split("write_file needs attention").length, failures.length + 1);
+    app.getAgent().setMessages(Array.from({ length: 25 }, (_, i) => ({
+      role: "assistant" as const, content: "entry-" + i,
+    })));
+    const recent = dashboard["projectState"]().activity;
+    assert.equal(recent.length, 24);
+    assert.equal(recent[0].summary, "entry-1");
+    assert.doesNotMatch(dashboard.renderSnapshot(100, 40), /entry-0/);
+  });
+
+  test("DR82 objective clipping counts cells without splitting graphemes", () => {
+    const app = createApp();
+    const dashboard = new TerminalDashboard(app);
+    for (const [input, expected] of [
+      ["a".repeat(25) + "🙂more", "a".repeat(25) + "…"],
+      ["a".repeat(25) + "e\u0301more", "a".repeat(25) + "e\u0301…"],
+      ["a".repeat(24) + "雪more", "a".repeat(24) + "雪…"],
+      ["a".repeat(24) + "👩‍💻more", "a".repeat(24) + "👩‍💻…"],
+      ["a".repeat(27), "a".repeat(27)],
+    ]) {
+      app.getAgent().setMessages([{ role: "user", content: input }]);
+      const plain = dashboard.renderSnapshot(41, 28).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+      assert.equal(plain.split("\n")[1], "OBJECTIVE  " + expected);
+      assert.equal(Buffer.from(plain).toString(), plain);
+    }
   });
 
   test("UI-006: Unified slash commands via ApplicationCore", async () => {
@@ -284,4 +343,47 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
     assert.strictEqual(app2.getActivePlan().length, 2);
     assert.strictEqual(app2.getActivePlan()[0].status, "completed");
   });
+});
+
+test("dashboard builds and reuses the selected Cargo target and honors explicit overrides", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-viewer-test-"));
+  const env = { ...process.env };
+  const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  const stdoutTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  try {
+    const target = path.join(dir, "target");
+    const log = path.join(dir, "calls");
+    const cargo = path.join(dir, "cargo");
+    fs.writeFileSync(cargo, '#!/bin/sh\nprintf "cargo\\n" >> "$VIEWER_LOG"\nmkdir -p "$CARGO_TARGET_DIR/release"\nprintf \'#!/bin/sh\\nprintf "viewer\\\\n" >> "$VIEWER_LOG"\\n\' > "$CARGO_TARGET_DIR/release/nexus-tui"\nchmod +x "$CARGO_TARGET_DIR/release/nexus-tui"\n', { mode: 0o755 });
+    Object.assign(process.env, { CARGO_TARGET_DIR: target, PATH: dir + path.delimiter + env.PATH, VIEWER_LOG: log });
+    delete process.env.NEXUS_HOME;
+    delete process.env.NEXUS_TUI_BIN;
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+    const dashboard = Object.create(TerminalDashboard.prototype) as TerminalDashboard;
+    (dashboard as any).projectState = () => ({});
+    await dashboard.launchInteractive();
+    await dashboard.launchInteractive();
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["cargo", "viewer", "viewer"]);
+    const override = path.join(dir, "override");
+    fs.writeFileSync(override, '#!/bin/sh\nprintf "override\\n" >> "$VIEWER_LOG"\n', { mode: 0o755 });
+    process.env.NEXUS_TUI_BIN = override;
+    await dashboard.launchInteractive();
+    assert.equal(fs.readFileSync(log, "utf8").trim().split("\n").at(-1), "override");
+    process.env.NEXUS_TUI_BIN = path.join(dir, "missing");
+    await assert.rejects(dashboard.launchInteractive(), /missing/);
+    delete process.env.NEXUS_TUI_BIN;
+    process.env.NEXUS_HOME = path.join(dir, "missing-package");
+    await assert.rejects(dashboard.launchInteractive(), /missing/);
+    delete process.env.NEXUS_HOME;
+    process.env.CARGO_TARGET_DIR = path.join(dir, "failed");
+    fs.writeFileSync(cargo, "#!/bin/sh\nexit 23\n", { mode: 0o755 });
+    await assert.rejects(dashboard.launchInteractive(), /23/);
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
+    Object.assign(process.env, env);
+    if (stdinTTY) Object.defineProperty(process.stdin, "isTTY", stdinTTY); else delete (process.stdin as any).isTTY;
+    if (stdoutTTY) Object.defineProperty(process.stdout, "isTTY", stdoutTTY); else delete (process.stdout as any).isTTY;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

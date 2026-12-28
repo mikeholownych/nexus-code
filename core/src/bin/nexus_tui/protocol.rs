@@ -1,6 +1,9 @@
 //! Client side of the Nexus sidecar protocol v1 (`cli/src/protocol.ts`). The sidecar is the authority on every
 //! outcome; these types carry what it reports and nothing more.
 use serde::{Deserialize, Serialize};
+
+#[path = "child_detail.rs"]
+pub mod child_detail;
 use serde_json::Value;
 use std::fmt;
 
@@ -21,9 +24,23 @@ pub struct PostureInfo {
     pub mode: String,
     pub sandbox: String,
     pub trusted: bool,
+    #[serde(default)]
+    pub sandbox_mode: Option<String>,
+    #[serde(default)]
+    pub approvals_bypassed: bool,
     /// The effective sandbox profile (`:workspace`, `:read-only`, `:network` or `unconfined`). Absent from an older sidecar.
     #[serde(default)]
     pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RoleRouteInfo {
+    pub role: String,
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 impl PostureInfo {
@@ -37,6 +54,135 @@ impl PostureInfo {
             return None;
         }
         Some(profile)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct GoalProgress {
+    pub session: String,
+    pub goal: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub phase: String,
+    pub status: String,
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub pause_line: Option<String>,
+    pub turns: u64,
+    pub turn_limit: Option<u64>,
+    pub turns_remaining: Option<u64>,
+    pub checks_passed: u64,
+    pub checks_total: u64,
+    pub checks: String,
+    pub review: String,
+    pub tokens_used: Option<u64>,
+    pub tokens_reserved: u64,
+    pub tokens_remaining: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub gate: String,
+}
+
+impl GoalProgress {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session.as_str())
+            && self.goal.starts_with("goal-")
+            && self.goal.len() <= 80
+            && self.session.len() <= 160
+            && self.checks_passed <= self.checks_total
+            && self.checks_total <= 256
+            && [
+                &self.phase,
+                &self.status,
+                &self.checks,
+                &self.review,
+                &self.gate,
+            ]
+            .iter()
+            .all(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            && self.pause_line.as_ref().is_none_or(|s| {
+                s.starts_with("Paused: ") && s.len() <= 260 && !s.chars().any(char::is_control)
+            })
+            && self.stop.as_ref().is_none_or(|s| {
+                s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    }
+}
+
+/// Counts for the project rules in effect. The sidecar never sends rule text.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RulesSummary {
+    pub session: String,
+    pub sequence: u64,
+    pub generation: String,
+    pub active: u64,
+    pub estimated_tokens: u64,
+    pub warnings: u64,
+    pub omitted: u64,
+    pub budget: String,
+}
+
+impl RulesSummary {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session.as_str())
+            && self.session.len() <= 160
+            && self.generation.len() <= 160
+            && matches!(self.budget.as_str(), "ok" | "partial" | "blocked")
+    }
+
+    /// Something the operator should look at with `/rules`.
+    pub fn needs_attention(&self) -> bool {
+        self.warnings > 0 || self.omitted > 0 || self.budget != "ok"
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MemorySlotUse {
+    pub used_tokens: u64,
+    pub limit_tokens: u64,
+    pub omitted: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChildMemoryUse {
+    pub child_id: String,
+    #[serde(flatten)]
+    pub slot: MemorySlotUse,
+}
+
+/// Memory carried by the last request: counts only.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MemorySummary {
+    pub session_id: String,
+    pub revision: u64,
+    pub estimated: bool,
+    pub prefix: MemorySlotUse,
+    pub recall: MemorySlotUse,
+    pub working: MemorySlotUse,
+    pub subagent: Option<ChildMemoryUse>,
+    pub total_tokens: u64,
+    pub limit_tokens: u64,
+    pub total_bytes: u64,
+    pub warnings: u64,
+}
+
+impl MemorySummary {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session_id.as_str())
+            && self.session_id.len() <= 160
+            && self
+                .subagent
+                .as_ref()
+                .is_none_or(|child| !child.child_id.is_empty() && child.child_id.len() <= 160)
+    }
+
+    /// Warnings plus everything left out for lack of room, a running child's included.
+    pub fn attention(&self) -> u64 {
+        let child = self.subagent.as_ref().map(|child| &child.slot);
+        [&self.prefix, &self.recall, &self.working]
+            .into_iter()
+            .chain(child)
+            .fold(self.warnings, |sum, slot| sum.saturating_add(slot.omitted))
     }
 }
 
@@ -233,6 +379,11 @@ pub struct HistoryMessage {
     pub text: String,
     #[serde(default)]
     pub tool: Option<String>,
+    /// `denied` when the operator declined the call at its approval prompt (absent from older sidecars).
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, rename = "approvalId")]
+    pub approval_id: Option<String>,
     #[serde(default)]
     pub heading: Option<String>,
     #[serde(default)]
@@ -247,6 +398,22 @@ fn turn_saved_by_default() -> bool {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Event {
+    #[serde(rename = "child.detail")]
+    ChildDetail { event: child_detail::ChildEvent },
+    #[serde(rename = "child.snapshot")]
+    ChildSnapshot {
+        snapshot: child_detail::ChildSnapshot,
+    },
+    #[serde(rename = "attachment.stored")]
+    AttachmentStored { id: String, attachment_id: String },
+    #[serde(rename = "child.status")]
+    ChildStatus {
+        key: Box<child_detail::ChildKey>,
+        #[serde(default)]
+        child_id: Option<String>,
+        profile: String,
+        status: String,
+    },
     #[serde(rename = "hello")]
     Hello {
         protocol: u64,
@@ -295,6 +462,14 @@ pub enum Event {
         #[serde(default)]
         gate_status: bool,
         #[serde(default)]
+        goal: Option<Box<GoalProgress>>,
+        #[serde(default)]
+        rules: Option<Box<RulesSummary>>,
+        #[serde(default)]
+        memory: Option<Box<MemorySummary>>,
+        #[serde(default)]
+        settled_turns: Option<u64>,
+        #[serde(default)]
         plan: Vec<PlanPhase>,
         session_files: Option<SessionFiles>,
         workspace_name: String,
@@ -306,7 +481,7 @@ pub enum Event {
         #[serde(default)]
         session: Option<String>,
         #[serde(default)]
-        posture: Option<PostureInfo>,
+        posture: Option<Box<PostureInfo>>,
         /// Surface facts (v1.1.4 I-3); each is absent from older sidecars.
         #[serde(default)]
         read_only: Option<bool>,
@@ -316,6 +491,9 @@ pub enum Event {
         context_limit: Option<u64>,
         #[serde(default)]
         endpoint_kind: Option<String>,
+        /// Credential-free route metadata from newer sidecars.
+        #[serde(default)]
+        role_routes: Vec<RoleRouteInfo>,
     },
     #[serde(rename = "assistant.delta")]
     AssistantDelta { turn_id: String, text: String },
@@ -381,6 +559,10 @@ pub enum Event {
         /// Returned text for cancelled or rejected steering.
         #[serde(default)]
         text: Option<String>,
+        #[serde(default)]
+        attachment_ids: Option<Vec<String>>,
+        #[serde(default)]
+        child_id: Option<String>,
     },
     #[serde(rename = "tool.start")]
     ToolStart {
@@ -389,6 +571,8 @@ pub enum Event {
         call_id: String,
         tool: String,
         subject: String,
+        #[serde(default)]
+        child_id: Option<String>,
         /// Handle for this call's full record in the sidecar; empty from sidecars that keep none.
         #[serde(default)]
         evidence: String,
@@ -562,6 +746,21 @@ pub struct ClientInfo {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Command {
+    #[serde(rename = "child.subscribe")]
+    ChildSubscribe { key: child_detail::ChildKey },
+    #[serde(rename = "child.steer")]
+    ChildSteer {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        child_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<child_detail::ChildKey>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachment_ids: Vec<String>,
+        text: String,
+    },
+    #[serde(rename = "child.unsubscribe")]
+    ChildUnsubscribe { key: child_detail::ChildKey },
     /// Optional capability negotiation, answered with `initialized`. The live view does not send it in this
     /// release (it accepts or refuses the sidecar from `hello` alone); the variant fixes the bytes a client sends,
     /// checked against the shared golden corpus.
@@ -578,7 +777,12 @@ pub enum Command {
     PromptSubmit { id: String, text: String },
     /// Guidance for the work in progress; the sidecar answers with `steer.ack`.
     #[serde(rename = "steer")]
-    Steer { id: String, text: String },
+    Steer {
+        id: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachment_ids: Vec<String>,
+        text: String,
+    },
     #[serde(rename = "cancel")]
     Cancel,
     #[serde(rename = "approve")]
@@ -712,8 +916,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_left_out_of_a_child_needs_attention_too() {
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let memory = |child: serde_json::Value, warnings: u64| -> MemorySummary {
+            serde_json::from_value(serde_json::json!({
+                "session_id":"s","revision":1,"estimated":true,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,
+                "warnings":warnings,"prefix":slot,"recall":slot,"working":slot,"subagent":child
+            }))
+            .unwrap()
+        };
+        let child = serde_json::json!({"child_id":"child-1","used_tokens":9,"limit_tokens":1000,"omitted":1});
+        assert_eq!(memory(serde_json::Value::Null, 0).attention(), 0);
+        assert_eq!(memory(child.clone(), 0).attention(), 1);
+        assert_eq!(memory(child, u64::MAX).attention(), u64::MAX);
+    }
+
+    #[test]
     fn profile_to_show_hides_an_unconfined_profile_when_the_sandbox_text_is_off_or_none() {
         let posture = |sandbox: &str, profile: Option<&str>| PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "review".into(),
             sandbox: sandbox.into(),
             trusted: true,
@@ -750,6 +972,7 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":{"branch":"main","dirty":2},"busy":false}"#
             ),
             Ok(Event::SessionState {
+                settled_turns: None,
                 workspace: "/w/app".into(),
                 gate_status: false,
                 plan: vec![],
@@ -768,6 +991,10 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                rules: None,
+                memory: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -775,6 +1002,7 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"review","git":null,"busy":false,"posture":{"mode":"review","sandbox":"off","trusted":false}}"#
             ),
             Ok(Event::SessionState {
+                settled_turns: None,
                 workspace: "/w/app".into(),
                 gate_status: false,
                 plan: vec![],
@@ -785,16 +1013,22 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: "off".into(),
                     trusted: false,
                     profile: None,
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                rules: None,
+                memory: None,
+                role_routes: vec![],
             })
         );
         // SB-1: the effective sandbox profile is an additive, optional field of the posture.
@@ -803,6 +1037,7 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"review","git":null,"busy":false,"posture":{"mode":"review","sandbox":":workspace (bwrap, network off, --sandbox :workspace)","trusted":true,"profile":":workspace"}}"#
             ),
             Ok(Event::SessionState {
+                settled_turns: None,
                 workspace: "/w/app".into(),
                 gate_status: false,
                 plan: vec![],
@@ -813,16 +1048,22 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: ":workspace (bwrap, network off, --sandbox :workspace)".into(),
                     trusted: true,
                     profile: Some(":workspace".into()),
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                rules: None,
+                memory: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -830,6 +1071,7 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"read-only","git":null,"busy":false,"read_only":true,"context_tokens":1200,"context_limit":32768,"endpoint_kind":"cloud"}"#
             ),
             Ok(Event::SessionState {
+                settled_turns: None,
                 workspace: "/w".into(),
                 gate_status: false,
                 plan: vec![],
@@ -845,8 +1087,16 @@ mod tests {
                 context_tokens: Some(1200),
                 context_limit: Some(32768),
                 endpoint_kind: Some("cloud".into()),
+                goal: None,
+                rules: None,
+                memory: None,
+                role_routes: vec![],
             })
         );
+        assert!(matches!(
+            parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false,"role_routes":[{"role":"planning","provider":"fixture","model":"planner","revision":"r1"}]}"#),
+            Ok(Event::SessionState { role_routes, .. }) if role_routes == vec![RoleRouteInfo { role: "planning".into(), provider: Some("fixture".into()), model: "planner".into(), revision: Some("r1".into()) }]
+        ));
         assert!(matches!(
             parse_event(
                 r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"review","git":null,"busy":true}"#
@@ -874,6 +1124,7 @@ mod tests {
                 call_id: "c1".into(),
                 tool: "read_file".into(),
                 subject: "src/a.ts".into(),
+                child_id: None,
                 evidence: String::new(),
             })
         );
@@ -1071,10 +1322,13 @@ mod tests {
                 status: "cancelled".into(),
                 message: "Not applied".into(),
                 text: Some("use tabs".into()),
+                attachment_ids: None,
+                child_id: None,
             })
         );
         let line = encode_command(&Command::Steer {
             id: "g1".into(),
+            attachment_ids: Vec::new(),
             text: "use\ntabs".into(),
         });
         assert_eq!(
@@ -1487,6 +1741,7 @@ mod tests {
                         },
                         "steer" => Command::Steer {
                             id: id.into(),
+                            attachment_ids: vec![],
                             text: value["text"].as_str().unwrap_or_default().into(),
                         },
                         "receipt" => Command::Receipt { id: id.into() },
@@ -1553,6 +1808,31 @@ mod tests {
                 protocol: 1,
                 capabilities: vec!["steer".into()],
                 experimental: Vec::new()
+            })
+        );
+    }
+
+    #[test]
+    fn child_steer_serializes_stable_id_and_attachments() {
+        let line = encode_command(&Command::ChildSteer {
+            id: "steer-1".into(),
+            child_id: Some("child-1".into()),
+            key: None,
+            attachment_ids: vec!["a".into(), "b".into()],
+            text: "check the tests".into(),
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            serde_json::json!({
+                "v":1,"type":"child.steer","id":"steer-1","child_id":"child-1",
+                "attachment_ids":["a","b"],"text":"check the tests"
+            })
+        );
+        assert_eq!(
+            parse_event(r#"{"v":1,"type":"attachment.stored","id":"req","attachment_id":"a"}"#),
+            Ok(Event::AttachmentStored {
+                id: "req".into(),
+                attachment_id: "a".into()
             })
         );
     }
@@ -1638,6 +1918,8 @@ mod tests {
     const COMMANDS_NOT_SENT: &[&str] = &[
         // The live view answers a blocked turn at its approval prompt (`approve` / `deny`), not with `answer`.
         "answer",
+        // Attachments are populated through the client API and passed by id with steer commands.
+        "attachment.store",
         // Experimental flight-recorder integrity verification is exposed to protocol clients, but the TUI does not send it.
         "receipt.verify",
         // Experimental resume is exposed to protocol clients, but the TUI does not send it.
@@ -1648,6 +1930,27 @@ mod tests {
     fn command_representatives() -> Vec<Command> {
         let id = || "c1".to_string();
         vec![
+            Command::ChildSteer {
+                id: id(),
+                child_id: Some("child-e1".into()),
+                key: None,
+                attachment_ids: vec!["att-1".into()],
+                text: "continue with the attached file".into(),
+            },
+            Command::ChildSubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
+            Command::ChildUnsubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
             Command::Initialize {
                 id: id(),
                 client: ClientInfo {
@@ -1664,6 +1967,7 @@ mod tests {
             },
             Command::Steer {
                 id: id(),
+                attachment_ids: vec![],
                 text: "use tabs".into(),
             },
             Command::Cancel,

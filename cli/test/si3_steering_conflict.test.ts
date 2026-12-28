@@ -58,6 +58,13 @@ describe("steeringNegations (deterministic detection)", () => {
     assert.deepEqual(neg("Requirement 2 no longer applies."), ["R2"]);
     assert.deepEqual(neg("ignore R1, keep going"), ["R1"]);
   });
+  test("deferred wording only suppresses the clause it qualifies", () => {
+    assert.deepEqual(neg("Skip requirement 3 for now, but drop requirement 2."), ["R2"]);
+    assert.deepEqual(neg("Drop R1, then defer R2 until the API is ready."), ["R1"]);
+    assert.deepEqual(neg("Skip requirements 2 and 3 for now; drop requirement 1."), ["R1"]);
+    assert.deepEqual(neg("Skip R2, R3 for now, then drop R1."), ["R1"]);
+    assert.deepEqual(neg("Drop R1, R2."), ["R1", "R2"]);
+  });
   test("steer text contradicting a requirement's own wording", () => {
     assert.deepEqual(neg("Actually don't add retry logic to the uploader."), ["R2"]);
   });
@@ -77,6 +84,10 @@ describe("steeringNegations (deterministic detection)", () => {
     assert.deepEqual(neg("Skip requirement 3 for now, then come back."), []);
     assert.deepEqual(neg("Drop requirement 3 until the API is ready."), []);
     assert.deepEqual(neg('The reviewer wrote "drop requirement 3" and I disagree.'), []);
+    assert.deepEqual(neg("The reviewer wrote 'drop requirement 3' and I disagree."), []);
+    assert.deepEqual(neg("The reviewer wrote ‘drop requirement 3’ and I disagree."), []);
+    assert.deepEqual(neg("The reviewer wrote “drop requirement 3” and I disagree."), []);
+    assert.deepEqual(neg("Don't do requirement 3; it's not user's request."), ["R3"]);
     assert.deepEqual(neg("The log says:\n```\nskip requirement 3\n```\nWhy?"), []);
     assert.deepEqual(neg("grep for `ignore R2` in the notes"), []);
   });
@@ -443,7 +454,7 @@ describe("a conflict prompt never outlives its turn", () => {
     await sidecarRig(async ({ server, events, send }) => {
       await send({ type: "prompt.submit", id: "t1", text: OBJECTIVE });
       await waitForEvent(events, (e) => e.type === "activity" && e.phase === "inference");
-      await send({ type: "prompt.submit", id: "t1b", text: "x" }).catch(() => {});
+      await send({ type: "prompt.submit", id: "t1b", text: "x" });
       await server.idle();
       await send({ type: "prompt.submit", id: "t2", text: "write x" });
       const tool = await waitForEvent(events, (e) => e.type === "approval.request" && e.tool === "write_file");

@@ -43,21 +43,33 @@ class WorkerFailure extends Error {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One JSON line per event, secrets redacted, bounded. Appending never throws into the run. */
-function eventLog(paths: RunnerPaths, id: string): (event: Record<string, unknown>) => void {
+export function createJobEventLog(paths: RunnerPaths, id: string): (event: Record<string, unknown>) => void {
   const file = paths.events(id);
   let size = 0;
   try { size = fs.statSync(file).size; } catch { /* not written yet */ }
+  const reserve = 4096;
   let full = size >= EVENT_LOG_LIMIT;
+  if (!full && size > 0) {
+    try {
+      const fd = fs.openSync(file, "r");
+      try {
+        const tail = Buffer.alloc(Math.min(size, reserve));
+        fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+        full = tail.toString("utf8").includes('"type":"LOG_TRUNCATED"');
+      } finally { fs.closeSync(fd); }
+    } catch { /* append may still succeed */ }
+  }
   return (event) => {
     if (full) return;
     try {
       let line = `${redactSecrets(JSON.stringify({ at: new Date().toISOString(), ...event }))}\n`;
-      if (size + line.length > EVENT_LOG_LIMIT) {
+      if (size + Buffer.byteLength(line) > EVENT_LOG_LIMIT - reserve) {
         full = true;
         line = `${JSON.stringify({ at: new Date().toISOString(), type: "LOG_TRUNCATED" })}\n`;
+        if (size + Buffer.byteLength(line) > EVENT_LOG_LIMIT) return;
       }
       appendPrivateFile(file, line);
-      size += line.length;
+      size += Buffer.byteLength(line);
     } catch {
       // The log is for the operator; the operation record is the truth.
     }
@@ -79,8 +91,9 @@ async function ownAttempt(paths: RunnerPaths, id: string): Promise<{ job: JobRec
 function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessConfig, remainingMs: number): DurableOperationState {
   const policy = mergeOperationPolicy(config.operationPolicy, spec.policy) as Partial<OperationPolicy> | undefined;
   const state = newOperation(job.operationId, spec.objective, spec.units, normalizeResources(spec, config, createOperationAccountIdentity(credentialStorageHome())), Date.now(), policy);
+  state.discoverCatalog = spec.discoverCatalog ?? false;
   // An in-process wait must not outlive the job.
-  state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs, remainingMs));
+  if (Number.isFinite(remainingMs)) state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs ?? Infinity, remainingMs));
   if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
   // The base is the commit that was HEAD at submit; the operation id is new, so these worktrees did not exist before.
   const plan = planOperationGit(config.workspace, state.id, job.baseCommit);
@@ -137,7 +150,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
       throw new WorkerFailure("SANDBOX_UNAVAILABLE", "worktree-write needs an enforcing platform sandbox engine and none is usable here; explicitly pass --sandbox none only for an interactive session", 2);
     }
 
-    const remainingMs = Date.parse(job.deadlineAt) - Date.now();
+    const remainingMs = job.deadlineAt === undefined ? Infinity : Date.parse(job.deadlineAt) - Date.now();
     const store = new OperationStore(config.workspace);
     const existing = store.has(job.operationId);
     const state = existing ? store.load(job.operationId) : createOperation(job, spec as unknown as OperationSpec, config, remainingMs);
@@ -146,15 +159,15 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
     // acknowledge the stale-driver pause without allowing the automatic crash-recovery path to clear it.
     const operatorResumingBlockedJob = attempt.n > 1 && job.attempts[attempt.n - 2]?.end?.reason === "exited";
 
-    const log = eventLog(paths, id);
+    const log = createJobEventLog(paths, id);
     log({ type: "WORKER_STARTED", attempt: attempt.n, resumed: existing });
     const controller = new AbortController();
     const cancel = () => controller.abort();
     process.once("SIGTERM", cancel);
     process.once("SIGINT", cancel);
     // The runner enforces the deadline too; this ends the operation cleanly even if the runner is not there.
-    const deadline = setTimeout(cancel, Math.max(1, Math.min(remainingMs, 2_147_483_647)));
-    deadline.unref();
+    const deadline = job.deadlineAt === undefined ? undefined : setTimeout(cancel, Math.max(1, Math.min(remainingMs, 2_147_483_647)));
+    deadline?.unref();
     try {
       const out = await driveOperation(state, {
         store,
@@ -174,12 +187,13 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
           if (existing) {
             if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
             else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
-            fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs, remainingMs));
+            if (Number.isFinite(remainingMs)) fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs ?? Infinity, remainingMs));
           }
         },
         workspace: config.workspace,
         executor: new AgentWorkUnitExecutor({
           baseConfig: config,
+          discoverCatalog: spec.discoverCatalog === true,
           createAgent: (agentConfig, depth, agentOptions) => {
             const agent = new AutonomousAgent(agentConfig, depth, undefined, { durable: true, role: agentOptions?.role, unitId: agentOptions?.unitId });
             agent.setApprovalPolicy(new UnattendedApprovalPolicy(job.policy));

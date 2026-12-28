@@ -125,6 +125,22 @@ describe("resource eligibility", () => {
     assert.equal(Date.parse(both.eligibleAt!), clock.now() + 90_000);
   });
 
+  test("overlapping retry windows retain the longest authoritative deadline and distinct catalog evidence", () => {
+    for (const delays of [[60_000, 1_000], [1_000, 60_000]]) {
+      const clock = fakeClock();
+      const { reg } = registry([res("a")], clock);
+      const resource = reg.get("a")!;
+      reg.observeFailure(resource, f429({ retryAfterMs: delays[0] }));
+      reg.observeCatalog(resource, "TEMPORARILY_UNAVAILABLE", "no catalog capacity");
+      clock.advance(500);
+      reg.observeFailure(resource, f429({ retryAfterMs: delays[1] }));
+      assert.equal(reg.eligibility(resource, clock.now() + 1_000).eligible, false);
+      assert.equal(reg.snapshot().filter((condition) => condition.scope === "model").length, 2);
+      reg.clearCatalog(resource);
+      assert.equal(reg.eligibility(resource, clock.now() + 1_000).eligible, false, "catalog recovery cannot clear a request rate limit");
+    }
+  });
+
   test("4. no new work is assigned to a known-ineligible resource", async () => {
     let first = true;
     const h = harness([unit("x"), unit("y")], [res("a", { rank: 0 }), res("b", { rank: 1 })], (u, r, ctx) => {
@@ -434,7 +450,7 @@ describe("replay safety and non-temporary conditions", () => {
       classify: () => fUnknown(),
       newRequestId: () => "r2",
       shouldYield: (f) => { asked.push(f.execution!); return true; },
-    }));
+    }), { message: "x" });
     assert.deepEqual(asked, []);
     assert.equal(ctl.record!.state, "EXHAUSTED");
     const ctl2 = new ProviderRecoveryController(DEFAULT_RECOVERY_POLICY, fakeClock(), 1);
@@ -444,7 +460,7 @@ describe("replay safety and non-temporary conditions", () => {
       classify: () => f429(),
       newRequestId: () => "r2",
       shouldYield: (f) => { asked.push(f.execution!); return true; },
-    }));
+    }), { message: "x" });
     assert.deepEqual(asked, ["NOT_EXECUTED"]);
     assert.equal(ctl2.record!.state, "YIELDED");
   });
@@ -624,6 +640,37 @@ describe("provider catalog enrichment (optional)", () => {
     applyProviderCatalog(r2, "https://plain.test/v1", [{ id: "gpt-x", object: "model" }]);
     assert.equal(r2.eligibility(plain).eligible, true);
     assert.deepEqual(plain.capabilities, ["tools"]);
+  });
+
+  test("discovered attributes are refreshed while configured resource attributes remain authoritative", () => {
+    const discoveredOnly = res("discovered", { provider: "https://gw.test", model: "m", capabilities: [] });
+    const configured = res("configured", {
+      provider: "https://gw.test", model: "n", capabilities: ["tools"], contextLength: 48_000, pool: "operator-pool",
+    });
+    const { reg } = registry([discoveredOnly, configured]);
+    applyProviderCatalog(reg, "https://gw.test/v1", [
+      { id: "m", context_length: 65_536, reasoning: { mode: "on" }, serving: [{ pool: "first" }] },
+      { id: "n", context_length: 65_536, reasoning: { mode: "on" }, serving: [{ pool: "provider-pool" }] },
+    ]);
+    assert.deepEqual(discoveredOnly.capabilities, ["reasoning"]);
+    assert.equal(discoveredOnly.contextLength, 65_536);
+    assert.equal(discoveredOnly.pool, "first");
+    assert.equal(configured.contextLength, 48_000);
+    assert.equal(configured.pool, "operator-pool");
+    applyProviderCatalog(reg, "https://gw.test/v1", [
+      { id: "m", context_length: 4_096, reasoning: { mode: "off" }, serving: [{ pool: "second" }] },
+      { id: "n", reasoning: { mode: "off" } },
+    ]);
+    assert.deepEqual(discoveredOnly.capabilities, []);
+    assert.equal(discoveredOnly.contextLength, 4_096);
+    assert.equal(discoveredOnly.pool, "second");
+    assert.deepEqual(configured.capabilities, ["tools"]);
+    assert.equal(configured.contextLength, 48_000);
+    assert.equal(configured.pool, "operator-pool");
+    applyProviderCatalog(reg, "https://gw.test/v1", [{ id: "m", object: "model" }]);
+    assert.deepEqual(discoveredOnly.capabilities, []);
+    assert.equal(discoveredOnly.contextLength, undefined);
+    assert.equal(discoveredOnly.pool, undefined);
   });
 
   test("an expired catalog condition is re-checked before work is sent, not rediscovered with a request", async () => {

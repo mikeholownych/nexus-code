@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { RustCoreBridge, coreBinaryCandidates, resolveCoreBinary } from "../src/tools.js";
 import { isBwrapAvailable, isDockerAvailable, setSandboxNetworkFlag, wrapSandboxedWorker, workerRuntimeFiles, DOCKER_WORKER_LABEL } from "../src/sandbox.js";
 import { getBuildIdentity } from "../src/build_identity.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 // The private proxy listens on 127.0.0.1 inside a different namespace. If both
 // kernels pick the same ephemeral port, a TCP handshake there proves nothing
@@ -50,12 +51,8 @@ const bridge = (sandbox: boolean | string): RustCoreBridge => {
  */
 const sh = async (b: RustCoreBridge, command: string, extra: Record<string, unknown> = {}) => {
   const res = await (b as any).executeViaRpc("run_command", { command, shell: "bash", ...extra });
-  let parsed: any = {};
-  try {
-    parsed = JSON.parse(res?.output || "{}");
-  } catch {
-    /* not JSON */
-  }
+  // A refused call reports plain text, not a result object.
+  const parsed: any = String(res?.output ?? "").startsWith("{") ? JSON.parse(res.output) : {};
   return { ...res, stdout: String(parsed.stdout ?? ""), stderr: String(parsed.stderr ?? ""), exit: parsed.exit_code as number | undefined };
 };
 
@@ -174,7 +171,7 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
 
   test("the worker and its children end with the CLI: no sandbox process survives shutdown", async () => {
     const b = bridge("bwrap");
-    const command = await sh(b, "sleep 31337", { background: true });
+    const command = await sh(b, "sleep 31337", { background: true, service_name: "isolation-test" });
     const pgid = `${command.stdout}\n${command.stderr}`.match(/\bpgid\s+(\d+)\b/)?.[1];
     assert.ok(pgid, `the runner returned the background process-group id: ${JSON.stringify(command)}`);
     const worker = (b as any).channels.primary.process as { pid?: number; once: (event: string, callback: () => void) => void; kill: (signal: NodeJS.Signals) => void } | null;
@@ -191,11 +188,7 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
     // If shutdown regresses, clean up only this test's process group and worker. Never signal
     // every bwrap process on the host: another test or user's session may own those.
     if (groupExists) {
-      try {
-        process.kill(-Number(pgid), "SIGKILL");
-      } catch {
-        /* gone */
-      }
+      signalIfAlive(-Number(pgid), "SIGKILL");
     }
     if (!workerExited) worker.kill("SIGKILL");
     assert.equal(groupExists, false, "the die-with-parent box ended the command process group owned by its worker");

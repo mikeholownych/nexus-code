@@ -107,6 +107,39 @@ export function serverKindOfAdvertisement(ad: Advertisement | undefined): Server
   return "unknown";
 }
 
+export interface ManifestCapabilitySource {
+  tokenizeEndpoint?: boolean;
+  profiles: {
+    default: { contextWindow?: number; maxOutputTokens?: number };
+    fast?: { model: string; contextWindow?: number; maxOutputTokens?: number };
+  };
+}
+
+/**
+ * Map a parsed `/.well-known/nexus-provider.json` manifest into Nexus's `Advertisement` contract
+ * for `selectedModel` (matching `profiles.fast` when selected, otherwise `profiles.default`),
+ * feeding context compaction thresholds (`contextLength`) and `max_output_tokens` (`maxCompletionTokens`).
+ */
+export function manifestToAdvertisement(
+  manifest: ManifestCapabilitySource,
+  selectedModel?: string,
+): Advertisement {
+  const profile =
+    selectedModel && manifest.profiles.fast && manifest.profiles.fast.model === selectedModel
+      ? {
+          contextWindow: manifest.profiles.fast.contextWindow ?? manifest.profiles.default.contextWindow,
+          maxOutputTokens: manifest.profiles.fast.maxOutputTokens ?? manifest.profiles.default.maxOutputTokens,
+        }
+      : manifest.profiles.default;
+  return {
+    via: "aihost_gateway",
+    serverKind: "gateway",
+    ...(positiveInt(profile.contextWindow) ? { contextLength: positiveInt(profile.contextWindow) } : {}),
+    ...(positiveInt(profile.maxOutputTokens) ? { maxCompletionTokens: positiveInt(profile.maxOutputTokens) } : {}),
+    tokenize: manifest.tokenizeEndpoint !== false,
+  };
+}
+
 /** Reads one `/models` entry. Unknown shapes yield a catalog advertisement with no limits (never an error). */
 export function parseAdvertisement(entry: Record<string, any> | undefined): Advertisement | undefined {
   if (!entry || typeof entry !== "object") return undefined;

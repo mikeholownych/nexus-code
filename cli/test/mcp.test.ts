@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { McpClientManager } from "../src/mcp.js";
+import { getBuildIdentity } from "../src/build_identity.js";
+import { McpClientManager, McpConnection, McpServer } from "../src/mcp.js";
 
 const FAKE_SERVER = `
 const readline = require("node:readline");
@@ -144,3 +145,321 @@ describe("MCP server configuration persistence", () => {
     });
   });
 });
+
+describe("DR49 MCP transport ownership", () => {
+  const command = (source: string) => ({ command: process.execPath, args: ["-e", source] });
+
+  test("decodes split UTF-8 and CRLF frames and drains the final reply before exit", async t => {
+    const server = FAKE_SERVER.replace('  const result =', `
+      if (msg.method === "tools/call") {
+        const frame = Buffer.from(JSON.stringify({jsonrpc:"2.0", id:msg.id, result:{content:[{type:"text", text:"雪🌐"}]}}) + "\\r\\n");
+        const begin = frame.indexOf(Buffer.from("雪"));
+        const split = begin + msg.params.arguments.at;
+        process.stdout.write(frame.subarray(0, split));
+        setTimeout(() => process.stdout.write(frame.subarray(split, -1)), 8);
+        setTimeout(() => process.stdout.write("\\n", () => {
+          if (msg.params.arguments.at === 6) process.exit(0);
+        }), 16);
+        return;
+      }
+      const result =`);
+    const conn = new McpConnection("split", command(server));
+    t.after(() => conn.disconnect());
+    assert.equal(await conn.connect(), true);
+    for (let at = 1; at <= 6; at++) {
+      const reply = await conn.callTool("read", { at }, 1500);
+      assert.equal(reply.output, "雪🌐", reply.error);
+    }
+  });
+
+  test("a lost child settles dispatched calls without waiting for their deadline", async t => {
+    const server = FAKE_SERVER.replace('  const result =', '  if (msg.method === "tools/call") process.exit(0); const result =');
+    const conn = new McpConnection("exit", command(server));
+    t.after(() => conn.disconnect());
+    assert.equal(await conn.connect(), true);
+    const reply = await conn.callTool("save", {}, 1000);
+    assert.equal(reply.outcomeUnknown, true);
+    assert.doesNotMatch(reply.error ?? "", /timed out/);
+    assert.equal(conn["pendingRequests"].size, 0);
+  });
+
+  test("startup drains sustained stderr without parsing it as protocol data", async t => {
+    const server = 'require("node:fs").writeFileSync(2, Buffer.alloc(1024 * 1024, 65));\n' + FAKE_SERVER;
+    const conn = new McpConnection("logging", command(server));
+    t.after(() => conn.disconnect());
+    const connecting = conn.connect();
+    const timer = setTimeout(() => conn["child"]?.stderr?.resume(), 2000);
+    t.after(() => clearTimeout(timer));
+    const drained = conn["child"]?.stderr?.readableFlowing;
+    assert.equal(await connecting, true);
+    assert.equal(drained, true);
+  });
+
+  test("failed init closes the attempt, replacement retains the old connection until success", async t => {
+    const manager = new McpClientManager(process.cwd());
+    const attempts: McpConnection[] = [];
+    const original = McpConnection.prototype.connect;
+    t.mock.method(McpConnection.prototype, "connect", function (this: McpConnection) {
+      attempts.push(this);
+      return original.call(this);
+    });
+    t.after(() => { manager.shutdownAll(); for (const c of attempts) c.disconnect(); });
+    const add = (source: string) => manager.addServer("demo", command(source), false);
+    assert.equal((await add(FAKE_SERVER)).success, true);
+    assert.equal((await add(FAKE_SERVER.replace("id: msg.id, result", "id: msg.id, result: null"))).success, false);
+    assert.equal(attempts[0].connected, true);
+    assert.equal(attempts[1]["child"] === null, true);
+    assert.equal((await add(FAKE_SERVER)).success, true);
+    assert.equal(attempts[0].connected, false);
+    assert.equal(attempts[2].connected, true);
+  });
+
+  test("reload and reuse stay registered for global shutdown and dispose displaced transports once", async t => {
+    await withHome(async home => {
+      const manager = new McpClientManager(home);
+      const counts = [0, 0, 0];
+      const add = (i: number) => {
+        const conn = new McpConnection("x", command(""));
+        t.mock.method(conn, "disconnect", () => { counts[i]++; });
+        manager.addConnection("x", conn);
+      };
+      add(0);
+      await manager.loadAndConnect();
+      add(1);
+      add(2);
+      McpClientManager.shutdownAllGlobal();
+      McpClientManager.shutdownAllGlobal();
+      assert.deepEqual(counts, [1, 1, 1]);
+    });
+  });
+
+  test("socket close settles a pending effect and stale socket callbacks cannot complete new calls", async t => {
+    class Socket {
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (event: {data: string}) => void;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      close() { this.onclose?.(); }
+      send(text: string) {
+        const msg = JSON.parse(text);
+        if (msg.method === "initialize") this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } }) });
+      }
+    }
+    const prior = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: Socket });
+    const conn = new McpConnection("socket", { url: "ws://fixture", transport: "websocket" });
+    t.after(() => {
+      conn.disconnect();
+      if (prior) Object.defineProperty(globalThis, "WebSocket", prior);
+      else Reflect.deleteProperty(globalThis, "WebSocket");
+    });
+    assert.equal(await conn.connect(), true);
+    const old: Socket = conn["ws"];
+    const pending = conn.callTool("save", {}, 500);
+    old.close();
+    const lost = await pending;
+    assert.equal(lost.outcomeUnknown, true);
+    assert.doesNotMatch(lost.error ?? "", /timed out/);
+    assert.equal(conn.connected, false);
+    assert.equal(await conn.connect(), true);
+    const next = conn.callTool("save", {}, 500);
+    const event = (result: string) => ({ data: JSON.stringify({ jsonrpc: "2.0", id: 4, result }) });
+    old.onmessage?.(event("stale"));
+    conn["ws"].onmessage(event("fresh"));
+    assert.equal((await next).output, "fresh");
+  });
+});
+
+test("DR49 reconnect discards an incomplete line and decoder state from the old child", async t => {
+  const conn = new McpConnection("fresh", {
+    command: process.execPath, args: ["-e", FAKE_SERVER.replace('  const result =', `
+      if (msg.method === "tools/call") {
+        process.stdout.write(Buffer.from([123, 34, 0xe9]), () => process.exit(0));
+        return;
+      }
+      const result =`)],
+  });
+  t.after(() => conn.disconnect());
+  assert.equal(await conn.connect(), true);
+  assert.equal((await conn.callTool("read", {}, 1000)).outcomeUnknown, true);
+  assert.equal(conn["stdoutBuffer"], "");
+  assert.equal(await conn.connect(), true);
+});
+
+test("DR49 global shutdown owns pending initialization and prevents late installation", async () => {
+  const manager = new McpClientManager(process.cwd());
+  const pending = manager.addServer("demo", { command: process.execPath, args: ["-e", FAKE_SERVER] }, false);
+  McpClientManager.shutdownAllGlobal();
+  assert.equal((await pending).success, false);
+  assert.equal(manager["connections"].size, 0);
+});
+
+describe("DR50 MCP discovery", () => {
+  for (const scenario of ["complete", "cycle", "endless", "failure", "malformed"]) {
+    test("independent inventories: " + scenario, async t => {
+      const conn = new McpConnection("inventory", { url: "http://fixture", transport: "http" });
+      const manager = new McpClientManager(process.cwd());
+      t.after(() => manager.shutdownAll());
+      const calls: Record<string, unknown[]> = { tools: [], resources: [], prompts: [] };
+      t.mock.method(conn, "sendNotification", () => {});
+      t.mock.method(conn, "sendRequest", async (method: string, params: {cursor?: string}) => {
+        if (method === "initialize") return { capabilities: { tools: {}, resources: {}, prompts: {} } };
+        const kind = method.split("/")[0];
+        const page = calls[kind].push(params.cursor);
+        if (kind === "tools" && page > 1) {
+          if (scenario === "failure") throw new Error("unavailable");
+          if (scenario === "malformed") return { tools: "invalid" };
+          if (scenario === "cycle") return { tools: [], nextCursor: "tools-1" };
+          if (scenario === "endless") {
+            if (page > 101) throw new Error("test safety stop");
+            return { tools: [], nextCursor: kind + "-" + page };
+          }
+        }
+        return {
+          [kind]: page === 2 ? [] : [{ name: kind + page, uri: "fixture:" + page, inputSchema: { type: "object" } }],
+          ...(page < 3 ? { nextCursor: kind + "-" + page } : {}),
+        };
+      });
+      assert.ok(await conn.connect());
+      manager.addConnection("inventory", conn);
+      assert.deepEqual(calls.resources, [undefined, "resources-1", "resources-2"]);
+      assert.deepEqual(calls.prompts, [undefined, "prompts-1", "prompts-2"]);
+      assert.equal(conn.getResources().length, 2);
+      assert.equal(conn.getPrompts().length, 2);
+      assert.equal(calls.tools.length, scenario === "complete" ? 3 : scenario === "endless" ? 100 : 2);
+      assert.equal(conn.getTools().length, scenario === "complete" ? 2 : 0);
+      assert.deepEqual(manager.listServers()[0].discoveryIncomplete, scenario === "complete" ? undefined : ["tools"]);
+    });
+  }
+
+  for (const terminal of [null, ""]) {
+    test("a " + JSON.stringify(terminal) + " nextCursor on the last page ends the list", async t => {
+      const conn = new McpConnection("terminal", { url: "http://fixture", transport: "http" });
+      const manager = new McpClientManager(process.cwd());
+      t.after(() => manager.shutdownAll());
+      const calls: Record<string, unknown[]> = { tools: [], resources: [], prompts: [] };
+      t.mock.method(conn, "sendNotification", () => {});
+      t.mock.method(conn, "sendRequest", async (method: string, params: {cursor?: string}) => {
+        if (method === "initialize") return { capabilities: { tools: {}, resources: {}, prompts: {} } };
+        const kind = method.split("/")[0];
+        const page = calls[kind].push(params.cursor);
+        return {
+          [kind]: [{ name: kind + page, uri: "fixture:" + page, inputSchema: { type: "object" } }],
+          nextCursor: page < 2 ? kind + "-" + page : terminal,
+        };
+      });
+      assert.ok(await conn.connect());
+      manager.addConnection("terminal", conn);
+      assert.deepEqual(calls.tools, [undefined, "tools-1"]);
+      assert.equal(conn.getTools().length, 2);
+      assert.equal(conn.getResources().length, 2);
+      assert.equal(conn.getPrompts().length, 2);
+      assert.equal(manager.listServers()[0].discoveryIncomplete, undefined);
+    });
+  }
+
+  test("a non-string, non-null nextCursor is malformed", async t => {
+    const conn = new McpConnection("badcursor", { url: "http://fixture", transport: "http" });
+    const manager = new McpClientManager(process.cwd());
+    t.after(() => manager.shutdownAll());
+    t.mock.method(conn, "sendNotification", () => {});
+    t.mock.method(conn, "sendRequest", async (method: string) => {
+      if (method === "initialize") return { capabilities: { tools: {} } };
+      return { tools: [{ name: "t", inputSchema: { type: "object" } }], nextCursor: 7 };
+    });
+    assert.ok(await conn.connect());
+    manager.addConnection("badcursor", conn);
+    assert.equal(conn.getTools().length, 0);
+    assert.deepEqual(manager.listServers()[0].discoveryIncomplete, ["tools"]);
+  });
+
+  test("ordered text, empty and binary resources", async t => {
+    const conn = new McpConnection("resource", {});
+    const text = { uri: "a", text: "first" };
+    const second = { uri: "b", text: "second" };
+    const blob = { uri: "c", blob: "AAE=" };
+    let contents: unknown[] = [];
+    t.mock.method(conn, "sendRequest", async () => ({ contents }));
+    for (const [items, expected] of [
+      [[text], "first"], [[{ text: "" }], ""], [[blob], "AAE="],
+      [[text, second], JSON.stringify([text, second])],
+      [[text, blob, second], JSON.stringify([text, blob, second])],
+    ] as const) {
+      contents = [...items];
+      assert.equal(await conn.readResource("a"), expected);
+    }
+  });
+
+  test("client and server advertise the running build", async t => {
+    const server = new McpServer(process.cwd());
+    t.after(() => server.shutdown());
+    const conn = new McpConnection("identity", { url: "http://fixture", transport: "http" });
+    t.after(() => conn.disconnect());
+    const version = getBuildIdentity().version;
+    let clientVersion: string | undefined;
+    let serverVersion: string | undefined;
+    t.mock.method(conn, "sendNotification", () => {});
+    t.mock.method(conn, "sendRequest", async (method: string, params: {clientInfo: {version: string}}) => {
+      if (method !== "initialize") return {};
+      clientVersion = params.clientInfo.version;
+      const response = await server.handleMessage({ jsonrpc: "2.0", id: 1, method, params });
+      serverVersion = response.result.serverInfo.version;
+      return response.result;
+    });
+    assert.ok(await conn.connect());
+    assert.equal(serverVersion, version);
+    assert.equal(clientVersion, version);
+  });
+});
+
+for (const order of [["alpha", "alpha__beta"], ["alpha__beta", "alpha"]]) {
+  test("DR51 route by owner in order " + order.join(", "), async t => {
+    const manager = new McpClientManager(process.cwd());
+    t.after(() => manager.shutdownAll());
+    const calls: string[] = [];
+    const ambiguous = "mcp__alpha__beta__echo";
+    const connections = new Map<string, McpConnection>();
+    for (const owner of order) {
+      const c = new McpConnection(owner, { command: "fixture" });
+      c.connected = true;
+      connections.set(owner, c);
+      c.getTools().push({ name: owner === "alpha" ? "beta__echo" : "echo" }, { name: "unique" });
+      c.getResources().push({ name: "note", uri: "test://note" });
+      c.getPrompts().push({ name: "intro" });
+      t.mock.method(c, "callTool", async () => { calls.push(owner); return { success: true, output: owner }; });
+      t.mock.method(c, "readResource", async () => { calls.push(owner); return owner; });
+      t.mock.method(c, "getPrompt", async () => { calls.push(owner); return { description: owner, messages: [] }; });
+      manager.addConnection(owner, c);
+    }
+    assert.equal(manager.isMcpTool(ambiguous), false);
+    assert.equal(manager.getToolServer(ambiguous), undefined);
+    assert.ok(!manager.getToolDefinitions().some(d => d.function.name === ambiguous));
+    assert.match((await manager.executeMcpTool(ambiguous, {})).error ?? "", /ambiguous/i);
+    assert.match((await manager.readResource("test://note")).error ?? "", /ambiguous/i);
+    assert.match((await manager.getPrompt("intro")).error ?? "", /ambiguous/i);
+    assert.equal((await manager.readResource("test://note", "absent")).success, false);
+    assert.equal((await manager.getPrompt("intro", {}, "absent")).success, false);
+    assert.deepEqual(calls, []);
+    const { EXTENSION_HANDLERS } = await import("../src/slash/extension_commands.js");
+    const host = { app: { getAgent: () => ({ initExtensibility: async () => {}, getMcpManager: () => manager }) } };
+    const invoke = (args: string) => EXTENSION_HANDLERS.mcp({
+      host: host as unknown as import("../src/slash/catalog.js").SlashHost, args, signal: new AbortController().signal,
+    });
+    for (const owner of order) {
+      assert.equal((await manager.executeMcpTool("mcp__" + owner + "__unique", {})).output, owner);
+      assert.equal((await manager.readResource("test://note", owner)).content, owner);
+      assert.equal((await manager.getPrompt("intro", {}, owner)).description, owner);
+      await invoke("resource --server " + owner + " test://note");
+      await invoke("prompt --server " + owner + " intro");
+      assert.deepEqual(calls.splice(0), Array(5).fill(owner));
+    }
+    const first = connections.get(order[0])!;
+    await manager.loadAndConnect();
+    first.connected = true;
+    manager.addConnection(order[0], first);
+    assert.equal((await manager.executeMcpTool(ambiguous, {})).output, order[0]);
+    assert.equal((await manager.readResource("test://note")).content, order[0]);
+    assert.equal((await manager.getPrompt("intro")).description, order[0]);
+    assert.deepEqual(calls, Array(3).fill(order[0]));
+  });
+}

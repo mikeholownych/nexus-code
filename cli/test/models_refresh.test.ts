@@ -76,7 +76,7 @@ test("a failed atomic cache replacement preserves the existing target and remove
   fs.mkdirSync(path.dirname(target), { recursive: true });
   // Force the final rename to fail after the helper has written its temporary file.
   fs.mkdirSync(target);
-  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch(api()) }));
+  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch(api()) }), { code: "EISDIR" });
   assert.equal(fs.statSync(target).isDirectory(), true, "the existing target is left intact when replacement fails");
   assert.deepEqual(fs.readdirSync(path.dirname(target)), [path.basename(target)], "failed writes do not leave temporary entries");
 });
@@ -133,4 +133,20 @@ test("a body of multi-byte characters under the character count but over the byt
   const body = "€".repeat(Math.floor(cap / 3) + 10); // about 30 MiB of characters /3, bytes just over the cap
   assert.ok(body.length < cap && Buffer.byteLength(body) > cap);
   await assert.rejects(refreshModelsCache({ pins, fetchImpl: (async () => ({ ok: true, status: 200, headers: new Headers(), body: null, text: async () => body })) as unknown as typeof fetch }), /larger than the 30 MiB limit/);
+});
+
+test("malformed collections and early response refusals preserve cache and cancel bodies", async () => {
+  const file = modelsCachePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "previous");
+  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch({ openai: { name: "OpenAI", npm: "@ai-sdk/openai" } }) }), /no usable providers/);
+  assert.equal(fs.readFileSync(file, "utf8"), "previous");
+  for (const status of [200, 503]) {
+    let cancelled = 0;
+    const body = new ReadableStream({ cancel() { cancelled++; throw new Error("cleanup failed"); } });
+    const response = new Response(body, { status, headers: { "content-length": "40000000" } });
+    await assert.rejects(refreshModelsCache({ pins, fetchImpl: (async () => response) as typeof fetch }), status === 200 ? /30 MiB/ : /HTTP 503/);
+    assert.equal(cancelled, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), "previous");
+  }
 });

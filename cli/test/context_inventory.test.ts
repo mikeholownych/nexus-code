@@ -15,6 +15,7 @@ import {
   isContextInventorySnapshot,
   inventorySourcesFromMessages,
   markInterruptedInferenceManifestsUnknown,
+  revalidateInferenceContextRoutes,
   markPersistedContextFreshnessUnknown,
   mergeContextInventorySnapshots,
 } from "../src/core/context_inventory.js";
@@ -297,6 +298,25 @@ test("manifest estimates include all request messages even when source reference
   assert.equal(manifest.budget.requestEstimateTokens, calculateContextBudget(messages as any, tools as any, 65536).totalActiveTokens);
 });
 
+test("resume marks request evidence partial when a role route changed and keeps matching route evidence", () => {
+  const prior = buildInferenceContextManifest({
+    id: "ctxreq_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", sequence: 1,
+    messages: [{ role: "user", content: "private prompt body" }], tools: [],
+    contextLimit: 4096, contextLimitSource: "operator", outputAllowance: 512,
+    outputAllowanceSource: "operator", toolResponseReserve: 256,
+    roleRoute: { role: "planning", provider: "fixture", model: "plan-v1", revision: "rev-a" },
+  });
+  const match = structuredClone(prior);
+  assert.equal(revalidateInferenceContextRoutes([match], { planning: { provider: "fixture", model: "plan-v1", revision: "rev-a" } }), false);
+  assert.equal(match.coverage, "complete");
+  const changed = structuredClone(prior);
+  assert.equal(revalidateInferenceContextRoutes([changed], { planning: { provider: "fixture", model: "plan-v2", revision: "rev-b" } }), true);
+  assert.equal(changed.coverage, "partial");
+  assert.deepEqual(changed.coverageGaps, ["role route changed on resume"]);
+  assert.equal(isInferenceContextManifest(changed), true);
+  assert.equal(JSON.stringify(changed).includes("private prompt body"), false);
+});
+
 test("active system-prompt inventory slices current bytes and refuses stale offsets", () => {
   const prompt = "base policy\nproject rules\nruntime identity";
   const agent: any = Object.create(AutonomousAgent.prototype);
@@ -326,7 +346,7 @@ test("failed and interrupted inference manifest states remain unknown rather tha
     getEffectiveTools: () => [], effectiveLimits: () => ({ contextLimit: 1024 }), getContextReserves: () => ({ completion: 64, toolResponse: 32 }),
     persistProgress: () => true,
   });
-  await assert.rejects(agent.submitGuardingLength({ step: 1, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { throw new Error("connection dropped"); }));
+  await assert.rejects(agent.submitGuardingLength({ step: 1, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { throw new Error("connection dropped"); }), /connection dropped/);
   assert.equal(agent.getInferenceContextManifests()[0].status, "unknown_effect");
 
   const persistenceBlocked: any = Object.create(AutonomousAgent.prototype);
@@ -337,7 +357,7 @@ test("failed and interrupted inference manifest states remain unknown rather tha
     persistProgress: () => false,
   });
   let dispatched = false;
-  await assert.rejects(persistenceBlocked.submitGuardingLength({ step: 2, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { dispatched = true; }));
+  await assert.rejects(persistenceBlocked.submitGuardingLength({ step: 2, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { dispatched = true; }), /Inference context could not be recorded before dispatch; the request/);
   assert.equal(dispatched, false, "the provider is not called when a configured durable sink refuses the pre-dispatch manifest");
   assert.equal(persistenceBlocked.getInferenceContextManifests()[0].status, "not_dispatched");
 
@@ -378,6 +398,7 @@ test("context inspection enforces a total retrieval budget and records timed-out
     getLastRequestCount: () => undefined,
     getContextBudget: () => ({ contextLimit: 2048 }),
     getTaskId: () => "ctx-task",
+    getSettledTurns: () => 7,
     getWorkspaceContextFingerprint: () => "b".repeat(64),
     getInferenceContextManifests: () => [],
   };
@@ -647,6 +668,7 @@ test("context inspection and maturity execute without provider calls and emit pa
     getLastRequestCount: () => undefined,
     getContextBudget: () => ({ contextLimit: 2048 }),
     getTaskId: () => "ctx-task",
+    getSettledTurns: () => 7,
     getWorkspaceContextFingerprint: () => "b".repeat(64),
     getInferenceContextManifests: () => [buildInferenceContextManifest({
       id: "ctxreq_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", sequence: 1,
@@ -668,6 +690,7 @@ test("context inspection and maturity execute without provider calls and emit pa
   assert.equal(inspected.success, true);
   const snapshot = JSON.parse(inspected.output);
   assert.equal(snapshot.sessionId, "ctx-session");
+  assert.equal(snapshot.settledTurns, 7);
   assert.equal(snapshot.coverage, "partial");
   assert.equal(JSON.stringify(snapshot).includes("private prompt text"), false);
   assert.ok(snapshot.items.some((item: any) => item.sourceType === "inference_request_manifest"));

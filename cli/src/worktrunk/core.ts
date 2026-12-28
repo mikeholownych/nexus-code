@@ -177,25 +177,21 @@ export function statusOf(dir: string, options: { ignored?: boolean; ignoreSubmod
   return dirty;
 }
 
-export type IntegratedReason = "same-commit" | "ancestor" | "empty-diff" | "same-tree" | "patch-id";
+export type IntegratedReason = "same-commit" | "ancestor" | "empty-diff" | "same-tree";
 
 /** Whether `head` adds nothing to `target` (both commit ids). Cheap checks first; each call is time-bounded. */
 export function integratedReason(repo: Repo, head: string, target: string): IntegratedReason | null {
   if (head === target) return "same-commit";
   const at = (args: string[]) => git(repo.cwd, args, { allowFailure: true, timeoutMs: PER_CALL_MS });
   if (at(["merge-base", "--is-ancestor", head, target]).status === 0) return "ancestor";
-  if (at(["diff", "--no-ext-diff", "--no-textconv", "--quiet", `${target}...${head}`]).status === 0) return "empty-diff";
   const trees = (ref: string) => at(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{tree}`]).stdout.trim();
   const headTree = trees(head);
   if (headTree && headTree === trees(target)) return "same-tree";
-  const cherry = at(["cherry", target, head]);
-  const lines = cherry.stdout.split("\n").filter(Boolean);
-  if (cherry.status === 0 && lines.length > 0 && lines.every((line) => line.startsWith("-"))) {
-    // `git cherry` skips merge commits, whose conflict resolutions can hold edits no ordinary commit carries. A
-    // merge left in target..head is unverified, so the patch-id match alone does not make the topic integrated.
-    const merges = at(["rev-list", "--merges", "--count", `${target}..${head}`]);
-    if (merges.status === 0 && merges.stdout.trim() === "0") return "patch-id";
-  }
+  // Compare trees directly so submodule diff settings cannot conceal a gitlink change.
+  const base = at(["merge-base", "--all", target, head]);
+  if (headTree && base.status === 0 && /^[0-9a-f]{40,64}$/.test(base.stdout.trim()) &&
+      headTree === trees(base.stdout.trim())) return "empty-diff";
+  // Patch IDs ignore whitespace, including indentation and bytes inside literals.
   return null;
 }
 
@@ -209,6 +205,20 @@ function ownerOf(repo: Repo): string {
   return sanitizeBranch(match?.[1] ?? "local");
 }
 
+/** A registered path can be offline, or a plain directory inside the main checkout. */
+function requireAvailable(repo: Repo, entry: WorktreeEntry): void {
+  if (entry.prunable || !fs.existsSync(entry.path)) {
+    throw new WorktreeError("the registered worktree is unavailable; restore its directory before switching");
+  }
+  if (!entry.isMain) verifiedWorktreeDir(repo, entry);
+  if (entry.branch && gitOut(entry.path, ["symbolic-ref", "HEAD"]) !== `refs/heads/${entry.branch}`) {
+    throw new WorktreeError("the checkout changed branches; run the command again");
+  }
+  if (gitOut(entry.path, ["rev-parse", "--verify", "HEAD"]) !== entry.head) {
+    throw new WorktreeError("the checkout moved; run the command again");
+  }
+}
+
 export function switchWorktree(ctx: WorktreeContext, branchToken: string, options: SwitchOptions = {}): CommandResult {
   const repo = openRepo(ctx.cwd);
   const name = resolveBranchName(repo, branchToken);
@@ -216,6 +226,7 @@ export function switchWorktree(ctx: WorktreeContext, branchToken: string, option
   const here = currentEntry(repo);
   if (existing) {
     if (options.create) throw new WorktreeError(`branch ${shownBranch(name)} already has a worktree; drop -c to switch to it`);
+    requireAvailable(repo, existing);
     rememberPrevious(repo, here?.branch, name);
     return { success: true, output: `Worktree for ${shownBranch(name)} is at ${shownPath(ctx.home, existing.path)}`, data: { branch: name, path: existing.path, created: false } };
   }
@@ -296,6 +307,7 @@ export function ensureWorktree(ctx: WorktreeContext, branch: string): { branch: 
 export function pathOf(ctx: WorktreeContext, token: string): CommandResult {
   const repo = openRepo(ctx.cwd);
   const entry = findEntry(repo, token, ctx.home);
+  requireAvailable(repo, entry);
   return { success: true, output: entry.path, data: { path: entry.path, branch: entry.branch } };
 }
 
@@ -393,6 +405,24 @@ function humanAge(seconds: number): string {
 
 // ---- remove ---------------------------------------------------------------------------------------------------
 
+interface InProgressOp { op: string; cmd: string }
+
+export function inProgress(gitDir: string): InProgressOp | undefined {
+  if (fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"))) {
+    return { op: "rebase", cmd: "git rebase --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
+    return { op: "merge", cmd: "git merge --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
+    return { op: "cherry-pick", cmd: "git cherry-pick --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "REVERT_HEAD")) || fs.existsSync(path.join(gitDir, "sequencer"))) {
+    return { op: "revert", cmd: "git revert --continue / --abort" };
+  }
+  return undefined;
+}
+
 export interface RemoveOptions {
   force?: boolean;
   deleteUnmerged?: boolean;
@@ -446,6 +476,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
   const dropFromRegistry = () => updateRegistry(repo.commonDir, (reg) => { reg.worktrees = reg.worktrees.filter((item) => item.path !== entry.path); });
   const target = options.target ?? defaultBranch(repo);
   const targetSha = target ? resolveBranchCommit(repo, target) : undefined;
+  const proof = !options.deleteUnmerged && target && targetSha ? { target, targetSha } : undefined;
   const integrated = entry.head && targetSha ? integratedReason(repo, entry.head, targetSha) : null;
   if (!integrated && !options.deleteUnmerged) {
     throw new WorktreeError(`${entry.branch ? "branch" : "HEAD"} is not merged into ${target ? shownBranch(target) : "the default branch"}; merge it, or pass --delete-unmerged to discard its commits`);
@@ -454,6 +485,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
   // The lock is taken before anything is deleted and held through the branch and registry bookkeeping, so a
   // concurrent `switch` (which holds it across its checkout) either finishes first or waits; a lock that cannot be
   // had fails here with the worktree, branch and registry untouched.
+  const configBefore = configIdentity(repo);
   let branchNote = "";
   let guardBranch = "";
   let guardHead = "";
@@ -470,20 +502,25 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
     if (fresh.prunable !== entry.prunable || fresh.head !== entry.head || fresh.branch !== entry.branch || fresh.locked) {
       throw new WorktreeError("the worktree changed while this command waited for the lock; nothing was removed. Run the command again");
     }
+    if (proof) requireCurrentTarget(repo, proof);
     if (entry.prunable) {
       // Only this registration goes: a bare `worktree prune` would drop every stale worktree and leave their
       // registry entries behind. `remove --force` accepts a missing directory and touches one admin entry.
-      git(repo.cwd, ["worktree", "remove", "--force", "--end-of-options", entry.path]);
+      removeStaleRegistration(repo, entry, proof);
     } else {
       const before = verifiedWorktreeDir(repo, entry);
-      if (!options.force) {
+      const requireIdle = () => {
+        if (options.force) return;
+        const busy = inProgress(gitOut(entry.path, ["rev-parse", "--absolute-git-dir"]));
+        if (busy) throw new WorktreeError(`a ${busy.op} is in progress; finish it before removing this worktree`);
         const dirty = statusOf(entry.path, { ignored: true, ignoreSubmodules: "none" });
         if (dirty.total + (options.discardIgnored ? 0 : dirty.ignored) > 0) {
           throw new WorktreeError(`worktree has ${dirty.staged + dirty.modified} changed, ${dirty.untracked} untracked and ${dirty.ignored} ignored path(s); commit or clean them, or pass --force`);
         }
         const hidden = hiddenModificationReason(entry.path);
         if (hidden) throw new WorktreeError(`${hidden}; clear the flag (\`git update-index --no-assume-unchanged --no-skip-worktree <file>\`) or restore the file, or pass --force`);
-      }
+      };
+      requireIdle();
       removeSeams.beforeRemove?.(entry);
       // A commit made here since the integration check (another session's `/commit`, an editor) must not be lost with
       // the directory: on a detached HEAD nothing else would keep it. A moved HEAD is checked again, or nothing is removed.
@@ -501,7 +538,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
       // commit writers never take this lock. Putting the worktree on a temporary branch first means a commit that lands
       // from here on advances that branch instead; it is deleted below only if it still points at the checked commit.
       if (!entry.branch) {
-        guardBranch = `nexus-removed/${createHash("sha1").update(entry.path).digest("hex").slice(0, 10)}-${entry.head.slice(0, 8)}`;
+        guardBranch = guardName(entry);
         // The commit the guard must protect is the one verified above, never one read after the switch: a commit that
         // lands in between would otherwise be adopted as "expected" and the branch deleted over it.
         guardHead = entry.head;
@@ -537,6 +574,9 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
         // `worktree remove` runs `git status` in the worktree and re-reads its `.git` pointer: verify it once more first.
         const unsafe = nestedRepositoryReason(entry.path);
         if (unsafe) throw new UntrustedCheckoutError(entry.path, unsafe, ["worktree", "remove"]);
+        // Git refuses most late edits but removes ignored files and clean operation state.
+        requireIdle();
+        if (proof) requireCurrentTarget(repo, proof);
         git(repo.cwd, ["worktree", "remove", ...(options.force ? ["--force"] : []), "--end-of-options", entry.path]);
       } catch (err) {
         // Git refused (an initialised submodule, a file that appeared): the worktree stays, so put it back on its
@@ -554,9 +594,9 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
     }
 
     if (guardBranch) {
-      branchNote = deleteBranchAt(repo, guardBranch, guardHead)
+      branchNote = deleteBranchAt(repo, guardBranch, guardHead, proof)
         ? ""
-        : `; a commit landed after the last check and is kept on the branch ${guardBranch}`;
+        : `; the final ref check failed and the commit is kept on the branch ${guardBranch}`;
     }
     if (entry.branch && entry.branch !== target) {
       removeSeams.beforeBranchDeletion?.(entry);
@@ -564,7 +604,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
       if (!stillCheckedOut) {
         // Only the commit that passed the integration check may be deleted. A commit made by another session in the
         // meantime (its `/commit`, for example) moves the branch, and `branch -D` would make it unreachable.
-        branchNote = deleteBranchAt(repo, entry.branch, entry.head) ? " and deleted its branch" : "; its branch moved after it was checked and was kept";
+        branchNote = retireBranch(repo, entry.branch, entry.head, configBefore, proof) ? " and deleted its branch" : "; the final ref or configuration check failed and its branch was kept";
       }
     }
     dropFromRegistry();
@@ -576,7 +616,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
  * Drops one stale (directory deleted by hand) worktree registration: `git worktree remove --force <path>` on that one
  * entry and its registry record, never a branch. Callers decide whether it is safe (see `prune`).
  */
-export function clearStaleEntry(repo: Repo, entry: WorktreeEntry): void {
+export function clearStaleEntry(repo: Repo, entry: WorktreeEntry, proof: IntegrationTarget): void {
   removeSeams.beforeLock?.(entry);
   withWorktreeLock(repo.commonDir, () => {
     // Re-read under the lock, as removeOne does: a `switch` may have recreated the path while this waited, and a live
@@ -585,15 +625,89 @@ export function clearStaleEntry(repo: Repo, entry: WorktreeEntry): void {
     if (fresh && (!fresh.prunable || fresh.head !== entry.head || fresh.branch !== entry.branch || fresh.locked)) {
       throw new WorktreeError("the worktree changed while this command waited for the lock; it was left alone");
     }
-    if (fresh) git(repo.cwd, ["worktree", "remove", "--force", "--end-of-options", entry.path]);
+    if (fresh) removeStaleRegistration(repo, fresh, proof);
     updateRegistry(repo.commonDir, (reg) => { reg.worktrees = reg.worktrees.filter((item) => item.path !== entry.path); });
   });
 }
 
+interface IntegrationTarget { target: string; targetSha: string }
+
+function requireCurrentTarget(repo: Repo, proof: IntegrationTarget): void {
+  if (resolveBranchCommit(repo, proof.target) !== proof.targetSha) {
+    throw new WorktreeError("the integration target moved during removal; retry against its current tip");
+  }
+}
+
+function guardName(entry: WorktreeEntry): string {
+  return `nexus-removed/${createHash("sha1").update(entry.path).digest("hex").slice(0, 10)}-${entry.head.slice(0, 8)}`;
+}
+
+function removeStaleRegistration(repo: Repo, entry: WorktreeEntry, proof?: IntegrationTarget): void {
+  // A missing detached checkout has no directory in which to switch to a guard branch.
+  const guard = entry.detached && proof ? guardName(entry) : undefined;
+  if (guard && proof) {
+    requireCurrentTarget(repo, proof);
+    git(repo.cwd, ["update-ref", `refs/heads/${guard}`, entry.head, ""]);
+  }
+  try {
+    git(repo.cwd, ["worktree", "remove", "--force", "--end-of-options", entry.path]);
+  } finally {
+    if (guard && !deleteBranchAt(repo, guard, entry.head, proof)) {
+      throw new WorktreeError(`the final ref check failed; inspect the retained branch ${guard}`);
+    }
+  }
+}
+
+function configIdentity(repo: Repo): string {
+  const stat = fs.lstatSync(path.join(repo.commonDir, "config"), { bigint: true });
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeNs}`;
+}
+
+/**
+ * update-ref checks both tips but leaves branch settings behind. Prepare the
+ * local config under Git's own lock and publish only after conditional deletion.
+ * Keep a same-tip replacement if another writer changed the configuration.
+ */
+function retireBranch(repo: Repo, branch: string, head: string, configBefore: string, proof?: IntegrationTarget): boolean {
+  if (configIdentity(repo) !== configBefore) return false;
+  const config = path.join(repo.commonDir, "config");
+  const section = `branch.${branch}`;
+  const keys = git(repo.cwd, ["config", "--local", "--no-includes", "--name-only", "--list", "-z"]).stdout;
+  if (!keys.split("\0").some(key => key.slice(0, key.lastIndexOf(".")) === section)) {
+    return deleteBranchAt(repo, branch, head, proof);
+  }
+
+  const stat = fs.lstatSync(config);
+  if (!stat.isFile() || stat.nlink !== 1) return false;
+  const lock = config + ".lock";
+  try {
+    fs.copyFileSync(config, lock, fs.constants.COPYFILE_EXCL);
+  } catch {
+    return false; // Never unlink another Git writer's lock.
+  }
+  let published = false;
+  try {
+    if (configIdentity(repo) !== configBefore) return false;
+    git(repo.cwd, ["config", "--file", lock, "--remove-section", section]);
+    fs.chmodSync(lock, stat.mode & 0o777);
+    if (!deleteBranchAt(repo, branch, head, proof)) return false;
+    fs.renameSync(lock, config);
+    published = true;
+    return true;
+  } finally {
+    if (!published) fs.unlinkSync(lock);
+  }
+}
+
 /** Delete `refs/heads/<branch>` only while it still points at `expectedSha` (Git's compare-and-delete). */
-function deleteBranchAt(repo: Repo, branch: string, expectedSha: string): boolean {
+function deleteBranchAt(repo: Repo, branch: string, expectedSha: string, proof?: IntegrationTarget): boolean {
   // The all-zero id tells update-ref to skip the comparison, so it is never accepted as an expected value.
   if (!/^[0-9a-f]{40,64}$/.test(expectedSha) || /^0+$/.test(expectedSha)) return false;
+  if (proof) {
+    // Other Git writers do not take the Nexus lock. Verify both tips in one ref transaction.
+    const input = `verify refs/heads/${proof.target} ${proof.targetSha}\ndelete refs/heads/${branch} ${expectedSha}\n`;
+    return git(repo.cwd, ["update-ref", "--stdin"], { input, allowFailure: true }).status === 0;
+  }
   return git(repo.cwd, ["update-ref", "-d", "--end-of-options", `refs/heads/${branch}`, expectedSha], { allowFailure: true }).status === 0;
 }
 

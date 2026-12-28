@@ -41,6 +41,7 @@ test("after a reboot a running job resumes without using a crash resume, and a j
     // It comes back five minutes later under another boot id.
     const after = b.runner({ identity: boot("boot-B"), now: () => new Date(T0 + 5 * 60_000), maxJobs: 2 });
     after.start();
+    after.tick();
     const resumed = b.job(long);
     assert.equal(resumed.state, "STARTING");
     assert.equal(resumed.attempts.length, 2);
@@ -100,13 +101,14 @@ test("an orderly runner stop leaves the job resumable and is not counted; the ne
     await until(() => worker.child.signalCode !== null, 20_000, () => "the worker to end on the runner's SIGTERM");
     assert.equal(worker.child.signalCode, "SIGTERM");
     const stopped = b.job(id);
-    assert.equal(stopped.state, "STARTING", "not terminal: the job is waiting for a runner");
+    assert.equal(stopped.state, "STOPPING", "not terminal: the job is waiting for a runner");
     assert.deepEqual(stopped.attempts[0].end, { code: null, signal: "SIGTERM", reason: "runner_stop" });
     assert.equal(stopped.outcome, undefined);
     assert.equal(fs.existsSync(b.paths.receipt(id)), false);
 
     const second = b.runner();
     second.start();
+    second.tick();
     const resumed = b.job(id);
     assert.equal(resumed.attempts.length, 2);
     assert.equal(resumed.autoResumes, 0);
@@ -115,4 +117,30 @@ test("an orderly runner stop leaves the job resumable and is not counted; the ne
     await b.cleanup();
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+
+test("restart respects the new capacity and processes pending stops before replacements", async () => {
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    const first = b.runner({ maxJobs: 3 });
+    first.start();
+    const ids = Array.from({ length: 3 }, () => b.submit());
+    await b.drive(first, () => b.workers.length === 3);
+    first.abandon();
+    for (const worker of b.workers) {
+      const closed = new Promise(resolve => worker.child.once("close", resolve));
+      assert.equal(signalProcess(worker.identity!, "SIGKILL"), true); await closed;
+    }
+    const { submitRequest } = await import("../src/core/job_runner.js");
+    submitRequest(b.paths, { kind: "stop", jobId: ids[0]! });
+    const second = b.runner({ maxJobs: 1 });
+    second.start();
+    assert.equal(b.workers.length, 3, "startup does not dispatch replacements");
+    second.tick();
+    assert.equal(b.job(ids[0]!).state, "CANCELLED");
+    assert.equal(b.job(ids[0]!).autoResumes, 0);
+    assert.equal(b.workers.length, 4);
+    assert.equal(b.job(ids[1]!).autoResumes + b.job(ids[2]!).autoResumes, 1);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
 });

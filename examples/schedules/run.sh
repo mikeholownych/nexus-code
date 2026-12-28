@@ -8,9 +8,11 @@ nexus_bin="${NEXUS_BIN:-nexus}"
 name="${NEXUS_SCHEDULE_NAME:-example-readme}"
 repo="$(git rev-parse --show-toplevel)"
 runner_pid=""
+# Set only once `schedule add` has succeeded: a schedule that already had this name is never ours to remove.
+created=0
 runner_log="$(mktemp)"
 cleanup() {
-  "$nexus_bin" schedule remove "$name" >/dev/null 2>&1 || true
+  if [[ "$created" == 1 ]]; then "$nexus_bin" schedule remove "$name" >/dev/null 2>&1 || true; fi
   if [[ -n "$runner_pid" ]] && kill -0 "$runner_pid" 2>/dev/null; then
     kill -TERM "$runner_pid" 2>/dev/null || true
     wait "$runner_pid" 2>/dev/null || true
@@ -39,6 +41,7 @@ if [[ -n "${NEXUS_RUNNER_MODEL:-}" ]]; then args+=(--model "$NEXUS_RUNNER_MODEL"
 # Every day, read-only (no --allow-worktree-write): each run reads in its own fresh worktree and changes nothing.
 "$nexus_bin" schedule add --name "$name" --every 1d --workspace "$repo" \
   --prompt "Read README.md and report its first line. Do not modify files." "${args[@]}"
+created=1
 job="$("$nexus_bin" schedule run-now "$name")"
 echo "started $job"
 "$nexus_bin" job logs --follow "$job" >/dev/null

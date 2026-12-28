@@ -92,7 +92,12 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
 
     await waitFor("the child task id", () => fs.existsSync(taskIdFile));
     await waitFor("the first provider request", () => gateway.requests.length >= 1);
-    await waitFor("the side effect and running command pid", () => fs.existsSync(counter) && fs.existsSync(commandPidFile));
+    // Redirection creates an empty PID file before printf writes it. The
+    // completed sibling can also have created the counter already.
+    await waitFor("the side effect and running command pid", () =>
+      fs.existsSync(commandPidFile) && /^\d+\n$/.test(fs.readFileSync(commandPidFile, "utf8")) &&
+      fs.existsSync(counter) && fs.readFileSync(counter, "utf8").endsWith(pendingLabel + "\n"),
+    );
     commandPid = Number(fs.readFileSync(commandPidFile, "utf8").trim());
     assert.ok(Number.isSafeInteger(commandPid) && commandPid > 1, "fixture recorded its own command pid");
     assert.equal(fs.readFileSync(counter, "utf8"), includeCompletedSibling ? "completed\npending\n" : "ran\n");
@@ -704,6 +709,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
       fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, "${input.toolName} already returned");
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     };
+    for (const file of JSON.parse(process.env.TEST_READ_FILES)) agent.getBridge().getConcurrencyCoordinator().recordRead(file);
     fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
     await agent.runTurn(process.env.TEST_PROMPT);
     process.exit(0);
@@ -716,6 +722,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
       XDG_CONFIG_HOME: path.join(home, ".config"),
       NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN ?? "",
       TEST_PROMPT: input.prompt,
+      TEST_READ_FILES: JSON.stringify(Object.keys(input.initialFiles ?? {})),
       TEST_GATEWAY: gateway.url,
       TEST_WORKSPACE: repo,
       TEST_TASK_ID_FILE: taskIdFile,

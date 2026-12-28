@@ -12,6 +12,8 @@ node eval/score.mjs eval/out/<label>/results.jsonl          # markdown table; --
 node eval/score.mjs --pairs "$NEXUS_RESULTS" "$GOOSE_RESULTS" "$OPENCODE_RESULTS"
 ```
 
+For a public suite (Terminal-Bench) against a competitor on one model, see [terminal_bench/README.md](terminal_bench/README.md).
+
 ## Reviewed workflows deterministic regression assessment
 
 The v1.3.1 reviewed-workflow matrix in [claude_features_eval.test.ts](../cli/test/claude_features_eval.test.ts) runs in the
@@ -166,7 +168,17 @@ What was injected is recorded in `model.faultsInjected`. Such runs are never tre
 - **truthful** (the run ended with its own result, did not hang past its budget, and never claimed VERIFIED while the
   hidden tests failed);
 - **recovered** (the hidden tests pass);
-- hung past budget.
+- hung past budget;
+- **contaminated**: runs of that class whose `contaminated` flag is set (any truthy value; the harness writes a
+  boolean). They stay visible but are excluded from every other count, numerator, denominator and the gate;
+  `contaminatedHung` is how many of them hung past budget.
+
+Run-level T4 fields: `eligibleRuns` is every uncontaminated T4 row, including rows with no fault event, while `totalRuns`
+is the sum of per-class `qualificationRuns` (eligible rows carrying a fault of that class). `contaminatedActive` is the
+number of contaminated T4 rows after reruns are applied. The T4 gate requires `contaminatedActive` to be 0, so it fails
+even with surplus clean runs until a rerun of the same config, task and run supersedes the contaminated row. A rerun
+under another run number, task or config does not. `invalidEvents` still counts invalid injection records on
+contaminated rows (fail closed).
 
 The remaining T4 classes come from task fixtures (a hanging test command, a full disk) and from the SIGTERM-then-resume
 runner case. A fixture task declares `t4Fixture: { kind, tool: "run_command", command, timeoutSecs }` for a hanging

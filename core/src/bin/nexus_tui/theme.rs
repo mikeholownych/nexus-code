@@ -4,21 +4,29 @@ use ratatui::{
     style::{Color, Modifier},
 };
 
-pub const CANVAS: Color = Color::Rgb(0x0D, 0x0F, 0x12);
-pub const INSPECTOR: Color = Color::Rgb(0x11, 0x13, 0x18);
+pub const CANVAS: Color = Color::Rgb(0x12, 0x13, 0x16);
+pub const INSPECTOR: Color = Color::Rgb(0x15, 0x17, 0x1C);
 pub const CARD: Color = Color::Rgb(0x14, 0x17, 0x1D);
-pub const COMPOSER: Color = Color::Rgb(0x16, 0x19, 0x20);
+pub const COMPOSER: Color = Color::Rgb(0x1A, 0x1C, 0x21);
 pub const SELECTED: Color = Color::Rgb(0x1D, 0x21, 0x29);
 pub const HAIRLINE: Color = Color::Rgb(0x26, 0x29, 0x30);
 pub const PROSE: Color = Color::Rgb(0xE6, 0xE8, 0xEC);
 pub const MUTED: Color = Color::Rgb(0x7D, 0x85, 0x90);
 pub const SNIPPET: Color = Color::Rgb(0x9B, 0xA1, 0xA6);
 pub const ACCENT: Color = Color::Rgb(0x5E, 0x9E, 0xFF);
-pub const PASS: Color = Color::Rgb(0x4F, 0xB2, 0x86);
+pub const PASS: Color = Color::Rgb(0x56, 0xA3, 0x6C);
 pub const WARNING: Color = Color::Rgb(0xD4, 0xA3, 0x59);
 pub const FAILED: Color = Color::Rgb(0xE0, 0x6C, 0x75);
 pub const KEY: Color = Color::Rgb(0xA0, 0xA8, 0xB4);
 pub const LABEL: Color = Color::Rgb(0x63, 0x6B, 0x78);
+pub const SLATE_BULLET: Color = Color::Rgb(0x6E, 0x76, 0x81);
+pub const DURATION: Color = Color::Rgb(0x5A, 0x62, 0x6E);
+pub const PLACEHOLDER: Color = Color::Rgb(0x8B, 0x94, 0x9E);
+pub const ACTIVE_INPUT: Color = Color::Rgb(0xE6, 0xED, 0xF3);
+pub const CURSOR_ACCENT: Color = Color::Rgb(0x58, 0xA6, 0xFF);
+pub const CALLOUT_BG: Color = Color::Rgb(0x1F, 0x19, 0x1C);
+pub const CALLOUT_AMBER: Color = Color::Rgb(0xD2, 0x99, 0x22);
+pub const CALLOUT_ROSE: Color = Color::Rgb(0xC9, 0x51, 0x5C);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Depth {
@@ -222,7 +230,9 @@ pub fn resolve(color: Color, depth: Depth) -> Color {
         Depth::Mono => Color::Reset,
         Depth::Ansi16 => match color {
             CANVAS | INSPECTOR | CARD | COMPOSER | SELECTED | HAIRLINE | PROSE | MUTED
-            | SNIPPET | ACCENT | PASS | WARNING | FAILED | KEY | LABEL => Color::Reset,
+            | SNIPPET | ACCENT | PASS | WARNING | FAILED | KEY | LABEL | SLATE_BULLET
+            | DURATION | PLACEHOLDER | ACTIVE_INPUT | CURSOR_ACCENT | CALLOUT_BG
+            | CALLOUT_AMBER | CALLOUT_ROSE => Color::Reset,
             _ => reduce(color, depth),
         },
         Depth::Ansi256 => Color::Indexed(match color {
@@ -466,17 +476,17 @@ mod tests {
     #[test]
     fn obsidian_roles_match_the_rgb_and_indexed_contract() {
         for (role, rgb, index) in [
-            (CANVAS, 0x0D0F12_u32, 232),
-            (INSPECTOR, 0x111318_u32, 233),
+            (CANVAS, 0x121316_u32, 232),
+            (INSPECTOR, 0x15171C_u32, 233),
             (CARD, 0x14171D_u32, 234),
-            (COMPOSER, 0x161920_u32, 234),
+            (COMPOSER, 0x1A1C21_u32, 234),
             (SELECTED, 0x1D2129_u32, 235),
             (HAIRLINE, 0x262930_u32, 236),
             (PROSE, 0xE6E8EC_u32, 254),
             (MUTED, 0x7D8590_u32, 245),
             (SNIPPET, 0x9BA1A6_u32, 247),
             (ACCENT, 0x5E9EFF_u32, 75),
-            (PASS, 0x4FB286_u32, 72),
+            (PASS, 0x56A36C_u32, 72),
             (WARNING, 0xD4A359_u32, 179),
             (FAILED, 0xE06C75_u32, 167),
             (KEY, 0xA0A8B4_u32, 248),

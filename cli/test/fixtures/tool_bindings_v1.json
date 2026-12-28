@@ -1,10 +1,10 @@
 {
   "registered": {
-    "main/default": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,update_requirements,read_objective,read_findings,read_archive,enable_tools",
+    "main/default": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
     "main/everything": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools,mcp__demo__echo,custom__stamp",
-    "subagent/default": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,enable_tools",
-    "subagent/role=implementer": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,update_requirements,read_objective,read_findings,read_archive,enable_tools",
-    "subagent/role=reviewer": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,enable_tools"
+    "subagent/default": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,enable_tools",
+    "subagent/role=implementer": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
+    "subagent/role=reviewer": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,enable_tools"
   },
   "bindings": {
     "read_file": {
@@ -712,14 +712,14 @@
       "tools": "write_file,edit_file,run_command,delete_file,fetch_web,patch_file,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,mcp__demo__echo,custom__stamp",
       "asked": "asked",
       "status": "DENIED",
-      "denialReason": null,
+      "denialReason": "OPERATOR_DENIED",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied"
+      "extraReceiptKeys": "denialReason,error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > audit.log > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -2607,7 +2607,7 @@
     },
     "verification path: write the project policy file, auto, operator approves": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",
-      "asked": "asked",
+      "asked": "operator-must-decide",
       "status": "COMPLETED",
       "success": true,
       "capabilityId": "fs_write",
@@ -2622,18 +2622,18 @@
     },
     "verification path: write the project policy file, auto, operator declines": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",
-      "asked": "asked",
+      "asked": "operator-must-decide",
       "status": "DENIED",
       "success": false,
       "capabilityId": "fs_write",
-      "denialReason": null,
+      "denialReason": "OPERATOR_DENIED",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied",
-      "extraReceiptKeys": "error"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > audit.log > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied",
+      "extraReceiptKeys": "denialReason,error"
     },
     "verification path: write the project policy file, auto, full access, no operator": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",

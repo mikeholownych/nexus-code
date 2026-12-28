@@ -53,6 +53,7 @@ import {
   auditPathProblem,
   auditWorkspaceSha256,
   buildAuditManifest,
+  hasFlightRecordingGap,
   readChainedLogRecords,
   writeAuditBundle,
   type AuditBundleArtefact,
@@ -60,6 +61,11 @@ import {
   type AuditChainedLogInput,
   type WrittenAuditBundle,
 } from "./core/audit_bundle.js";
+import { decodeStrictUtf8, parseStrictJson } from "./core/strict_json.js";
+import {
+  VERIFY_REASONS, VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, verifyExitNameFor, verifyVerdictFor,
+  type VerifyGuard, type VerifyJsonResult, type VerifyReason, type VerifyReview, type VerifyRunRecord, type VerifyTypecheck,
+} from "./verify_contract.js";
 import { getBuildIdentity } from "./build_identity.js";
 import { computeCandidateIdentitySync } from "./core/candidate.js";
 import { verifyCheckout } from "./core/checkout_trust.js";
@@ -189,6 +195,50 @@ const printable = (value: string): string => {
 const errorCode = (err: unknown): string => (err && typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : err instanceof Error ? err.name : "error");
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
+// Each vocabulary is a record keyed by the contract's union, so adding or removing a member there fails the build here.
+const RECEIPT_OUTCOMES: Record<VerifyJsonResult["outcome"], true> = { VERIFIED: true, REGRESSION_FREE: true, UNVERIFIED: true, NOT_ESTABLISHED: true };
+const RECEIPT_TYPECHECK_STATUSES: Record<VerifyTypecheck["status"], true> = {
+  NOT_RUN: true, PASSED: true, FAILED: true, TIMED_OUT: true, ENVIRONMENT: true, NOT_APPLICABLE: true, PREEXISTING: true, UNAVAILABLE: true,
+};
+const RECEIPT_GUARD_STATUSES: Record<VerifyGuard["status"], true> = { NOT_RUN: true, CLEAR: true, BLOCKED: true };
+const RECEIPT_REVIEW_VERDICTS: Record<Extract<VerifyReview, { status: "COMPLETE" }>["verdict"], true> = { ACCEPT: true, REJECT: true };
+const RECEIPT_RUN_PHASES: Record<VerifyRunRecord["phase"], true> = { base: true, head: true, base_tests_on_head: true };
+const inVocabulary = (vocabulary: Record<string, true>, value: unknown): boolean => typeof value === "string" && Object.hasOwn(vocabulary, value);
+
+// New imports use the current result envelope. A VerifyJsonError has no
+// verdict. Existing bundles remain byte-verified without reinterpreting them.
+function isVerifyReceipt(value: unknown): boolean {
+  if (!isObject(value) || value.schema_version !== VERIFY_RESULT_SCHEMA_VERSION) return false;
+  const { reason, verdict, limits, typecheck, guard, review } = value;
+  if (reason !== undefined && (typeof reason !== "string" || !Object.hasOwn(VERIFY_REASONS, reason))) return false;
+  const knownReason = reason as VerifyReason | undefined;
+  if (verdict !== verifyVerdictFor(knownReason) || value.exitCode !== verifyExitCode(verifyExitNameFor(knownReason))) return false;
+  const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (typeof value.nexusVersion !== "string" || typeof value.startedAt !== "string" ||
+      !count(value.durationMs) || !count(value.changedFileCount) ||
+      ![value.changedFiles, value.deliverables, value.approvedVerificationEdits,
+        value.linkedDependencyDirs, value.environment].every(strings)) return false;
+  if (!inVocabulary(RECEIPT_OUTCOMES, value.outcome)) return false;
+  if (!isObject(limits) || !count(limits.maxTreeFiles) || !count(limits.maxTreeBytes) ||
+      typeof limits.timeoutSecs !== "number" || !Number.isFinite(limits.timeoutSecs) || limits.timeoutSecs < 0) return false;
+  if (!isObject(typecheck) || !inVocabulary(RECEIPT_TYPECHECK_STATUSES, typecheck.status)) return false;
+  if (!isObject(guard) || typeof guard.complete !== "boolean" || !inVocabulary(RECEIPT_GUARD_STATUSES, guard.status) || !Array.isArray(guard.findings) ||
+      !guard.findings.every(finding => isObject(finding) && typeof finding.path === "string" &&
+        typeof finding.class === "string" && typeof finding.kind === "string" &&
+        typeof finding.requiresApproval === "boolean" && typeof finding.approved === "boolean")) return false;
+  if (!isObject(review) || (review.status !== "NOT_RUN" && !(review.status === "COMPLETE" &&
+      inVocabulary(RECEIPT_REVIEW_VERDICTS, review.verdict) && strings(review.verifiedObservations) &&
+      strings(review.unprovenCriteria) && strings(review.scopeViolations) && typeof review.reviewerConfidenceNote === "string" &&
+      Array.isArray(review.suspectedDefects) && review.suspectedDefects.every(item =>
+        isObject(item) && typeof item.path === "string" && typeof item.description === "string")))) return false;
+  return Array.isArray(value.runs) && value.runs.every(run => isObject(run) &&
+    inVocabulary(RECEIPT_RUN_PHASES, run.phase) &&
+    typeof run.passed === "boolean" && typeof run.timedOut === "boolean" && typeof run.executedTests === "boolean" &&
+    typeof run.outputSha256 === "string" && typeof run.outputTruncated === "boolean" && count(run.durationMs) &&
+    (run.exitCode === null || Number.isSafeInteger(run.exitCode)));
+}
+
 /** Why `id` cannot name a task, a session or a flight; undefined when it can. Checked before any path is built from it. */
 export function auditIdProblem(id: unknown): string | undefined {
   if (typeof id !== "string" || id.length === 0) return "it is empty";
@@ -286,9 +336,30 @@ function stateFile(dir: string, id: string): string {
 }
 
 /** Whether the store holds a record under exactly this id. `index.json` of the session store is its index, not a session. */
-function storeHas(dir: string, store: AuditStore, id: string): boolean {
-  if (store === "sessions" && id === "index") return false;
-  return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true;
+function storeRecordId(dir: string, store: AuditStore, id: string): string | undefined {
+  if (store !== "sessions") {
+    return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true ? id : undefined;
+  }
+  if (id === "index") return undefined;
+  if (!fs.existsSync(dir)) return undefined;
+  const candidates = new Set<string>();
+  for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!name.isFile() || !name.name.endsWith(".json") || name.name === "index.json" || name.name.startsWith(".corrupt-") ||
+        name.name.endsWith(".diff-ledger.json") || name.name.endsWith(".review-snapshot.json") || name.name.endsWith(".review-ledger.json")) continue;
+    const physicalId = name.name.slice(0, -".json".length);
+    if (physicalId === id) {
+      candidates.add(physicalId);
+      continue;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, name.name), "utf8"));
+      if (raw && typeof raw === "object" && [raw.sessionId, raw.taskId, raw.id].some(alias => alias === id)) candidates.add(physicalId);
+    } catch {
+      // A malformed file can be selected only by its exact physical key. Its error is surfaced by snapshotStore.
+    }
+  }
+  if (candidates.size > 1) throw new AuditExportError("usage", `${id} matches more than one session record; specify a unique session id`);
+  return [...candidates][0];
 }
 
 /** The subject's own files, each read once, under the store's guard when the store has one. Nothing is written. */
@@ -441,6 +512,14 @@ function flightArtefact(stem: string, read: Buffer, selection: "explicit" | "tim
 
   let bundled = whole;
   if (whole.length > copyBytes) {
+    // The current manifest records the source head and size, but the verifier
+    // can only inspect the bundled bytes for recording gaps and broken links.
+    const failure = hasFlightRecordingGap(source.records) ? "a recording gap" : verdict.status === "broken" ? "a broken chain" : undefined;
+    if (failure) {
+      // A flight chosen by time window is not something the operator asked for: an agent-writable log must not be able to block every export of its window.
+      if (selection === "time_window") return left(`it contains ${failure}, and a bounded excerpt cannot preserve the source failure; name it with --flight to refuse the export instead`);
+      throw new AuditExportError("error", `${artefactPath} contains ${failure}. A bounded excerpt cannot preserve the source failure. Nothing was exported.`);
+    }
     const cut = whole.lastIndexOf(10, copyBytes - 1);
     if (cut === -1) return left(`its first record alone is larger than the ${copyBytes} bytes a bundle copies of a flight log`);
     bundled = whole.subarray(0, cut + 1);
@@ -511,22 +590,30 @@ function collectFlights(
     return none(`the workspace's .nexus/flights could not be listed (${errorCode(err)})`);
   }
   let selected = 0;
+  let indeterminate = false;
   for (const name of names) {
     const stem = name.slice(0, -".flightlog".length);
     if (auditIdProblem(stem) !== undefined) continue;
     const result = readOnce(path.join(flightsDir!, name), AUDIT_LIMITS.fileBytes, {
       firstLine: (line) => {
         const at = flightStart(line);
-        return at !== undefined && at >= window.from && at <= window.to;
+        if (at === undefined) {
+          indeterminate = true;
+          return false;
+        }
+        return at >= window.from && at <= window.to;
       },
     });
     if ("declined" in result) continue;
     if ("bytes" in result) {
       selected++;
       add(flightArtefact(stem, result.bytes, "time_window", copyBytes));
-    } else omitted.push({ artefact: "flights", reason: `a flight log of the workspace was not read (${result.detail}), so whether it belongs to this subject is not known` });
+    } else {
+      omitted.push({ artefact: "flights", reason: `a flight log of the workspace was not read (${result.detail}), so whether it belongs to this subject is not known` });
+    }
   }
-  if (selected === 0) return none(`no flight log in the workspace started between ${window.text} (the time window of this subject); name one with --flight if it should be included`);
+  if (indeterminate) omitted.push({ artefact: "flights", reason: "at least one flight was left out because its start time could not be determined from its first record; name it with --flight to include it explicitly" });
+  if (selected === 0 && omitted.length === 0) return none(`no flight log in the workspace started between ${window.text} (the time window of this subject); name one with --flight if it should be included`);
   return { logs, omitted };
 }
 
@@ -595,11 +682,11 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
     const bytes = result.bytes;
     let receipt: unknown;
     try {
-      receipt = JSON.parse(bytes.toString("utf8"));
+      receipt = parseStrictJson(decodeStrictUtf8(bytes));
     } catch {
       receipt = undefined;
     }
-    if (!isObject(receipt) || typeof receipt.verdict !== "string") usage(`--receipt-file ${printable(String(file))} is not a \`nexus verify\` result document (a JSON object with a verdict)`);
+    if (!isVerifyReceipt(receipt)) usage(`--receipt-file ${printable(String(file))} is not a \`nexus verify\` result document (expected a complete v${VERIFY_RESULT_SCHEMA_VERSION} result with matching verdict and exit code)`);
     receipts.push({ path: artefactPath, source });
     asWritten(artefactPath, "verify_receipt", bytes);
   }
@@ -607,13 +694,16 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
 
   // 3. The subject: found by its exact id, its files read once, loaded from a private copy.
   const dirs: Record<AuditStore, string> = { tasks: request.tasksDir ?? defaultTaskStateDir(), sessions: request.sessionsDir ?? defaultSessionsDir() };
-  const present = (["tasks", "sessions"] as const).filter((store) => (request.store === undefined || request.store === store) && storeHas(dirs[store], store, id));
+  const present = (["tasks", "sessions"] as const)
+    .filter((store) => request.store === undefined || request.store === store)
+    .map((store) => ({ store, physicalId: storeRecordId(dirs[store], store, id) }))
+    .filter((entry): entry is { store: AuditStore; physicalId: string } => entry.physicalId !== undefined);
   if (present.length === 0) throw new AuditExportError("subject_not_found", `no task or session has the id ${id}${request.store ? ` in the ${request.store} store` : ""} (the id must be exact; a prefix is not accepted)`);
   if (present.length > 1) usage(`${id} is both a task and a session; say which with --store tasks or --store sessions`);
-  const store = present[0];
-  const snapshot = snapshotStore(dirs[store], store, id);
+  const { store, physicalId } = present[0];
+  const snapshot = snapshotStore(dirs[store], store, physicalId);
   omitted.push(...snapshot.omitted);
-  const loaded = loadFromPrivateCopy(snapshot, id, now);
+  const loaded = loadFromPrivateCopy(snapshot, physicalId, now);
   const { session } = loaded;
   const raw = snapshot.raw;
   if (loaded.rewritten) {
@@ -651,9 +741,23 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
       omitted.push({ artefact: artefactPath, reason: "after redaction the sensitive-content check still classified part of it as a credential (or the classifier failed), so it was left out" });
     }
   };
+  if (session.sandbox_mode === "dangerously_bypassed" || raw.sandbox_mode === "dangerously_bypassed") {
+    generated("receipts/execution-posture.json", "evidence_provenance", { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true }, v => JSON.stringify(v, null, 2));
+  } else if (session.forkedFrom?.sourceBypass) {
+    generated("receipts/execution-posture.json", "evidence_provenance", { source_sandbox_mode: "dangerously_bypassed" }, v => JSON.stringify(v, null, 2));
+  }
   const asJson = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
   const exportJson = loaded.exportJson;
   if (isObject(exportJson.export)) exportJson.export.exportedAt = createdAt;
+  // The archive's own health, whatever the record counts (docs/AUDIT.md): damage and excluded or missing groups are said here, not only in the export's note.
+  const archiveHistory = isObject(exportJson.export) && isObject(exportJson.export.history) ? exportJson.export.history : undefined;
+  const archiveCount = (key: string): number => (typeof archiveHistory?.[key] === "number" ? (archiveHistory[key] as number) : 0);
+  const archiveMissing = Array.isArray(archiveHistory?.missingCompactions) ? archiveHistory.missingCompactions.length : 0;
+  if (archiveCount("unreadableArchiveLines") || archiveCount("excludedArchiveLines") || archiveMissing) {
+    warnings.push(
+      `The compaction archive does not read as a whole: ${archiveCount("unreadableArchiveLines")} unreadable line(s), ${archiveCount("excludedArchiveLines")} line(s) of compactions the record never committed left out, ${archiveMissing} committed compaction(s) with no archived lines. The session export says what it could not show.`,
+    );
+  }
   generated("session/export.json", "session_export", exportJson, (redacted: Record<string, unknown>) => {
     for (const key of ["workspacePath", "workspace"]) if (redacted[key] === WORKSPACE_STAND_IN) redacted[key] = text(raw[key]) ?? workspacePath;
     if (isObject(redacted.contextInventory) && redacted.contextInventory.workspace === WORKSPACE_STAND_IN) {

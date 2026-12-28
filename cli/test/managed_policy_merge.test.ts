@@ -34,6 +34,7 @@ import {
 } from "../src/core/managed_policy.js";
 import { splitSubcommands } from "../src/security.js";
 import { documentWith, domainOf, PLAN_KEYS, randomDocument, seeded, type KeyRow, type Loose } from "./helpers/policy_fixture.js";
+import { expectError } from "./helpers/expected_errors.js";
 
 const TIER_NAMES = ["system", "user", "project"] as const;
 type Tier = (typeof TIER_NAMES)[number] | "default";
@@ -300,7 +301,8 @@ function projectTier(raw: unknown, relaxationsApply: boolean): ProjectPolicyTier
   try {
     const parts = projectPolicyFromSecurityJson(raw);
     return { document: parts.restrictive, file: FILES.project, relaxations: parts.relaxations, relaxationsApply };
-  } catch {
+  } catch (error) {
+    expectError(error, /must contain a JSON object/);
     return undefined;
   }
 }

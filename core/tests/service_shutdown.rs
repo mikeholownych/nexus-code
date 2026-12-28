@@ -1,0 +1,109 @@
+//! Cancellation during startup owns escalation even if the RPC client disconnects.
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Upper bound for one wait. It only has to be longer than a loaded host needs to start a worker and Python; the
+/// assertions below, not this bound, are what check the escalation.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stops the worker and removes the scratch directory even when an assertion fails, so a failing run leaves nothing behind.
+struct Cleanup {
+    worker: Child,
+    dir: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = self.worker.kill();
+        let _ = self.worker.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn cancel_starting_service(disconnect: bool) {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "startup-{}-{unique}-{disconnect}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let output = BufReader::new(worker.stdout.take().unwrap());
+    let mut cleanup = Cleanup {
+        worker,
+        dir: dir.clone(),
+    };
+    let script = r#"
+import os, signal, time
+fd = os.open("terms", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+signal.signal(signal.SIGTERM, lambda *_: os.write(fd, b"T"))
+open("ready", "x").close()
+time.sleep(12)
+"#;
+    let request = json!({"id": 1, "method": "run_command", "params": {
+        "command": "python3", "argv": ["python3", "-I", "-c", script],
+        "background": true, "service_name": "starting"
+    }});
+    writeln!(input, "{request}").unwrap();
+    wait_for("the service to start", || dir.join("ready").exists());
+    let cancel = |id| json!({"id":id,"method":"cancel","params":{"request_id":1}});
+    writeln!(input, "{}", cancel(2)).unwrap();
+    wait_for("the first TERM", || {
+        fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0)
+    });
+    if !disconnect {
+        writeln!(input, "{}", cancel(3)).unwrap();
+        let mut replies = Vec::new();
+        for line in output.lines().take(3) {
+            let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(reply["result"]["cancelled"], true, "{reply}");
+            if reply["id"] == 1 {
+                assert!(reply["result"]["exit_code"].is_null());
+                assert!(reply["result"]["duration_ms"].as_u64().unwrap() >= 2000);
+            }
+            replies.push(reply["id"].as_u64().unwrap());
+        }
+        replies.sort_unstable();
+        assert_eq!(replies, [1, 2, 3]);
+    }
+    drop(input);
+    wait_for("the worker to exit", || {
+        cleanup.worker.try_wait().unwrap().is_some()
+    });
+    assert!(cleanup.worker.wait().unwrap().success());
+    assert_eq!(fs::read(dir.join("terms")).unwrap(), b"T");
+}
+
+#[test]
+fn repeated_cancel_waits_for_one_startup_escalation() {
+    cancel_starting_service(false);
+}
+
+#[test]
+fn eof_does_not_resignal_a_cancelling_service() {
+    cancel_starting_service(true);
+}

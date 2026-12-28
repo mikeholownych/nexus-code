@@ -38,8 +38,8 @@ export interface DelegationRuntimeLimits {
   maxDepth: number;
   maxChildrenPerParent: number;
   maxActiveChildren: number;
-  maxInferenceSteps: number;
-  maxDurationMs: number;
+  maxInferenceSteps?: number;
+  maxDurationMs?: number;
 }
 
 function boundedLimit(name: string, fallback: number, minimum: number, maximum: number): number {
@@ -53,14 +53,14 @@ function boundedLimit(name: string, fallback: number, minimum: number, maximum: 
   return value;
 }
 
-/** Optional operator tuning is strictly bounded; absent settings use conservative client-side limits. */
-export function delegationRuntimeLimits(): DelegationRuntimeLimits {
+/** Depth and fan-out constrain concurrency. Execution limits come only from the parent. */
+export function delegationRuntimeLimits(parent?: { maxTotalSteps?: number; maxTurnMinutes?: number }): DelegationRuntimeLimits {
   return {
+    maxInferenceSteps: parent?.maxTotalSteps,
+    maxDurationMs: parent?.maxTurnMinutes === undefined ? undefined : Math.round(parent.maxTurnMinutes * 60_000),
     maxDepth: boundedLimit("NEXUS_DELEGATION_MAX_DEPTH", 1, 1, 1),
     maxChildrenPerParent: boundedLimit("NEXUS_DELEGATION_MAX_CHILDREN", 4, 1, 16),
     maxActiveChildren: boundedLimit("NEXUS_DELEGATION_MAX_ACTIVE", 4, 1, 16),
-    maxInferenceSteps: boundedLimit("NEXUS_DELEGATION_MAX_STEPS", 64, 1, 256),
-    maxDurationMs: boundedLimit("NEXUS_DELEGATION_MAX_DURATION_MS", 120_000, 1_000, 600_000),
   };
 }
 

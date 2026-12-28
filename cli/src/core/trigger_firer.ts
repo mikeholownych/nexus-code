@@ -15,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { performance } from "node:perf_hooks";
 import { isTerminal, listJobs, RunnerStoreError, type JobRecord, type JobSubmission, type RunnerPaths } from "./runner_store.js";
 import { parseTriggerFile, specSha256, triggerFilePath } from "./trigger_load.js";
 import { isInside, specPathProblem, workspaceKey } from "./trigger_paths.js";
@@ -24,7 +25,7 @@ import { SECRET_ENV_PREFIX, type TriggerRate, type TriggerSpec } from "./trigger
 import { decideTriggerTrust, readTriggerTrustStore, triggerMayRun, triggerTrustStorePath, workspaceMayHaveTriggers } from "./trigger_trust.js";
 import { DEFAULT_MAX_TOTAL_DIRS, DirBudget, FileTriggerWatcher, type WatchFactory } from "./trigger_watch.js";
 import { WebhookListener, type WebhookDelivery, type WebhookOutcome, type WebhookTarget } from "./trigger_webhook.js";
-import { MAX_TRACKED_TRIGGERS, NO_DROPS, readTriggerState, triggerKey, triggerStatePaths, takeReleases, writeTriggerState, type TriggerDrops, type TriggerRuntime, type TriggerStatus, type TriggerStateDoc } from "./trigger_state.js";
+import { MAX_TRACKED_TRIGGERS, NO_DROPS, quarantineFingerprint, readTriggerState, triggerKey, triggerStatePaths, takeReleases, writeTriggerState, type TriggerDrops, type TriggerRuntime, type TriggerStatus, type TriggerStateDoc } from "./trigger_state.js";
 
 export const DEFAULT_TRIGGER_SCAN_MS = 5_000;
 /** An inline or environment webhook secret shorter than this is not armed (the spec parser enforces it for inline ones). */
@@ -52,6 +53,8 @@ export interface TriggerFirerOptions {
   trustStorePath?: string;
   env?: NodeJS.ProcessEnv;
   scanMs?: number;
+  /** Monotonic clock for debounce windows. */
+  elapsedNow?: () => number;
   /** Watch files for approved file-change triggers. On by default. */
   fileWatch?: boolean;
   /** Listen for approved webhook triggers. Off unless given. */
@@ -77,6 +80,9 @@ export type FireResult = { started: true; jobId: string } | { started: false; re
 const ISO = (ms: number) => new Date(ms).toISOString();
 const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 480);
 
+/** What one scan concluded about one approved trigger. */
+type ScanOutcome = { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string };
+
 export class TriggerFirer {
   private readonly statePaths;
   private readonly armed = new Map<string, Armed>();
@@ -92,8 +98,10 @@ export class TriggerFirer {
   private starting: Promise<void> | undefined;
   private lastScan: number | undefined;
   private dirty = false;
+  private capacityNoted = false;
   private closed = false;
   private trustProblem: string | undefined;
+  private appliedReleases: string[] = [];
 
   constructor(private readonly options: TriggerFirerOptions) {
     this.statePaths = triggerStatePaths(options.paths);
@@ -136,6 +144,7 @@ export class TriggerFirer {
         this.lastScan = nowMs;
         this.scan();
       }
+      this.reapFailures();
       this.drainWatchers(nowMs);
       if (this.dirty) this.persist();
     } catch (error) {
@@ -155,12 +164,23 @@ export class TriggerFirer {
     const seen = new Set<string>();
     const scopes = new Map<string, typeof entries>();
     for (const entry of entries) scopes.set(entry.scope, [...(scopes.get(entry.scope) ?? []), entry]);
+    const settled: Array<{ scope: string; id: string; key: string; outcome: ScanOutcome }> = [];
     for (const [scope, scoped] of scopes) {
-      const outcomes = this.scanWorkspace(scope, scoped);
-      for (const [id, outcome] of outcomes) {
-        seen.add(triggerKey(scope, id));
-        this.settle(scope, id, outcome);
-      }
+      for (const [id, outcome] of this.scanWorkspace(scope, scoped)) settled.push({ scope, id, key: triggerKey(scope, id), outcome });
+    }
+    // Records the runner already holds keep their slot (counters, last fire, outcome cursor); a new approval needs a free
+    // slot and waits for the next scan when all 256 are live, whatever order the approvals are read in.
+    const wanted = new Set(settled.map((s) => s.key));
+    let deferred = 0;
+    for (const item of [...settled.filter((s) => this.runtime.has(s.key)), ...settled.filter((s) => !this.runtime.has(s.key))]) {
+      if (!this.runtime.has(item.key) && !this.makeRoom(wanted)) { deferred++; continue; }
+      seen.add(item.key);
+      this.settle(item.scope, item.id, item.outcome);
+    }
+    if (deferred === 0) this.capacityNoted = false;
+    else if (!this.capacityNoted) {
+      this.capacityNoted = true;
+      this.options.log(`triggers: the runner tracks at most ${MAX_TRACKED_TRIGGERS} triggers (capacity ${MAX_TRACKED_TRIGGERS} is full of live approvals), so ${deferred} approved trigger(s) wait until a slot is released`);
     }
     // An approval that is gone: revoked (or never seen) triggers stop at once.
     for (const key of [...this.armed.keys()]) if (!seen.has(key)) this.disarm(key);
@@ -169,9 +189,21 @@ export class TriggerFirer {
       if (rt.seenApproved && rt.status !== "revoked") this.updateRuntime(rt, { status: "revoked", armed: false, note: "the approval was withdrawn" });
       else if (!rt.seenApproved && !this.armed.has(key)) this.runtime.delete(key);
     }
-    while (this.runtime.size > MAX_TRACKED_TRIGGERS) this.runtime.delete(this.runtime.keys().next().value as string);
     this.reconcileListener();
     this.reapFailures();
+  }
+
+  /** A free runtime slot for a new approval: evicts the oldest record that is no longer approved (withdrawn history) when full. False when every record is live. */
+  private makeRoom(wanted: ReadonlySet<string>): boolean {
+    if (this.runtime.size < MAX_TRACKED_TRIGGERS) return true;
+    for (const key of this.runtime.keys()) {
+      if (wanted.has(key)) continue;
+      this.disarm(key);
+      this.runtime.delete(key);
+      this.dirty = true;
+      return true;
+    }
+    return false;
   }
 
   private readEntries() {
@@ -184,8 +216,8 @@ export class TriggerFirer {
   }
 
   /** The status and arming of every approved trigger of one workspace, from one read of its spec file. */
-  private scanWorkspace(scope: string, entries: ReturnType<TriggerFirer["readEntries"]>): Map<string, { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }> {
-    const out = new Map<string, { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }>();
+  private scanWorkspace(scope: string, entries: ReturnType<TriggerFirer["readEntries"]>): Map<string, ScanOutcome> {
+    const out = new Map<string, ScanOutcome>();
     const all = (status: TriggerStatus, note: string) => { for (const e of entries) out.set(e.key, { status, note }); return out; };
     let real: string;
     try {
@@ -208,7 +240,7 @@ export class TriggerFirer {
     return out;
   }
 
-  private settle(scope: string, id: string, outcome: { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }): void {
+  private settle(scope: string, id: string, outcome: ScanOutcome): void {
     const key = triggerKey(scope, id);
     const kind = outcome.spec?.event.kind ?? this.runtime.get(key)?.kind ?? "file-change";
     const rt = this.runtimeFor(scope, id, kind);
@@ -229,7 +261,8 @@ export class TriggerFirer {
       if (this.options.fileWatch === false) return { armed: false, note: "file watching is off for this runner" };
       let entry = this.armed.get(key);
       if (!entry) {
-        const watcher = new FileTriggerWatcher({ workspace: scope, globs: spec.event.paths ?? [], budget: this.budget, maxDirs: this.options.watch?.maxDirs, maxPending: this.options.watch?.maxPending, debounceMs: this.options.watch?.debounceMs, watch: this.options.watch?.watch, now: () => this.now() });
+        const watcher = new FileTriggerWatcher({ workspace: scope, globs: spec.event.paths ?? [], budget: this.budget, maxDirs: this.options.watch?.maxDirs, maxPending: this.options.watch?.maxPending, debounceMs: this.options.watch?.debounceMs, watch: this.options.watch?.watch, now: () => this.now(), elapsedNow: this.options.elapsedNow ?? (() => performance.now()),
+          isBusy: () => this.jobsNow().some(j => j.workspace === scope && j.origin.kind === "trigger" && j.origin.triggerId === spec.id && !isTerminal(j.state)) });
         entry = { workspace: scope, id: spec.id, kind: "file-change", sha, spec, watcher };
         this.armed.set(key, entry);
       }
@@ -254,6 +287,8 @@ export class TriggerFirer {
     const entry = this.armed.get(key);
     if (!entry) return;
     entry.watcher?.close();
+    const rt = this.runtime.get(key);
+    if (rt) this.updateRuntime(rt, { armed: false, watchedDirs: 0, webhookPath: undefined, note: undefined });
     this.armed.delete(key);
     this.webhooks.delete(`${workspaceKey(entry.workspace)}/${entry.id}`);
   }
@@ -287,12 +322,13 @@ export class TriggerFirer {
       doc = readTriggerState(this.statePaths);
     } catch (error) {
       limiter.restore(null);
-      this.limiterProblem = oneLine(`the stored trigger state cannot be used (${error instanceof Error ? error.message : String(error)}); every firing is denied until \`nexus triggers release --limiter\``);
+      this.limiterProblem = oneLine(`the stored trigger state cannot be used (${error instanceof Error ? error.message : String(error)}); every firing is denied until \`nexus triggers release <id> --limiter\``);
       this.options.log(`triggers: ${this.limiterProblem}`);
       this.dirty = true;
       return limiter;
     }
     if (!doc) return limiter;
+    this.appliedReleases = [...(doc.appliedReleases ?? [])];
     for (const t of doc.triggers) this.runtime.set(triggerKey(t.workspace, t.id), t);
     if (doc.limiterProblem) {
       limiter.restore(null);
@@ -300,7 +336,7 @@ export class TriggerFirer {
     } else if (doc.limiter !== undefined && !limiter.restore(doc.limiter)) {
       const snap = limiter.snapshot();
       if (snap.perTrigger.length === 0 && snap.quarantines.length === 0) {
-        this.limiterProblem = "the stored limiter state was invalid; every firing is denied until `nexus triggers release --limiter`";
+        this.limiterProblem = "the stored limiter state was invalid; every firing is denied until `nexus triggers release <id> --limiter`";
         this.dirty = true;
       }
       this.options.log(`triggers: ${this.limiterProblem ?? "a stored limiter entry was invalid; that trigger stays quarantined until released"}`);
@@ -310,6 +346,7 @@ export class TriggerFirer {
 
   private admit(a: Armed, nowMs: number): RateLimitDecision {
     const limiter = this.ensureLimiter();
+    if (this.limiterProblem) return { admitted: false, reason: this.limiterProblem };
     const decision = limiter.checkAndRecord(a.workspace, a.id, a.spec.rate, new Date(nowMs));
     this.dirty = true;
     // A trigger is not submitted until its consumed budget is durably recorded. A failed write leaves the dirty state
@@ -329,19 +366,36 @@ export class TriggerFirer {
     if (taken.requests.length === 0) return;
     const limiter = this.ensureLimiter();
     for (const request of taken.requests) {
-      if (request.id) {
-        limiter.releaseQuarantine(request.workspace, request.id);
-        const rt = this.runtime.get(triggerKey(request.workspace, request.id));
-        if (rt) this.updateRuntime(rt, { note: undefined });
-        this.options.log(`triggers: ${request.id} released from quarantine by the operator`);
+      if (!request.requestId || !request.file) continue;
+      if (!this.appliedReleases.includes(request.requestId)) {
+        if (request.id) {
+          const view = limiter.quarantineFor(request.workspace, request.id, this.options.now());
+          const fingerprint = view ? quarantineFingerprint({ until: view.operatorClear ? null : ISO(view.until), reason: view.reason, operatorClear: !!view.operatorClear }) : null;
+          // Legacy requests can only release a quarantine established before the request was written.
+          if (request.quarantine !== undefined && request.quarantine !== null && request.quarantine === fingerprint) {
+            limiter.releaseQuarantine(request.workspace, request.id);
+            const rt = this.runtime.get(triggerKey(request.workspace, request.id));
+            if (rt) this.updateRuntime(rt, { note: undefined });
+          }
+        }
+        if (request.limiter && request.limiterLock && (request.limiterLock === this.limiterProblem || request.limiterLock === "unreadable")) {
+          limiter.clearLock();
+          this.limiterProblem = undefined;
+        }
+        this.appliedReleases.push(request.requestId);
+        if (this.appliedReleases.length > 256) this.appliedReleases.shift();
+        this.dirty = true;
       }
-      if (request.limiter) {
-        limiter.clearLock();
-        this.limiterProblem = undefined;
-        this.options.log("triggers: the limiter was unlocked by the operator");
+      // Keep the request on disk until the new state and its acknowledgement are durable.
+      if (!this.persist()) return;
+      try {
+        fs.rmSync(request.file, { force: true });
+        this.options.log(`triggers: release request ${request.requestId} applied or already settled`);
+      } catch (error) {
+        this.options.log(`triggers: release cleanup will be retried: ${String(error)}`);
+        return;
       }
     }
-    this.dirty = true;
   }
 
   // ---------------------------------------------------------------- events
@@ -352,12 +406,16 @@ export class TriggerFirer {
       if (!watcher) continue;
       watcher.reconcile();
       const rt = this.runtime.get(triggerKey(a.workspace, a.id));
-      if (rt) this.updateRuntime(rt, { watchedDirs: watcher.dirs, note: watcher.errors.length ? oneLine(watcher.errors.join("; ")) : rt.note });
+      if (rt) this.updateRuntime(rt, { armed: watcher.dirs > 0, watchedDirs: watcher.dirs, note: watcher.errors.length ? oneLine(watcher.errors.join("; ")) : undefined });
       const batch = watcher.drain(nowMs);
       if (!batch) continue;
       if (rt && (batch.droppedPending || batch.droppedEscape)) {
         rt.dropped.pending += batch.droppedPending;
         rt.dropped.escape += batch.droppedEscape;
+        this.dirty = true;
+      }
+      if (rt && batch.droppedOverlap) {
+        rt.dropped.overlap += batch.droppedOverlap;
         this.dirty = true;
       }
       if (batch.paths.length === 0) continue;
@@ -388,6 +446,7 @@ export class TriggerFirer {
    */
   fire(a: Armed, event: TriggerEvent, opts: { admitted?: boolean } = {}): FireResult {
     const nowMs = this.now();
+    this.reapFailures();
     const jobs = this.jobsNow();
     const own = jobs.filter((job) => job.origin.kind === "trigger" && job.origin.triggerId === a.id && job.workspace === a.workspace);
     if (own.some((job) => job.origin.kind === "trigger" && job.origin.eventId === event.id)) return this.countDrop(a, "duplicate", `event ${event.id} already started a job`);
@@ -483,42 +542,43 @@ export class TriggerFirer {
       const key = triggerKey(job.workspace, job.origin.triggerId);
       byTrigger.set(key, [...(byTrigger.get(key) ?? []), job]);
     }
-    for (const triggerJobs of byTrigger.values()) {
-      triggerJobs.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    }
-    // Initialize every armed trigger before it can fire in this tick. Legacy state has no cursor, so history already
-    // present is the baseline; jobs started from now on have outcomes recorded exactly once across restarts.
+    for (const triggerJobs of byTrigger.values())
+      triggerJobs.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
     for (const key of this.armed.keys()) {
       const rt = this.runtime.get(key);
-      if (!rt || rt.outcomesInitialized) continue;
-      const triggerJobs = byTrigger.get(key) ?? [];
-      // Skip legacy outcomes already present at upgrade time, but keep an in-flight job in the queue so its
-      // eventual outcome is still folded in after restart.
-      const latest = [...triggerJobs].reverse().find((job) => isTerminal(job.state));
-      if (latest) rt.lastOutcome = { createdAt: latest.createdAt, jobId: latest.id };
-      rt.outcomesInitialized = true;
-      this.dirty = true;
-    }
-    for (const [key, triggerJobs] of byTrigger) {
-      const rt = this.runtime.get(key);
-      if (!rt?.outcomesInitialized) continue;
+      if (!rt) continue;
+      const jobsForTrigger = byTrigger.get(key) ?? [];
+      if (!rt.outcomeAttempts) {
+        // Historical terminal jobs are the upgrade baseline. A later resumed attempt remains countable.
+        rt.outcomeAttempts = [];
+        for (const job of jobsForTrigger) {
+          if (isTerminal(job.state) && (!rt.outcomesInitialized || (rt.lastOutcome && (job.createdAt < rt.lastOutcome.createdAt ||
+            (job.createdAt === rt.lastOutcome.createdAt && job.id <= rt.lastOutcome.jobId)))))
+            rt.outcomeAttempts.push([job.id, Math.max(1, job.attempts.length)]);
+        }
+        rt.outcomesInitialized = true;
+        this.dirty = true;
+      }
+      const seen = new Map(rt.outcomeAttempts);
       const a = this.armed.get(key);
-      let waitingForOlder = false;
-      for (const job of triggerJobs) {
-        const cursor = rt.lastOutcome;
-        if (cursor && (job.createdAt < cursor.createdAt || (job.createdAt === cursor.createdAt && job.id <= cursor.jobId))) continue;
-        if (waitingForOlder) continue;
-        if (!isTerminal(job.state)) {
-          waitingForOlder = true;
-          continue;
+      for (const job of jobsForTrigger) {
+        if (!isTerminal(job.state)) continue;
+        const attempt = Math.max(1, job.attempts.length);
+        if ((seen.get(job.id) ?? 0) >= attempt) continue;
+        if (!seen.has(job.id) && seen.size >= 2048) {
+          this.limiterProblem = "trigger outcome history is full; firing is denied until the limiter is released";
+          this.dirty = true;
+          break;
         }
         if (a && job.origin.kind === "trigger" && job.origin.approvedSha256 === a.sha) {
           if (job.state === "COMPLETE") limiter.recordSuccess(a.workspace, a.id, this.options.now());
           else limiter.recordFailure(a.workspace, a.id, a.spec.rate, this.options.now(), `job ${job.id} ${job.state.toLowerCase()}`);
         }
+        seen.set(job.id, attempt);
         rt.lastOutcome = { createdAt: job.createdAt, jobId: job.id };
         this.dirty = true;
       }
+      rt.outcomeAttempts = [...seen];
     }
   }
 
@@ -583,6 +643,7 @@ export class TriggerFirer {
         ...(this.limiterProblem ? { limiterProblem: this.limiterProblem } : {}),
         ...(this.listenerInfo ? { listener: this.listenerInfo } : {}),
         triggers: [...this.runtime.values()].slice(0, MAX_TRACKED_TRIGGERS),
+        ...(this.appliedReleases.length ? { appliedReleases: this.appliedReleases } : {}),
       };
       if (this.options.writeState) this.options.writeState(doc);
       else writeTriggerState(this.statePaths, doc);
@@ -606,6 +667,8 @@ export class TriggerFirer {
   /** The synchronous part of `close`: watchers closed, nothing more is armed. For a runner that is being abandoned. */
   closeNow(): void {
     this.closed = true;
+    this.listenerInfo = undefined;
+    this.dirty = true;
     for (const key of [...this.armed.keys()]) this.disarm(key);
     void this.listener?.close();
   }

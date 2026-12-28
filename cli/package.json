@@ -1,6 +1,6 @@
 {
   "name": "@nexus-code-ai/nexus-code",
-  "version": "1.4.1",
+  "version": "1.4.2-rc.1",
   "private": true,
   "type": "module",
   "description": "Nexus Code: auditable AI coding CLI with independent verification",
@@ -47,7 +47,8 @@
     "dotenv": "^18.0.10",
     "fs-ext-extra-prebuilt": "2.2.17",
     "ora": "^10.0.0",
-    "picocolors": "^1.1.1"
+    "picocolors": "^1.1.1",
+    "smol-toml": "1.9.1"
   },
   "devDependencies": {
     "@babel/parser": "8.1.6",

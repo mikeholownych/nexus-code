@@ -24,10 +24,12 @@ import { Worker } from "node:worker_threads";
 import { parse as parseDotenv } from "dotenv";
 import { LocalLlmClient, credentialStorageHome, operatorSetting } from "./client.js";
 import { credentialsPath, resolveCredential } from "./credentials.js";
+import { firstChatModel } from "./model_catalog.js";
 import { allProviders, providerSource } from "./providers.js";
 import { effortLevels, snapshotModel } from "./core/models_snapshot.js";
 import { resolveLimits } from "./core/provider_capabilities.js";
 import { mcpConfigFiles } from "./mcp.js";
+import { sandboxHelp } from "./sandbox_guidance.js";
 import { isSandboxAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays, type SandboxMode } from "./sandbox.js";
 import { describeSandboxPosture, parseSandboxValue, sandboxPostureText } from "./sandbox_profile.js";
 import { pluginDirs, skippedOperatorDirs } from "./plugins.js";
@@ -37,9 +39,11 @@ import { untrustedWorkspaceExtensions, WORKSPACE_MCP_FILES, isWorkspaceTrusted }
 import { BuildIdentity, getBuildIdentity } from "./build_identity.js";
 import { defaultSessionsDir } from "./session.js";
 import { defaultTaskStateDir } from "./core/state.js";
+import { durableLoopStateProblem, CURRENT_STATE_SCHEMA_VERSION } from "./core/state_schema.js";
+import { migrateOperationState } from "./core/operation_schema.js";
 import type { TaskMessageCursor } from "./core/task_message_log.js";
 import { coreCargoManifest, resolveCoreBinary } from "./tools.js";
-import { isProjectEnvKey, repeatedCallSettings } from "./config.js";
+import { configTargetSource, isProjectEnvKey, repeatedCallSettings, settingSource } from "./config.js";
 import { classifyLocality } from "./core/egress.js";
 import { redactSecrets } from "./ui.js";
 import { SafePathError, ancestryProblem, chmodVerified, identityOf, mkdirVerified, readVerified, unlinkVerified, writeExclusiveVerified, type Identity } from "./safe_fs.js";
@@ -50,7 +54,7 @@ import { printable } from "./core/printable.js";
 import { diagnoseWorkspacePlugins } from "./doctor_plugins.js";
 export { isNexusDirPermissive };
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT } from "./core/repeated_calls.js";
-import { DEFAULT_CONVERGENCE_ATTEMPTS, DEFAULT_MAX_INFERENCE_SUBMISSIONS, type HarnessConfig } from "./types.js";
+import { DEFAULT_CONVERGENCE_ATTEMPTS, type HarnessConfig } from "./types.js";
 import { acquireFileGuard, releaseFileGuard } from "./core/file_guard.js";
 import { readRunnerInfo, runnerAlive } from "./core/job_runner.js";
 import { isTerminal, listJobs, runnerPaths } from "./core/runner_store.js";
@@ -185,6 +189,7 @@ interface CheckContext {
   /** An absent /models entry is advisory; --deep can independently verify it. */
   unlistedModel?: string;
   deepModelVerified?: boolean;
+  reusedInference?: DoctorFinding;
   sandboxAvailability?: (engine: SandboxMode) => boolean;
 }
 
@@ -300,10 +305,10 @@ const CONFIG_KEYS: Array<{ key: string; flag?: string; field: keyof HarnessConfi
   { key: "LOCAL_HARNESS_SHELL", flag: "shell", field: "shell", fallback: "bash" },
   { key: "workspace", flag: "workspace", field: "workspace" },
   { key: "max steps per segment", flag: "maxSteps", field: (c) => (c.continuation ? `${c.maxSteps} (checkpoint interval, not a limit)` : `${c.maxSteps} (turn limit: continuation off)`), fallback: "30" },
-  { key: "NEXUS_MAX_TOTAL_STEPS", flag: "maxTotalSteps", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTotalSteps) ? String(c.continuation.maxTotalSteps) : "none") : "continuation off"), fallback: "none" },
-  { key: "NEXUS_MAX_INFERENCE_SUBMISSIONS", field: (c) => String(c.maxInferenceSubmissions ?? DEFAULT_MAX_INFERENCE_SUBMISSIONS), fallback: String(DEFAULT_MAX_INFERENCE_SUBMISSIONS) },
-  { key: "NEXUS_MAX_TURN_MINUTES", flag: "maxTurnMinutes", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTurnMinutes) ? String(c.continuation.maxTurnMinutes) : "none") : "continuation off"), fallback: "none" },
-  { key: "NEXUS_MAX_TASK_MINUTES", flag: "maxTaskMinutes", field: (c) => (c.continuation ? String(c.continuation.maxTaskMinutes) : "continuation off"), fallback: "4320" },
+  { key: "NEXUS_MAX_TOTAL_STEPS", flag: "maxTotalSteps", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTotalSteps) ? String(c.continuation.maxTotalSteps) : "unlimited") : "continuation off"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_INFERENCE_SUBMISSIONS", field: (c) => String(c.maxInferenceSubmissions ?? "unlimited"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_TURN_MINUTES", flag: "maxTurnMinutes", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTurnMinutes) ? String(c.continuation.maxTurnMinutes) : "unlimited") : "continuation off"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_TASK_MINUTES", flag: "maxTaskMinutes", field: (c) => (c.continuation ? String(c.continuation.maxTaskMinutes ?? "unlimited") : "continuation off"), fallback: "unlimited" },
   { key: "NEXUS_STAGNATION_STEPS", flag: "stagnationSteps", field: (c) => (c.continuation ? String(c.continuation.stagnationSteps) : "continuation off"), fallback: "12" },
   { key: "NEXUS_VERIFIER_CONVERGENCE_ATTEMPTS", field: (c) => String(c.continuation?.verifierConvergenceAttempts ?? DEFAULT_CONVERGENCE_ATTEMPTS), fallback: "3" },
   { key: "NEXUS_REPEATED_CALL_SOFT", field: (c) => String(c.repeatedCalls?.soft ?? DEFAULT_REPEATED_CALL_SOFT), fallback: "3" },
@@ -313,6 +318,11 @@ const CONFIG_KEYS: Array<{ key: string; flag?: string; field: keyof HarnessConfi
   { key: "PLANNER_LLM_MODEL", flag: "plannerModel", field: (c) => c.plannerModel },
   { key: "CODER_LLM_MODEL", flag: "coderModel", field: (c) => c.coderModel },
 ];
+
+/** Limits only the operator's own environment and files can set; a checkout's `.env` is never read for them. */
+const OPERATOR_ONLY_KEYS = new Set(["NEXUS_MAX_TOTAL_STEPS", "NEXUS_MAX_TURN_MINUTES", "NEXUS_MAX_TASK_MINUTES", "NEXUS_CONTINUATION"]);
+/** Flags that set the same value under another name. */
+const FLAG_ALIASES: Record<string, string[]> = { maxTotalSteps: ["maxTurns"], maxTurnMinutes: ["timeLimit"] };
 
 /**
  * Where each effective value came from, following `loadEnvironment` and `buildConfig` precedence: command-line flag,
@@ -336,8 +346,24 @@ export function configSources(config: HarnessConfig, flags: Record<string, any>,
     const raw = typeof field === "function" ? field(config) : (config[field] as unknown);
     const value = raw === undefined || raw === null || raw === "" ? "(not set)" : String(raw);
     let source = "default";
-    if (flag && flags[flag] !== undefined && flags[flag] !== false) source = "command-line flag";
-    else if (key in cwdEnv) source = `${cwdEnvPath} (working-directory .env)`;
+    if (key === "NEXUS_PROVIDER") {
+      source = configTargetSource(config, "provider") ?? (flag && flags[flag] ? "command-line flag" : config.provider ? settingSource(key, true) : "default");
+      if (config.provider && !operatorSetting(key) && !flags.provider) source = "session selection";
+      return { key, value, source };
+    }
+    if (key === "LOCAL_LLM_MODEL" || key === "LOCAL_LLM_ENDPOINT") {
+      const recorded = configTargetSource(config, key === "LOCAL_LLM_MODEL" ? "model" : "endpoint");
+      if (recorded) return { key, value, source: recorded };
+      const selectedKey = config.provider ? (key === "LOCAL_LLM_MODEL" ? "NEXUS_MODEL" : `NEXUS_${config.provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_BASE_URL`) : key;
+      const selectedFlag = key === "LOCAL_LLM_MODEL" ? "model" : config.provider ? "baseUrl" : "endpoint";
+      if (flags[selectedFlag]) source = "command-line flag";
+      else if (operatorSetting(selectedKey) && config.provider && (key === "LOCAL_LLM_MODEL" ? config.model : config.endpoint) !== operatorSetting(selectedKey)) source = "session selection";
+      else if (config.provider && key === "LOCAL_LLM_ENDPOINT" && !operatorSetting(selectedKey)) source = "provider definition";
+      else source = settingSource(selectedKey, Boolean(config.provider));
+      return { key, value, source };
+    }
+    if (flag && [flag, ...(FLAG_ALIASES[flag] ?? [])].some((name) => flags[name] !== undefined && flags[name] !== false)) source = "command-line flag";
+    else if (key in cwdEnv && !OPERATOR_ONLY_KEYS.has(key)) source = `${cwdEnvPath} (working-directory .env)`;
     else if (key in userEnv) source = "~/.config/nexus/config.env";
     else if (process.env[key] !== undefined && install[key] !== process.env[key]) source = "shell environment";
     else if (key in install) source = "installation cli/.env";
@@ -489,7 +515,7 @@ async function gatherEndpoint(ctx: CheckContext, signal: AbortSignal): Promise<E
     let onAbort: (() => void) | undefined;
     try {
       evidence.models = await Promise.race([
-        client.listModels(),
+        client.listModels(AbortSignal.any([signal, AbortSignal.timeout(ctx.timeoutMs)])),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error(`model list did not answer within ${ctx.timeoutMs} ms`)), ctx.timeoutMs);
           onAbort = () => {
@@ -505,6 +531,7 @@ async function gatherEndpoint(ctx: CheckContext, signal: AbortSignal): Promise<E
       if (timer) clearTimeout(timer);
       if (onAbort) signal.removeEventListener("abort", onAbort);
     }
+    if (signal.aborted) return evidence;
     try {
       const adv = await client.discoverAdvertisement(signal);
       if (adv?.advertised) evidence.advertised = adv.advertised;
@@ -573,8 +600,11 @@ const endpointChecks: Check = async (ctx, signal) => {
   ];
   if (ev.modelError || !ev.models) {
     out.push(f("model.available", "endpoint", "warn", "The model list could not be read.", [ev.modelError ?? "no list", ...contextEvidence]));
-  } else if (!config.model || config.model === "local-model") {
-    out.push(f("model.available", "endpoint", ev.models.length ? "pass" : "warn", ev.models.length ? `No model is named; a session would use the first listed model (${ev.models[0]}).` : "The endpoint lists no models.", [`${ev.models.length} listed`, ...contextEvidence], ev.models.length ? undefined : "Load a model on the server."));
+  } else if (config.provider && !config.model) {
+    out.push(f("model.available", "endpoint", "warn", "No provider model is named; select a model explicitly.", [`${ev.models.length} listed`, ...contextEvidence]));
+  } else if (!config.model || (!config.provider && config.model === "local-model")) {
+    const model = firstChatModel(ev.models);
+    out.push(f("model.available", "endpoint", model ? "pass" : "warn", model ? `No model is named; a session would use the first eligible chat model (${model}).` : "The endpoint lists no usable chat models.", [`${ev.models.length} listed`, ...contextEvidence], model ? undefined : "Load a chat model on the server."));
   } else if (ev.models.includes(config.model)) {
     out.push(f("model.available", "endpoint", "pass", `The configured model ${config.model} is listed by the endpoint.`, [`${ev.models.length} models listed`, ...contextEvidence]));
   } else {
@@ -585,6 +615,7 @@ const endpointChecks: Check = async (ctx, signal) => {
 };
 
 const inferenceCheck: Check = async (ctx, signal) => {
+  if (ctx.reusedInference) return ctx.reusedInference;
   if (!ctx.deep) {
     return f("inference.verified", "endpoint", "skip", "Inference was not tested: a listed model is not proof that inference works. --deep sends one minimal request.", [], "Run `nexus doctor --deep` to send one short inference request (it costs model work, and tokens on paid providers).");
   }
@@ -645,7 +676,8 @@ const sandboxCheck: Check = async (ctx) => {
     // docker confines commands on non-Linux hosts but the worker is not inside the container there.
   }
   if (posture.engine !== "none" && !available(posture.engine)) {
-    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available.`, [`source: ${posture.source}`], `Install or enable ${posture.engine}, or explicitly pass --sandbox none to run unconfined.`);
+    const help = sandboxHelp(posture.engine);
+    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available, so a session will not start. ${help.problem}`, [`source: ${posture.source}`], `${help.steps.join(" ")} (or explicitly pass --sandbox none to run unconfined)`);
   }
   const m = sandboxHomeMounts();
   // Read-only mode confines each command with Bubblewrap on Linux or Seatbelt on macOS whether or not --sandbox names an engine; the native worker and
@@ -793,6 +825,12 @@ function modeOf(file: string): number | undefined {
   }
 }
 
+function activeStateRoot(home: string): string {
+  return home === credentialStorageHome() || home === os.homedir()
+    ? path.resolve(process.env.NEXUS_STATE_DIR || path.join(home, ".nexus"))
+    : path.join(home, ".nexus");
+}
+
 const stateDirCheck: Check = async (ctx) => {
   const dirs = [
     { id: "state.sessions", dir: ctx.home === os.homedir() ? defaultSessionsDir() : path.join(ctx.home, ".nexus", "sessions"), what: "saved sessions" },
@@ -855,7 +893,7 @@ const STATE_SCAN_YIELD_EVERY = 500;
 const STATE_SCAN_TIME_SHARE = 0.6;
 
 const statePermissionsCheck: Check = async (ctx, signal) => {
-  const nexusDir = path.join(ctx.home, ".nexus");
+  const nexusDir = activeStateRoot(ctx.home);
   const historyFile = path.join(ctx.home, ".nexus_history");
   const out: Array<Omit<DoctorFinding, "durationMs">> = [];
 
@@ -883,11 +921,12 @@ const statePermissionsCheck: Check = async (ctx, signal) => {
     const stack: Array<{ dir: string; depth: number }> = [{ dir: nexusDir, depth: 0 }];
     scan: while (stack.length > 0) {
       const { dir, depth } = stack.pop()!;
-      if (depth > 6) continue;
+      if (depth > 6) { stoppedIn ??= dir; continue; }
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
       } catch {
+        stoppedIn ??= dir;
         continue;
       }
       const later: Array<{ dir: string; depth: number }> = [];
@@ -928,7 +967,7 @@ const statePermissionsCheck: Check = async (ctx, signal) => {
       for (let i = later.length - 1; i >= 0; i--) stack.push(later[i]);
     }
     if (stoppedIn !== undefined) {
-      const why = signal.aborted ? "the check was cancelled" : examined >= maxEntries ? `the limit of ${maxEntries} entries was reached` : `its time budget of ${budgetMs} ms ran out`;
+      const why = signal.aborted ? "the check was cancelled" : examined >= maxEntries ? `the limit of ${maxEntries} entries was reached` : Date.now() - started >= budgetMs ? `its time budget of ${budgetMs} ms ran out` : "a directory exceeded the depth limit or could not be read";
       out.push(f(
         "state.permissions", "state", "warn",
         `Only part of ~/.nexus was checked for permissions: ${examined} entries were examined before ${why}. The rest was not checked.`,
@@ -1029,6 +1068,17 @@ async function newestStateFiles(dir: string, limit: number, signal: AbortSignal,
   return newest.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
+async function* allStateFiles(dir: string, signal: AbortSignal, temps: string[]): AsyncGenerator<RecentStateFile> {
+  const directory = await fs.promises.opendir(dir);
+  for await (const entry of directory) {
+    if (signal.aborted) return;
+    if (isAtomicJsonTemp(entry.name) && entry.isFile()) temps.push(path.join(dir, entry.name));
+    else if (entry.isFile() && entry.name.endsWith(".json") && entry.name !== "index.json" && !entry.name.startsWith(".corrupt-")) {
+      yield { name: entry.name, mtimeMs: 0 };
+    }
+  }
+}
+
 function validMessageCursor(value: any): boolean {
   return Boolean(value && typeof value === "object" && value.schemaVersion === 2 &&
     typeof value.sha256 === "string" && /^[a-f0-9]{64}$/.test(value.sha256) &&
@@ -1037,15 +1087,28 @@ function validMessageCursor(value: any): boolean {
     Number.isSafeInteger(value.count) && value.count >= 0);
 }
 
-function validStateConversation(data: any, taskRecord: boolean): boolean {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-  if (data.schemaVersion === 2) {
-    return typeof data.taskId === "string" && data.taskId.length > 0 &&
-      !Object.hasOwn(data, "messages") &&
-      (data.messageLog === null || validMessageCursor(data.messageLog));
-  }
-  const identity = taskRecord ? data.taskId || data.id : data.sessionId || data.taskId || data.id;
-  return Boolean(identity) && Array.isArray(data.messages);
+function stateRecordProblem(value: unknown, filename: string): "corrupt" | "future" | "lifecycle" | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "corrupt";
+  const data = value as {
+    schemaVersion?: number; taskId?: string; sessionId?: string; id?: string; messages?: unknown;
+    messageLog?: unknown; operation?: unknown; status?: string; activePlan?: unknown; loop?: unknown;
+  };
+  const version = data.schemaVersion ?? 0;
+  if (!Number.isSafeInteger(version) || version < 0) return "corrupt";
+  if (version > CURRENT_STATE_SCHEMA_VERSION) return "future";
+  if (version === 2 && (typeof data.taskId !== "string" || !data.taskId || Object.hasOwn(data, "messages") ||
+      !(data.messageLog === null || validMessageCursor(data.messageLog)))) return "corrupt";
+  if (version === 1 && !Array.isArray(data.messages)) return "corrupt";
+  if (version === 0 && data.messages != null && !Array.isArray(data.messages)) return "corrupt";
+  if (data.taskId && data.taskId !== filename && data.sessionId !== filename) return "corrupt";
+  if (data.operation !== undefined) {
+    try { migrateOperationState(data.operation); } catch { return "lifecycle"; }
+  } else if (!["pending", "in_progress", "completed", "failed", "interrupted"].includes(data.status || (data.taskId && version > 0 ? "" : "completed"))) return "lifecycle";
+  if (data.activePlan !== undefined && (!Array.isArray(data.activePlan) ||
+      data.activePlan.some((p: { status?: string } | null) => !p || typeof p.status !== "string" || !["pending", "in_progress", "completed", "failed"].includes(p.status)))) return "lifecycle";
+  if (data.loop != null && durableLoopStateProblem(data.loop)) return "lifecycle";
+  if (version === 0 && !(data.taskId || data.sessionId || data.id)) return "corrupt";
+  return undefined;
 }
 
 interface JournalValidationResult {
@@ -1083,20 +1146,23 @@ export function validateMessageJournal(file: string, taskId: string, cursor: Tas
 }
 
 const stateIntegrityCheck: Check = async (ctx, signal) => {
-  const dirs = [path.join(ctx.home, ".nexus", "sessions"), path.join(ctx.home, ".nexus", "tasks")];
+  const dirs = [path.join(activeStateRoot(ctx.home), "sessions"), path.join(activeStateRoot(ctx.home), "tasks")];
   let checked = 0;
   const corrupt: string[] = [];
+  const lifecycle: string[] = [];
   const future: string[] = [];
+  const futureRecords: string[] = [];
   const unreadableJournals: string[] = [];
   const missingJournals: string[] = [];
   const temps: string[] = [];
   const unreadable: string[] = [];
-  const limit = ctx.deep ? 5000 : 300;
+  const limit = 300;
   for (const dir of dirs) {
     if (signal.aborted) break;
     let files: RecentStateFile[];
     try {
-      files = await newestStateFiles(dir, limit, signal, temps);
+      files = ctx.deep ? [] : await newestStateFiles(dir, limit, signal, temps);
+      if (ctx.deep) { const handle = await fs.promises.opendir(dir); await handle.close(); }
     } catch (error: any) {
       if (signal.aborted) break;
       // A missing store is simply empty; a store that exists but cannot be opened is not evidence of
@@ -1104,7 +1170,8 @@ const stateIntegrityCheck: Check = async (ctx, signal) => {
       if (error?.code !== "ENOENT") unreadable.push(dir);
       continue;
     }
-    for (const { name } of files) {
+    const records = ctx.deep ? allStateFiles(dir, signal, temps) : files;
+    for await (const { name } of records) {
       if (signal.aborted) break;
       const full = path.join(dir, name);
       checked++;
@@ -1112,9 +1179,12 @@ const stateIntegrityCheck: Check = async (ctx, signal) => {
         const text = await fs.promises.readFile(full, { encoding: "utf8", signal });
         if (signal.aborted) break;
         const data = JSON.parse(text);
-        if (!validStateConversation(data, path.basename(dir) === "tasks")) {
-          corrupt.push(full);
-        } else if (path.basename(dir) === "tasks" && data.schemaVersion === 2 && data.messageLog) {
+        const problem = stateRecordProblem(data, name.replace(/\.json$/, ""));
+        if (problem) {
+          if (problem === "future") futureRecords.push(full);
+          else if (problem === "lifecycle") lifecycle.push(full);
+          else corrupt.push(full);
+        } else if (data.schemaVersion === 2 && data.messageLog) {
           const validation = await validateMessageJournal(full.replace(/\.json$/, ".messages.jsonl"), data.taskId, data.messageLog, signal);
           if (validation.kind === "aborted") break;
           if (!validation.ok) {
@@ -1126,23 +1196,26 @@ const stateIntegrityCheck: Check = async (ctx, signal) => {
         }
       } catch (error: any) {
         if (signal.aborted || error?.name === "AbortError") break;
-        corrupt.push(full);
+        if (error?.code && error.code !== "ENOENT") unreadable.push(full);
+        else corrupt.push(full);
       }
     }
   }
   if (checked === 0 && temps.length === 0 && unreadable.length === 0) {
     return f("state.integrity", "state", "pass", "No saved sessions or task state yet.");
   }
-  const evidence = [`${checked} record(s) checked${ctx.deep ? " (newest 5000 per directory)" : " (newest 300 per directory; --deep checks up to 5000)"}`];
+  const evidence = [`${checked} record(s) checked${ctx.deep ? " (all records)" : " (newest 300 per directory; --deep checks all)"}`];
   const issues: string[] = [];
+  if (lifecycle.length) issues.push(`${lifecycle.length} saved record(s) have invalid lifecycle metadata`);
   if (corrupt.length) issues.push(`${corrupt.length} saved record(s) are malformed and may not load`);
   if (missingJournals.length) issues.push(`${missingJournals.length} message journal(s) are missing, so the saved conversation cannot be loaded`);
   if (future.length) issues.push(`${future.length} message journal(s) require a newer Nexus`);
+  if (futureRecords.length) issues.push(`${futureRecords.length} saved record(s) require a newer Nexus`);
   if (unreadableJournals.length) issues.push(`${unreadableJournals.length} message journal(s) could not be read`);
   if (temps.length) issues.push(`${temps.length} recognized atomic-write temporary file(s) are present; a write may still be active, so doctor cannot determine whether they are stale`);
   if (unreadable.length) issues.push(`${unreadable.length} state director${unreadable.length === 1 ? "y" : "ies"} could not be read, so doctor cannot determine whether the saved state is healthy`);
   if (issues.length) {
-    return f("state.integrity", "state", "warn", `${issues.join("; ")}.`, [...evidence, ...corrupt.slice(0, 5), ...missingJournals.slice(0, 5), ...future.slice(0, 5), ...unreadableJournals.slice(0, 5), ...unreadable, ...temps.slice(0, 3)], "Inspect the listed paths and their permissions; doctor never deletes or repairs session or task files.");
+    return f("state.integrity", "state", "warn", `${issues.join("; ")}.`, [...evidence, ...lifecycle.slice(0, 5), ...corrupt.slice(0, 5), ...missingJournals.slice(0, 5), ...future.slice(0, 5), ...futureRecords.slice(0, 5), ...unreadableJournals.slice(0, 5), ...unreadable, ...temps.slice(0, 3)], "Inspect the listed paths and their permissions; doctor never deletes or repairs session or task files.");
   }
   return f("state.integrity", "state", "pass", "Every checked session and task-state record parses and has an id plus valid conversation metadata.", evidence);
 };
@@ -1152,9 +1225,11 @@ const credentialStoreCheck: Check = async (ctx) => {
   if (!fs.existsSync(file)) return f("credentials.store", "state", "pass", "Nexus's own credential store is not in use (credentials come from the environment or other clients).", [file]);
   const mode = modeOf(file) ?? 0;
   try {
-    JSON.parse(fs.readFileSync(file, "utf8"));
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1 ||
+        !raw.providers || typeof raw.providers !== "object" || Array.isArray(raw.providers)) throw new Error("unsupported format");
   } catch {
-    return f("credentials.store", "state", "fail", "Nexus's credential store is not valid JSON; stored provider connections are unavailable.", [file], "Move the file aside and reconnect with `nexus connect <provider>`.");
+    return f("credentials.store", "state", "fail", "Nexus's credential store has invalid JSON or an unsupported format; stored provider connections are unavailable.", [file], "Move the file aside and reconnect with `nexus connect <provider>`.");
   }
   if (mode & 0o077) {
     const unsafe = ancestryProblem(ctx.home, file);
@@ -1170,6 +1245,13 @@ const configEnvCheck: Check = async (ctx) => {
   const file = path.join(ctx.home, ".config/nexus/config.env");
   if (!fs.existsSync(file)) {
     return f("config.env", "config", "pass", "No ~/.config/nexus/config.env file present (optional configuration).", [file]);
+  }
+  try {
+    if (!fs.statSync(file).isFile()) throw new Error("not a regular file");
+    fs.accessSync(file, fs.constants.R_OK);
+    parseDotenv(fs.readFileSync(file));
+  } catch {
+    return f("config.env", "config", "fail", "The configuration path is not a readable regular file.", [file], "Move the invalid path aside or correct its type and readability.");
   }
   const mode = modeOf(file) ?? 0;
   if (mode & 0o077) {
@@ -1410,6 +1492,7 @@ const CHECKS: Array<[string, Check]> = [
 /** Runs `check` with its own deadline; a throw or timeout becomes a finding, so other checks are unaffected. */
 async function runCheck(name: string, check: Check, ctx: CheckContext, parent: AbortSignal): Promise<DoctorFinding[]> {
   const started = Date.now();
+  if (parent.aborted) return [{ ...f(`${name}.check`, "runtime", "skip", `The ${name} check was cancelled.`), durationMs: 0 }];
   const defaultLimit = name === "inference" ? ctx.timeoutMs * 6 + 1000 : name === "endpoint" ? ctx.timeoutMs * 2 + 1000 : ctx.timeoutMs + 1000;
   // The default integrity scan gets more time for large, long-lived stores.
   // An explicit --timeout remains authoritative for every check.
@@ -1448,7 +1531,7 @@ async function runCheck(name: string, check: Check, ctx: CheckContext, parent: A
   }
 }
 
-export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig | Record<string, any> = {}, legacyError?: unknown): Promise<DoctorReport> {
+export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig | Record<string, any> = {}, legacyError?: unknown, reusedInference?: DoctorFinding): Promise<DoctorReport> {
   const options: DoctorOptions = isDoctorOptions(optionsOrConfig)
     ? optionsOrConfig
     : { config: legacyError ? undefined : (optionsOrConfig as HarnessConfig), configError: legacyError, flags: optionsOrConfig as Record<string, any> };
@@ -1469,6 +1552,7 @@ export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig |
   else callerSignal?.addEventListener("abort", forwardAbort, { once: true });
   setMaxListeners(CHECKS.length * 2, signal);
   const ctx: CheckContext = {
+    reusedInference,
     config: options.config,
     configError: options.configError,
     flags: options.flags ?? {},
@@ -1528,7 +1612,7 @@ export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig |
 }
 
 function isDoctorOptions(value: unknown): value is DoctorOptions {
-  return Boolean(value && typeof value === "object" && ("config" in (value as any) || "configError" in (value as any) || "context" in (value as any) || "deep" in (value as any) || "home" in (value as any) || "timeoutMs" in (value as any)));
+  return Boolean(value && typeof value === "object" && ("signal" in value || "flags" in value || "sandboxAvailability" in value || "config" in value || "configError" in value || "context" in value || "deep" in value || "home" in value || "timeoutMs" in value));
 }
 
 /** Exact secret values the report must never contain, whatever their shape. */
@@ -1547,6 +1631,7 @@ interface PlannedRepair {
   description: string;
   target: string;
   previousMode?: number;
+  expectedIdentity?: Identity;
   /**
    * Makes the change under `home`, bound to the diagnosed object (see safe_fs.ts). Throws SafePathError when the
    * target, its mode, or any component of its path changed since the diagnosis; nothing is changed then.
@@ -1594,6 +1679,7 @@ function planRepairs(report: DoctorReport): PlannedRepair[] {
         description: finding.repair.description,
         target,
         previousMode: diagnosed?.mode,
+        expectedIdentity: diagnosed,
         apply: (home) => {
           if (!diagnosed) throw new SafePathError(`${target} was not found when the repair was planned`);
           chmodVerified(home, target, wanted, diagnosed, kind);
@@ -1687,18 +1773,31 @@ export async function runRepairs(report: DoctorReport, options: RepairOptions): 
       unlinkVerified(home, lock, lockIdentity);
     } catch {}
   }
-  const verified = await runDoctor({ ...options, signal: options.signal });
+  // Preserve the original paid probe evidence while repeating local checks.
+  const inference = report.findings.find((finding) => finding.id === "inference.verified");
+  const verified = await runDoctor({ ...options, signal: options.signal }, undefined, inference);
   for (const repair of repairs) {
     const plan = plans.find((p) => p.id === repair.id && p.description === repair.description);
     const stillFailing = verified.findings.find((finding) => finding.id === repair.findingId && finding.evidence[0] === plan?.target && finding.status !== "pass");
-    const after = stillFailing ?? verified.findings.find((finding) => finding.id === repair.findingId);
-    repair.verified = after?.status ?? "pass";
-    if (repair.status === "applied" && stillFailing) {
+    let after = stillFailing;
+    if (!after && plan && repair.status === "applied" && !verified.cancelled) {
+      // Directly inspect the exact target even when a bounded scan did not enumerate it.
+      try {
+        if (ancestryProblem(options.home ?? credentialStorageHome(), plan.target)) throw new SafePathError("unsafe verification path");
+        const stat = fs.lstatSync(plan.target);
+        const expected = plan.id === "state.create" || stat.isDirectory() ? 0o700 : 0o600;
+        const sameObject = !plan.expectedIdentity || (stat.dev === plan.expectedIdentity.dev && stat.ino === plan.expectedIdentity.ino);
+        repair.verified = sameObject && !stat.isSymbolicLink() && (stat.mode & 0o777) === expected ? "pass" : "warn";
+      } catch { repair.verified = "warn"; }
+    } else repair.verified = after?.status ?? "warn";
+    if (repair.status === "applied" && repair.verified !== "pass") {
       repair.status = "unresolved";
-      repair.detail += ` The check still reports ${stillFailing.status}: ${stillFailing.explanation}`;
+      repair.detail += ` Verification ${after ? `still reports ${after.status}: ${after.explanation}` : "could not confirm the target"}.`;
     }
   }
-  return { ...verified, repairs };
+  const summary: Record<DoctorStatus, number> = { pass: 0, warn: 0, fail: 0, skip: 0 };
+  for (const finding of verified.findings) summary[finding.status]++;
+  return { ...verified, deep: report.deep, summary, repairs };
 }
 
 /**

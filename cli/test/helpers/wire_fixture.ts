@@ -64,7 +64,7 @@ const VARIES: Record<string, Record<string, string>> = {
   // `commands` is the slash catalogue of this build, not part of the session; the schema still checks each entry.
   hello: { pid: "<any:number>", commands: "<any:array>" },
   // `context_tokens` is an estimate over the system prompt, which changes with the prompt text and the host.
-  "session.state": { session: "<id:session>", context_tokens: "<any:number>" },
+  "session.state": { session: "<id:session>", "rules.session": "<id:session>", "memory.session_id": "<id:session>", context_tokens: "<any:number>" },
   "turn.result": {
     "turn.finishedAt": "<id:finished>",
     "turn.tokenAccounting.lastRequest.promptTokens": "<any:number>",
@@ -150,8 +150,9 @@ async function observe(recording: WireRecording): Promise<Observed> {
         let errors: string[];
         try {
           errors = validate(JSON.parse(line), COMMAND, schema);
-        } catch {
-          errors = ["not JSON"];
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          errors = [`not JSON: ${error.message}`];
         }
         if (step.malformed === undefined && errors.length) observed.problems.push(`${label}: the line is not a valid command (${errors.join("; ")}); mark it "malformed" if that is intended`);
         if (step.malformed !== undefined && !errors.length) observed.problems.push(`${label}: marked malformed, but the line is a valid command`);

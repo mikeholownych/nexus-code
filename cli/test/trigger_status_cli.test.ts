@@ -40,7 +40,7 @@ function setup() {
   const w = watch();
   world.writeSpecs([fileSpec("lint", ["src/**/*.ts"], { rate: { maxPerMinute: 1, maxPerHour: 10, maxPerDay: 100 } }), fileSpec("other", ["src/**/*.md"])]);
   world.approve("lint");
-  const firer = world.firer({ watch: { watch: w.factory, debounceMs: 100 } });
+  const firer = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory, debounceMs: 100 } });
   const cleanup = () => { delete process.env.NEXUS_STATE_DIR; world.cleanup(); };
   return { world, w, firer, cleanup };
 }
@@ -188,5 +188,59 @@ test("status on a refused state file says so prominently, says may run: no, and 
       assert.equal(all.code, 1);
       assert.match(all.out, /cannot be read/);
     }
+  } finally { cleanup(); }
+});
+
+
+test("named and aggregate status deny a locked limiter and previews preserve state", async () => {
+  const { world, firer, cleanup } = setup();
+  try {
+    world.tick(firer);
+    const file = triggerStatePaths(world.paths).state;
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    doc.limiterProblem = "operator release required";
+    fs.writeFileSync(file, JSON.stringify(doc), { mode: 0o600 });
+    const before = fs.readFileSync(file);
+    for (const args of [["status"], ["status", "lint"], ["fire-test", "lint", "--path", "src/a.ts"]]) {
+      const result = await cli(world, args);
+      assert.equal(result.code, 1, result.out);
+    }
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(world.jobs.length, 0);
+  } finally { cleanup(); }
+});
+
+test("fire-test uses shared workspace windows and reports unreadable state without writing", async () => {
+  const { world, firer, cleanup } = setup();
+  try {
+    world.tick(firer);
+    const { WorkspaceRateLimiter } = await import("../src/core/trigger_rate_limit.js");
+    const { readTriggerState, writeTriggerState } = await import("../src/core/trigger_state.js");
+    const paths = triggerStatePaths(world.paths);
+    const doc = readTriggerState(paths)!;
+    const limiter = new WorkspaceRateLimiter();
+    const rate = { maxPerMinute: 5, maxPerHour: 60, maxPerDay: 500 };
+    for (let i = 0; i < 30; i++) assert.equal(limiter.checkAndRecord(world.repo, `other-${i}`, rate, new Date(world.clock.ms)).admitted, true);
+    writeTriggerState(paths, { ...doc, limiter: limiter.snapshot() });
+    const before = fs.readFileSync(paths.state);
+    const denied = await cli(world, ["fire-test", "lint", "--path", "src/a.ts"]);
+    assert.equal(denied.code, 1); assert.match(denied.out, /workspace rate limit/);
+    assert.deepEqual(fs.readFileSync(paths.state), before);
+    fs.writeFileSync(paths.state, "{", { mode: 0o600 });
+    const broken = await cli(world, ["fire-test", "lint", "--path", "src/a.ts"]);
+    assert.equal(broken.code, 1); assert.match(broken.out, /cannot be read/);
+    assert.equal(fs.readFileSync(paths.state, "utf8"), "{");
+    assert.equal(world.jobs.length, 0);
+  } finally { cleanup(); }
+});
+
+test("a removed approved spec retains its approval identity", async () => {
+  const { world, firer, cleanup } = setup();
+  try {
+    world.tick(firer); world.writeSpecs([]);
+    const removed = await cli(world, ["status", "lint"]);
+    assert.equal(removed.code, 1); assert.match(removed.out, /status: REMOVED/);
+    const absent = await cli(world, ["status", "unknown"]);
+    assert.match(absent.out, /status: ABSENT/);
   } finally { cleanup(); }
 });

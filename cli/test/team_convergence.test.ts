@@ -15,7 +15,6 @@ import { AutonomousAgent } from "../src/agent.js";
 import { buildConfig } from "../src/config.js";
 import { LocalLlmClient } from "../src/client.js";
 import { DecisionRejected, newOperation, type DurableOperationState, type OperationEvent, type OperationEventType, type UnitRunResult, type WorkUnit } from "../src/core/operation.js";
-import { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS } from "../src/core/operation_schema.js";
 import { AgentWorkUnitExecutor, applyOperatorDecision, OperationRunner, OperationStore, type UnitRunContext, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { ResourceRegistry, type ResourceDescriptor } from "../src/core/resources.js";
 import { DurableStateManager } from "../src/core/state.js";
@@ -89,7 +88,7 @@ async function withTeam<T>(gws: Gateway[], fn: (env: TeamEnv) => Promise<T>, o: 
     const repo = makeRepo();
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-team-state-"));
     const clock = fakeClock();
-    const config: HarnessConfig = { endpoint: gws[0]?.url ?? "http://127.0.0.1:9/v1", model: "team-model", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", ...o };
+    const config: HarnessConfig = { endpoint: gws[0]?.url ?? "http://127.0.0.1:9/v1", model: "team-model", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", sandbox: "auto", ...o };
     const store = new OperationStore(repo, stateDir);
     const executor = (base: Partial<HarnessConfig> = {}) =>
       new AgentWorkUnitExecutor({
@@ -203,8 +202,6 @@ describe("/team truthful outcome", () => {
         maxRunsPerUnit: 8,
         maxStallsPerFingerprint: 3,
         minWaitMs: 250,
-        maxTotalActiveMs: MAX_OPERATION_ACTIVE_MS,
-        maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
       });
     }, {
       operationPolicy: { maxWaitMs: 3_600_000, unknownResumeBudget: 0, maxRunsPerUnit: 8, minWaitMs: 250 },
@@ -236,7 +233,7 @@ describe("/team truthful outcome", () => {
     const gw = await startGateway((n, body) => {
       const unit = unitOf(body);
       if (unit === "implement") return n === 3
-        ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "math.js", old_content: "export const add = (a, b) => a - b;", new_content: "export const add = (a, b) => a + b;" } }] }
+        ? { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: { path: "math.js", old_content: "export const add = (a, b) => a - b;", new_content: "export const add = (a, b) => a + b;" } }] }
         : complete("implemented the addition fix");
       if (unit === "verify") return n === 5
         ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
@@ -399,7 +396,7 @@ describe("/team roles share the lower execution path", () => {
       const unit = unitOf(body);
       const toolMessages = body.messages.filter((message: any) => message.role === "tool");
       if (unit === "implement" && !toolMessages.some((message: any) => message.name === "edit_file")) {
-        return { kind: "tools", calls: [{ name: "edit_file", args: {
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
           path: "math.js",
           old_content: "export const add = (a, b) => a - b;",
           new_content: "export const add = (a, b) => a + b;",
@@ -710,6 +707,7 @@ describe("spawn_subagent truthful result", () => {
       }
       const agent = new AutonomousAgent({ ...env.config, trustedDeliverableFiles: ["math.js"] }, 1, undefined, { durable: false });
       try {
+        await (agent as any).dispatchToolCall({ id: "subagent-read", function: { name: "read_file", arguments: JSON.stringify({ path: "math.js" }) } }, 1, "subagent");
         const dispatched = await (agent as any).dispatchToolCall(
           { id: "subagent-edit", function: { name: "write_file", arguments: JSON.stringify({ path: "math.js", content: "export const add = (a, b) => a + b;\n", overwrite: true }) } },
           1,
@@ -1041,7 +1039,7 @@ describe("BLOCKED decision application", () => {
 
   test("a discovered verifier qualifies only with fail-before/pass-after evidence", async () => {
     const gw = await startGateway((n) => {
-      if (n === 1) return { kind: "tools", calls: [{ name: "edit_file", args: {
+      if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
         path: "math.js",
         old_content: "export const add = (a, b) => a - b;",
         new_content: "export const add = (a, b) => a + b;",
@@ -1064,7 +1062,7 @@ describe("BLOCKED decision application", () => {
 
   test("a passing discovered verifier without fail-before evidence cannot qualify a tester unit", async () => {
     const gw = await startGateway((n) => {
-      if (n === 1) return { kind: "tools", calls: [{ name: "edit_file", args: {
+      if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
         path: "math.js",
         old_content: "export const add = (a, b) => a + b;",
         new_content: "// formatting-only change\nexport const add = (a, b) => a + b;",

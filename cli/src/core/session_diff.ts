@@ -15,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writeFileDurably, writePrivateFile } from "./durable_file.js";
@@ -143,6 +144,7 @@ export interface SessionDiffReviewSnapshot {
   errors: string[];
   /** Present if the full snapshot was also written to a private file for large TUI loading. */
   snapshotPath?: string;
+  hunkFeedback?: { anchors: Array<{ id: string; path: string; index: number }>; feedback: Array<{ id: string; path: string; index: number; kind: "comment" | "reject"; message: string; state: "open" | "resolved" }>; edits: Array<{ id: string; state: string; path: string }> };
 }
 
 function sha256Text(text: string): string {
@@ -153,8 +155,14 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function safeSessionFileStem(sessionId: string): string {
+function legacySessionFileStem(sessionId: string): string {
   return sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "session";
+}
+
+function safeSessionFileStem(sessionId: string, workspace: string): string {
+  const readable = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48) || "session";
+  const identity = createHash("sha256").update(`${sessionId}\0${path.resolve(workspace)}`).digest("hex").slice(0, 32);
+  return `${readable}-${identity}`;
 }
 
 function normalizeRelPath(workspace: string, filePath: string): string | null {
@@ -174,11 +182,11 @@ export function captureTrackedSnapshot(absPath: string): TrackedSnapshot {
       return { state: "oversized", bytes: stat.size };
     }
     const buf = fs.readFileSync(absPath);
-    if (buf.includes(0)) {
+    if (buf.includes(0) || !isUtf8(buf)) {
       return { state: "binary", sha256: sha256Buffer(buf), bytes: buf.length };
     }
     const text = buf.toString("utf8");
-    const digest = sha256Text(text);
+    const digest = sha256Buffer(buf);
     if (buf.length > MAX_STORED_TEXT_BYTES) {
       return { state: "oversized", bytes: buf.length, sha256: digest };
     }
@@ -201,6 +209,9 @@ export function fromFileSnapshot(snap: FileSnapshot | undefined, absPath?: strin
     return { state: "text", content: snap.content, sha256: digest, bytes };
   }
   if (snap.reason.includes("binary")) {
+    if (snap.sha256 && snap.bytes !== undefined) {
+      return { state: "binary", bytes: snap.bytes, sha256: snap.sha256 };
+    }
     return absPath ? captureTrackedSnapshot(absPath) : { state: "binary", bytes: 0 };
   }
   if (snap.reason.includes("larger than")) {
@@ -293,59 +304,56 @@ function computeDiffBetween(displayPath: string, before: TrackedSnapshot, after:
   };
 }
 
-function runGit(cwd: string, args: string[]): string {
+function gitBytes(cwd: string, args: string[]): Buffer {
   return execFileSync("git", [...trustedGitArgs(cwd), ...args], {
     cwd,
-    encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
   });
 }
 
-function splitGitUnifiedDiffByFile(rawDiff: string): Map<string, { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean }> {
-  const result = new Map<string, { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean }>();
-  if (!rawDiff.trim()) return result;
-  const blocks = rawDiff.split(/(?=^diff --git )/m).filter((b) => b.trim().length > 0);
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    let oldPath: string | undefined;
-    let newPath: string | undefined;
-    let status: DiffFileStatus = "modified";
-    let binary = false;
-    for (const line of lines) {
-      if (line.startsWith("rename from ")) {
-        oldPath = line.slice("rename from ".length).trim();
-        status = "renamed";
-      } else if (line.startsWith("rename to ")) {
-        newPath = line.slice("rename to ".length).trim();
-        status = "renamed";
-      } else if (line.startsWith("new file mode ")) {
-        status = "added";
-      } else if (line.startsWith("deleted file mode ")) {
-        status = "deleted";
-      } else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
-        binary = true;
-      } else if (line.startsWith("--- ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null") status = "added";
-        else if (!oldPath) oldPath = p.startsWith("a/") ? p.slice(2) : p;
-      } else if (line.startsWith("+++ ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null") status = "deleted";
-        else if (!newPath) newPath = p.startsWith("b/") ? p.slice(2) : p;
-      }
+function gitNames(bytes: Buffer): string[] {
+  if (!isUtf8(bytes)) throw new Error("Git returned a filename that cannot be represented as UTF-8");
+  return bytes.length ? bytes.toString("utf8").split("\0") : [];
+}
+
+function displayPath(name: string): string {
+  return visibleControls(name).replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+}
+
+type GitChange = { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean };
+
+/** --raw -z -p produces a NUL-separated identity table and patches in the
+ * same order. Git's quoted patch headers are only for display. */
+function readGitChanges(raw: Buffer, changes: Map<string, GitChange>): void {
+  if (!raw.length) return;
+  const end = raw.indexOf("\0\0");
+  if (end < 0) throw new Error("Missing Git raw diff records");
+  const records = gitNames(raw.subarray(0, end));
+  const patches = raw.subarray(end + 2).toString("utf8").split(/(?=^diff --git )/m);
+  let i = 0;
+  let b = 0;
+  while (i < records.length) {
+    const code = records[i++]?.split(" ").at(-1)?.[0];
+    const oldPath = records[i++];
+    const name = code === "R" ? records[i++] : oldPath;
+    // A type change (file <-> symlink) is one raw record but two patch blocks:
+    // git emits the delete and the create separately.
+    const block = code === "T" ? `${patches[b] ?? ""}${patches[b + 1] ?? ""}` : patches[b];
+    b += code === "T" ? 2 : 1;
+    if (!code || !name || !oldPath || !block?.startsWith("diff --git ") || (code === "T" && !patches[b - 1])) {
+      throw new Error("Git raw identity and patch counts disagree");
     }
-    const key = newPath || oldPath;
-    if (key) {
-      result.set(key, {
-        ...(oldPath && oldPath !== key ? { oldPath } : {}),
-        status,
-        diff: visibleControls(block.trimEnd()),
-        binary,
-      });
-    }
+    const status = code === "R" ? "renamed" : code === "D" ? "deleted" : code === "A" ? "added" : "modified";
+    changes.set(name, {
+      ...(code === "R" ? { oldPath } : {}),
+      status,
+      // Remove Git's framing LF only. The last line can carry whitespace.
+      diff: visibleControls(block.endsWith("\n") ? block.slice(0, -1) : block),
+      binary: /^(Binary files |GIT binary patch)/m.test(block),
+    });
   }
-  return result;
+  if (b !== patches.length) throw new Error("Git raw identity and patch counts disagree");
 }
 
 function countDiffStats(diff: string): { added: number; removed: number; hunks: number } {
@@ -393,11 +401,11 @@ export class SessionDiffTracker {
   }
 
   public getLedgerPath(sessionId: string = this.sessionId): string {
-    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId)}.diff-ledger.json`);
+    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId, this.workspace)}.diff-ledger.json`);
   }
 
   public getSnapshotArtifactPath(sessionId: string = this.sessionId): string {
-    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId)}.review-snapshot.json`);
+    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId, this.workspace)}.review-snapshot.json`);
   }
 
   /** Switch to another session (e.g., on /resume or /new) and load its durable ledger. */
@@ -440,7 +448,7 @@ export class SessionDiffTracker {
     const info = getGitInfo(this.workspace);
     if (info.isRepo) {
       try {
-        const sha = runGit(this.workspace, ["rev-parse", "--verify", "HEAD"]).trim();
+        const sha = gitBytes(this.workspace, ["rev-parse", "--verify", "HEAD"]).toString("utf8").trim();
         if (/^[0-9a-f]{7,64}$/i.test(sha)) baseCommit = sha;
       } catch {
         // Unborn HEAD or unavailable ref; `base` scope will fall back to HEAD/working-tree diff.
@@ -459,10 +467,15 @@ export class SessionDiffTracker {
 
   private loadLedger(sessionId: string): SessionDiffLedgerData {
     const file = this.getLedgerPath(sessionId);
-    if (!fs.existsSync(file)) return this.emptyLedger(sessionId);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<SessionDiffLedgerData>;
-      if (parsed && parsed.version === DIFF_LEDGER_VERSION && parsed.files && typeof parsed.files === "object") {
+    const legacyFile = path.join(this.sessionsDir, `${legacySessionFileStem(sessionId)}.diff-ledger.json`);
+    for (const candidate of [file, ...(legacyFile === file ? [] : [legacyFile])]) {
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as Partial<SessionDiffLedgerData>;
+        if (parsed?.sessionId !== sessionId || typeof parsed.workspace !== "string" || path.resolve(parsed.workspace) !== this.workspace) {
+          continue;
+        }
+        if (parsed.version === DIFF_LEDGER_VERSION && parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)) {
         const baseCommit =
           typeof parsed.baseCommit === "string" && /^[0-9a-f]{7,64}$/i.test(parsed.baseCommit)
             ? parsed.baseCommit
@@ -476,9 +489,10 @@ export class SessionDiffTracker {
           turnOrder: Array.isArray(parsed.turnOrder) ? parsed.turnOrder.filter((t) => typeof t === "string") : [],
           files: parsed.files,
         };
+        }
+      } catch {
+        // A corrupt or ambiguous legacy ledger is never rebound to a new identity.
       }
-    } catch {
-      // Corrupt ledger falls back safely without throwing; review explicitly notes missing baseline if needed.
     }
     return this.emptyLedger(sessionId);
   }
@@ -906,40 +920,33 @@ export class SessionDiffTracker {
         errors.push(info.refusal || "Git metadata is unavailable in this workspace; switch to Session scope to inspect Nexus-owned changes.");
       } else {
         try {
-          const diffCandidates: string[][] =
-            scope === "base" && this.ledger.baseCommit
-              ? [
-                  ["diff", "--no-color", "-M", this.ledger.baseCommit],
-                  ["diff", "--no-color", "-M", "HEAD"],
-                ]
-              : [["diff", "--no-color", "-M", "HEAD"]];
-          let rawDiff: string | undefined;
-          for (const gitArgs of diffCandidates) {
+          const args = ["diff", "--raw", "-z", "-p", "--relative", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+          const byFile = new Map<string, GitChange>();
+          const refs = scope === "base" && this.ledger.baseCommit ? [this.ledger.baseCommit, "HEAD"] : ["HEAD"];
+          let raw: Buffer | undefined;
+          for (const ref of refs) {
             try {
-              rawDiff = runGit(this.workspace, gitArgs);
+              raw = gitBytes(this.workspace, [...args, ref, "--"]);
               break;
             } catch {
-              // Fall back to the next candidate ref.
+              // Fall back to HEAD when the session base is no longer available.
             }
           }
-          if (rawDiff === undefined) {
-            // Unborn HEAD (no commits yet): combine cached + unstaged diffs.
-            const unstaged = runGit(this.workspace, ["diff", "--no-color", "-M"]);
-            const staged = runGit(this.workspace, ["diff", "--no-color", "--cached", "-M"]);
-            rawDiff = [staged, unstaged].filter((s) => s.trim()).join("\n");
+          if (raw === undefined) {
+            // Unborn HEAD has separate staged and unstaged patches.
+            readGitChanges(gitBytes(this.workspace, [...args, "--cached"]), byFile);
+            readGitChanges(gitBytes(this.workspace, args), byFile);
+          } else {
+            readGitChanges(raw, byFile);
           }
-          const byFile = splitGitUnifiedDiffByFile(rawDiff);
 
-          // Also include untracked files individually (-uall) so newly created files inside new dirs are NEVER hidden or collapsed!
-          const statusRaw = runGit(this.workspace, ["status", "--porcelain", "-uall"]);
-          for (const line of statusRaw.split("\n")) {
-            if (!line.startsWith("?? ")) continue;
-            const rel = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
+          const others = gitBytes(this.workspace, ["ls-files", "--others", "--exclude-standard", "-z"]);
+          for (const rel of gitNames(others)) {
             if (!rel || rel === ".nexus" || rel.startsWith(".nexus/") || byFile.has(rel)) continue;
             const abs = path.resolve(this.workspace, rel);
             if (pathEscapesRoot(abs, this.workspace)) continue;
             const snap = captureTrackedSnapshot(abs);
-            const computed = computeDiffBetween(rel, { state: "absent" }, snap);
+            const computed = computeDiffBetween(displayPath(rel), { state: "absent" }, snap);
             byFile.set(rel, {
               status: "added",
               diff: computed.diff,
@@ -1130,7 +1137,7 @@ export function formatSessionDiffText(snapshot: SessionDiffReviewSnapshot): stri
         : file.ownership === "unknown"
           ? "unknown"
           : "external";
-    lines.push(`# ${rev} [${badge}] ${file.path} (+${file.added} -${file.removed}) [${own}]${file.note ? ` — ${file.note}` : ""}`);
+    lines.push(`# ${rev} [${badge}] ${displayPath(file.path)} (+${file.added} -${file.removed}) [${own}]${file.note ? ` — ${file.note}` : ""}`);
     const fileFindings = snapshot.engineeringReview?.findings.filter((f) => f.file === file.path) ?? [];
     for (const f of fileFindings) {
       const loc = f.lineStart !== undefined ? `:${f.lineStart}` : "";

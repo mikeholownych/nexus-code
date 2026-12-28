@@ -13,17 +13,16 @@ import { AutonomousAgent } from "../src/agent.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { resolveCoreBinary } from "../src/tools.js";
 import { startGateway } from "./helpers/provider_fixture.js";
+import { exitZero, signalIfAlive } from "./helpers/expected_errors.js";
 
 /** Live processes whose whole command line is exactly `command`. */
 function running(command: string): number[] {
   // pgrep reads the pattern as a POSIX ERE; escape every metacharacter so `command` is matched
   // literally rather than as a regex (CodeQL js/incomplete-sanitization).
   const pattern = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  try {
-    return execFileSync("pgrep", ["-x", "-f", pattern], { encoding: "utf8" }).trim().split("\n").filter(Boolean).map(Number);
-  } catch {
-    return [];
-  }
+  let found = "";
+    exitZero(() => { found = execFileSync("pgrep", ["-x", "-f", pattern], { encoding: "utf8" }); }, 1);
+    return found.trim().split("\n").filter(Boolean).map(Number);
 }
 
 async function until(check: () => boolean, ms: number): Promise<boolean> {
@@ -62,7 +61,7 @@ describe("cancelling a turn ends the command it started", { skip: resolveCoreBin
       assert.ok(Date.now() - cancelledAt < 6_000, "the turn settled promptly after cancel");
       assert.equal(result.execution, "INTERRUPTED");
     } finally {
-      for (const pid of running(marker)) try { process.kill(pid, "SIGKILL"); } catch {}
+      for (const pid of running(marker)) signalIfAlive(pid, "SIGKILL");
       agent.shutdown();
       await gw.close();
       fs.rmSync(repo, { recursive: true, force: true });
@@ -92,7 +91,7 @@ describe("cancelling a turn ends the command it started", { skip: resolveCoreBin
       assert.ok(Date.now() - cancelledAt < 6_000, "the turn settled promptly after cancel, not when the command ended");
       assert.ok(await until(() => running(bg).length === 0 && running(fg).length === 0, 5_000), "processes survived the cancel");
     } finally {
-      for (const pid of [...running(bg), ...running(fg)]) try { process.kill(pid, "SIGKILL"); } catch {}
+      for (const pid of [...running(bg), ...running(fg)]) signalIfAlive(pid, "SIGKILL");
       agent.shutdown();
       await gw.close();
       fs.rmSync(repo, { recursive: true, force: true });
@@ -114,9 +113,9 @@ describe("cancelling a turn ends the command it started", { skip: resolveCoreBin
       assert.ok(await until(() => running(marker).length === 1, 10_000));
       agent.shutdown();
       assert.ok(await until(() => running(marker).length === 0, 5_000), "the command outlived the engine");
-      await turn.catch(() => undefined);
+      await turn;
     } finally {
-      for (const pid of running(marker)) try { process.kill(pid, "SIGKILL"); } catch {}
+      for (const pid of running(marker)) signalIfAlive(pid, "SIGKILL");
       await gw.close();
       fs.rmSync(repo, { recursive: true, force: true });
       fs.rmSync(stateDir, { recursive: true, force: true });

@@ -159,6 +159,7 @@ export interface VerificationAttempt {
   mutationSeq?: number;
   external?: string;
   status: VerificationStatus | "SKIPPED_UNCHANGED_INPUTS";
+  deadlineSecs?: number;
   isDeliverableBound?: boolean;
   /** False when the run passed but nothing independent of the agent shows the change (see core/independent_check). */
   independent?: boolean;
@@ -481,7 +482,14 @@ export function applyRequirementUpdates(
       .map((item) => clip(item.trim(), MAX_EVIDENCE_CHARS));
     const claimed = new Set(evidence);
     const note = typeof update.note === "string" && update.note.trim() ? clip(update.note.trim(), MAX_EVIDENCE_CHARS) : undefined;
-    let requirement = update.id ? ledger.requirements.find((r) => r.id === update.id) : undefined;
+    const original = update.id ? ledger.requirements.find((r) => r.id === update.id) : undefined;
+    if (update.id && !original) {
+      errors.push(`${update.id}: unknown requirement ID; omit the ID to add a requirement`);
+      continue;
+    }
+    let requirement = original ? structuredClone(original) : undefined;
+    let entryChanged = false;
+    const scopeChanges: ScopeChange[] = [];
     if (!requirement) {
       const text = typeof update.text === "string" ? update.text.trim() : "";
       if (!text) {
@@ -489,43 +497,44 @@ export function applyRequirementUpdates(
         continue;
       }
       requirement = {
-        id: `M${ledger.requirements.filter((r) => r.source === "model").length + 1}`,
+        id: (() => { let n = 1; while (ledger.requirements.some((r) => r.id.toLowerCase() === `m${n}`)) n++; return `M${n}`; })(),
         text: clip(text, MAX_REQUIREMENT_TEXT),
         status: "open",
         source: "model",
         evidence: [],
         updatedAt: at,
       };
-      ledger.requirements.push(requirement);
-      changed = true;
+      entryChanged = true;
     } else if (update.text && update.text.trim() !== requirement.text && requirement.source !== "model") {
       errors.push(`${requirement.id}: the operator's requirement text cannot be changed`);
+      continue;
     }
     if (update.kind !== undefined && update.kind !== (requirement.kind ?? "feature")) {
-      if (!REQUIREMENT_KINDS.includes(update.kind)) errors.push(`${requirement.id}: unknown kind ${String(update.kind)}`);
-      else if (requirement.source !== "model") errors.push(`${requirement.id}: the operator's requirement type cannot be changed`);
+      if (!REQUIREMENT_KINDS.includes(update.kind)) { errors.push(`${requirement.id}: unknown kind ${String(update.kind)}`); continue; }
+      else if (requirement.source !== "model") { errors.push(`${requirement.id}: the operator's requirement type cannot be changed`); continue; }
+      else if (requirement.status === "verified" || requirement.operatorAccepted) { errors.push(`${requirement.id}: reopen the requirement before changing its kind`); continue; }
       else {
         requirement.kind = update.kind;
-        changed = true;
+        entryChanged = true;
       }
     }
     const verifier = typeof update.verifier === "string" ? oneLine(update.verifier) : "";
     if (verifier && verifier !== requirement.verifier) {
-      if (verifier.length > MAX_VERIFIER_CHARS) errors.push(`${requirement.id}: the verifier is over ${MAX_VERIFIER_CHARS} characters; give a shorter command`);
-      else if (isConstantVerifier(verifier)) errors.push(`${requirement.id}: '${clip(verifier, 40)}' checks nothing (it always passes); give a command that can fail`);
-      else if (!isHardRequirement(requirement)) errors.push(`${requirement.id}: a verifier applies to a constraint or invariant`);
-      else if (requirement.source !== "model" || requirement.verifier) errors.push(`${requirement.id}: its verifier is fixed and cannot be changed`);
+      if (verifier.length > MAX_VERIFIER_CHARS) { errors.push(`${requirement.id}: the verifier is over ${MAX_VERIFIER_CHARS} characters; give a shorter command`); continue; }
+      else if (isConstantVerifier(verifier)) { errors.push(`${requirement.id}: '${clip(verifier, 40)}' checks nothing (it always passes); give a command that can fail`); continue; }
+      else if (!isHardRequirement(requirement)) { errors.push(`${requirement.id}: a verifier applies to a constraint or invariant`); continue; }
+      else if (requirement.source !== "model" || requirement.verifier) { errors.push(`${requirement.id}: its verifier is fixed and cannot be changed`); continue; }
       else {
         requirement.verifier = verifier;
         requirement.verifierSource = "model";
-        changed = true;
+        entryChanged = true;
       }
     }
     for (const link of Array.isArray(update.tests) ? update.tests : update.tests ? [update.tests] : []) {
       const test = typeof link === "string" ? cleanLine(link, MAX_TEST_LINK_CHARS) : "";
       if (test && !(requirement.tests ?? []).includes(test)) {
         requirement.tests = [...(requirement.tests ?? []), test].slice(-MAX_TEST_LINKS);
-        changed = true;
+        entryChanged = true;
       }
     }
     if (status && status !== requirement.status) {
@@ -548,8 +557,11 @@ export function applyRequirementUpdates(
           const run = freshAttempt?.(requirement.verifier!, requirement.id);
           if (run) {
             const line = `advisory verifier #${run.n}: ${clip(run.command, 80)} ${run.status} (model-declared, unreviewed)`;
-            if (!requirement.evidence.includes(line)) requirement.evidence = [...requirement.evidence, line].slice(-MAX_EVIDENCE_ITEMS);
-            changed = true;
+            if (original && !original.evidence.includes(line)) {
+              original.evidence = [...original.evidence, line].slice(-MAX_EVIDENCE_ITEMS);
+              (original.evidenceSources ??= {})[line] = "tool";
+              changed = true;
+            }
           }
           errors.push(
             `${requirement.id}: its verifier was declared by you, not the operator, so its run is evidence only and cannot verify it. ` +
@@ -558,7 +570,7 @@ export function applyRequirementUpdates(
           continue;
         }
         const currentPass = hard ? freshAttempt?.(requirement.verifier!, requirement.id) : generalPass;
-        if (!currentPass || currentPass.status !== "PASSED") {
+        if (!currentPass || currentPass.status !== "PASSED" || (hard && currentPass.command !== requirement.verifier)) {
           errors.push(
             hard
               ? `${requirement.id}: verified needs a passing run of its verifier '${requirement.verifier}' after the last change, and none is recorded. Mark it implemented; it is verified only when the verifier passes.`
@@ -591,22 +603,22 @@ export function applyRequirementUpdates(
         requirement.verifiedBy = undefined;
       }
       if (status === "descoped" || status === "blocked" || requirement.status === "descoped") {
-        ledger.scopeChanges.push({ at, requirement: requirement.id, from: requirement.status, to: status, reason: note ?? "" });
+        scopeChanges.push({ at, requirement: requirement.id, from: requirement.status, to: status, reason: note ?? "" });
       }
       // A new status from the agent withdraws any earlier operator acceptance; the operator accepts again if asked.
       if (requirement.operatorAccepted) requirement.operatorAccepted = undefined;
       requirement.status = status;
-      changed = true;
+      entryChanged = true;
     }
     if (note && note !== requirement.note) {
       requirement.note = note;
-      changed = true;
+      entryChanged = true;
     }
     for (const item of evidence) {
       if (!requirement.evidence.includes(item)) {
         requirement.evidence.push(item);
         (requirement.evidenceSources ??= {})[item] = claimed.has(item) ? "model" : "tool";
-        changed = true;
+        entryChanged = true;
       }
     }
     if (requirement.evidence.length > MAX_EVIDENCE_ITEMS) {
@@ -614,7 +626,13 @@ export function applyRequirementUpdates(
       const kept = requirement.evidenceSources;
       if (kept) requirement.evidenceSources = Object.fromEntries(requirement.evidence.filter((e) => e in kept).map((e) => [e, kept[e]]));
     }
-    requirement.updatedAt = at;
+    if (entryChanged) {
+      requirement.updatedAt = at;
+      if (original) Object.assign(original, requirement);
+      else ledger.requirements.push(requirement);
+      ledger.scopeChanges.push(...scopeChanges);
+      changed = true;
+    }
   }
   if (typeof nextAction === "string" && nextAction.trim() && nextAction.trim() !== ledger.nextAction) {
     ledger.nextAction = clip(nextAction.trim(), MAX_EVIDENCE_CHARS);
@@ -638,7 +656,18 @@ const NO_NEED = new RegExp(String.raw`\b(?:dont|do not|never|no need to|no need 
 const NO_LONGER = new RegExp(String.raw`\b${TARGET}\s+(?:no longer\s+(?:applies|apply|matters|needed|required|relevant)|(?:is|are)\s+(?:no longer\s+(?:needed|required|relevant|applicable)|obsolete|cancelled|canceled|void|not needed|unnecessary|dropped)|can be\s+(?:dropped|skipped|ignored|removed)|should be\s+(?:dropped|removed|skipped|ignored))`, "g");
 
 const DEFERRED = /\b(?:yet|for now|until|later|temporarily|first)\b/;
-const unquoted = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ").replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ");
+const unquoted = (text: string) => text
+  .replace(/```[\s\S]*?(?:```|$)/g, " ")
+  .replace(/`[^`\n]*`/g, " ")
+  .replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ")
+  .replace(/(^|[\s([{])'[^'\n]*'(?=$|[\s.,!?;:)])/gm, "$1 ")
+  .replace(/\u2018[^\u2019\n]*\u2019/g, " ");
+
+/** Split independent clauses while keeping conjunctions inside a numbered target list intact. */
+const steeringClauses = (sentence: string) => sentence
+  .split(/;|,\s*(?=(?:but|then|however|whereas|while|yet|and\s+(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope|do\b|dont\b|do not\b|never\b))\b)|\b(?:but|then|however|whereas|while)\b|\byet\s+(?=(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope)\b)/i)
+  .map((part) => part.trim())
+  .filter(Boolean);
 
 const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/g, "").replace(/\s*[,&]\s*/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -650,8 +679,8 @@ const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/
 export function steeringNegations(ledger: ObjectiveLedger, text: string): string[] {
   const live = gatingRequirements(ledger).filter((r) => !requirementDone(r));
   const found = new Set<string>();
-  for (const sentence of unquoted(text).split(/[.!?;\n]+/)) {
-    const clause = normalizeClause(sentence);
+  for (const sentence of unquoted(text).split(/[.!?\n]+/)) for (const rawClause of steeringClauses(sentence)) {
+    const clause = normalizeClause(rawClause);
     if (!clause || DEFERRED.test(clause)) continue;
     const refs: string[] = [];
     for (const m of clause.matchAll(DROP)) {
@@ -826,7 +855,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 }
 
 /**
- * Structured evidence of a failed verifier run. A timed-out run is never classified. With failing tests named, the
+ * Structured evidence of a failed verifier run. A timed-out or cancelled run is never classified. With failing tests named, the
  * run reached the candidate, so exit 126/127 and environment-shaped text prove nothing. Otherwise ENVIRONMENT needs
  * exit 126/127, an executor failure with no exit code, or environment-shaped output from a run that printed no
  * runner summary.
@@ -834,7 +863,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 export function attemptEvidence(
   output: string,
   exitCode?: number | null,
-  opts: { timedOut?: boolean; executorFailed?: boolean } = {},
+  opts: { timedOut?: boolean; executorFailed?: boolean; cancelled?: boolean } = {},
 ): Pick<VerificationAttempt, "classification" | "exitCode" | "failingTests" | "failingTotal" | "failingTruncated" | "excerpt"> {
   const text = stripAnsi(output);
   const { names: failingTests, total } = failingTestScan(text);
@@ -851,7 +880,8 @@ export function attemptEvidence(
     excerpt = Buffer.from(excerpt).subarray(-MAX_ATTEMPT_EXCERPT_BYTES).toString("utf8").replace(/^\uFFFD+/, "");
   }
   return {
-    ...(opts.timedOut ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
+    // A timeout or a cancellation is never classified: its partial output says nothing about the candidate.
+    ...(opts.timedOut || opts.cancelled ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
     ...(typeof exitCode === "number" ? { exitCode } : {}),
     ...(failingTests.length ? { failingTests, failingTotal: total, ...(total > failingTests.length ? { failingTruncated: true } : {}) } : {}),
     ...(excerpt ? { excerpt } : {}),

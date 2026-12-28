@@ -1,4 +1,6 @@
+import { MAX_POINTER_BYTES, parseGitfilePointer, readSmallFile } from "./core/checkout_trust.js";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -7,6 +9,8 @@ import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
+import { recordBubblewrapProbeError, sandboxHelp, sandboxRefusalText } from "./sandbox_guidance.js";
+import { gitSettingsIdentity, gitSettingsLock, type GitSettingsLockOptions } from "./core/git_settings_lock.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +30,8 @@ export interface SandboxOptions {
   readOnlyPaths?: readonly string[];
   /** Exact directory trees a sandboxed verifier must read without writing, such as linked dependencies. */
   readOnlyDirectories?: readonly string[];
+  /** Hold the whole Git directory read-only, not only its settings: for a read-only session, which must not add files to it. */
+  readOnlyGitDirectory?: boolean;
 }
 
 /** Internal command-construction seams for tests; production callers use the trusted host resolver. */
@@ -422,6 +428,196 @@ export function isDockerAvailable(): boolean {
 
 const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
 
+/** The Git directory of a linked worktree and of its repository, found without running Git or trusting its configuration. */
+export function linkedWorktreeMetadata(workspace: string): { common: string; gitDir: string } | undefined {
+  try {
+    const root = fs.realpathSync(workspace);
+    const marker = path.join(root, ".git");
+    const contents = readSmallFile(marker, MAX_POINTER_BYTES);
+    const target = contents === undefined ? undefined : parseGitfilePointer(contents);
+    if (target === undefined) return undefined;
+    const gitDir = fs.realpathSync(path.resolve(root, target));
+    const common = fs.realpathSync(path.resolve(gitDir, "../.."));
+    if (path.basename(common) !== ".git" || path.dirname(gitDir) !== path.join(common, "worktrees")) return undefined;
+    if (readSmallFile(path.join(gitDir, "commondir"), MAX_POINTER_BYTES)?.trim() !== "../..") return undefined;
+    const backlink = readSmallFile(path.join(gitDir, "gitdir"), MAX_POINTER_BYTES)?.trim();
+    if (!backlink || fs.realpathSync(path.resolve(gitDir, backlink)) !== marker) return undefined;
+    return { common, gitDir };
+  } catch { return undefined; } // not a linked worktree Git could use either
+}
+
+const MAX_LINKED_CONFIG_BYTES = 64 * 1024;
+
+/** The value for the configuration that a command sees, or undefined when Git does not give the extension such a value. */
+type ExtensionValue = (value: string) => string | undefined;
+const gitBoolean: ExtensionValue = (value) => {
+  if (/^(?:true|yes|on)$/i.test(value)) return "true";
+  if (/^(?:false|no|off|)$/i.test(value)) return "false";
+  // Git reads a C integer: hexadecimal after 0x, octal after 0, in 32 bits with its unit.
+  const [, sign, digits, unit] = /^\s*([+-]?)(0x[\da-f]+|0[0-7]*|[1-9]\d*)([kmg]?)$/i.exec(value) ?? [];
+  if (digits === undefined) return undefined;
+  const number = /^0[0-7]/.test(digits) ? parseInt(digits, 8) : Number(digits);
+  const limit = sign === "-" ? 2 ** 31 : 2 ** 31 - 1;
+  return number * 1024 ** " kmg".indexOf(unit.toLowerCase() || " ") <= limit ? String(number !== 0) : undefined;
+};
+const oneOf = (allowed: RegExp): ExtensionValue => (value) => (allowed.test(value) ? value : undefined);
+const gitObjectFormat = oneOf(/^sha(?:1|256)$/);
+/**
+ * The repository extensions Git defines, with the values each can have. Another name or value could hold anything, so it
+ * is not shown to a command. `partialclone` names a remote; Git needs to know that there is one, and not its name.
+ */
+const GIT_EXTENSIONS: ReadonlyMap<string, ExtensionValue> = new Map([
+  ["noop", gitBoolean], ["noop-v1", gitBoolean], ["partialclone", () => "hidden-by-nexus"], ["preciousobjects", gitBoolean],
+  ["worktreeconfig", gitBoolean], ["objectformat", gitObjectFormat], ["compatobjectformat", gitObjectFormat],
+  ["refstorage", oneOf(/^(?:files|reftable)$/)], ["relativeworktrees", gitBoolean], ["submodulepathconfig", gitBoolean],
+]);
+
+/**
+ * What Git itself keeps in a Git directory and does not count as settings: its state, which changes all the time, and the
+ * history. Anything else there can be a file that the configuration includes, or another tool's, and is hidden.
+ */
+const GIT_STATE = /^(?:[A-Z]+(?:_[A-Z]+)*|(?:index|HEAD|packed-refs|shallow)(?:\.lock)?|sharedindex\..+|gc\.(?:pid|log)(?:\.lock)?|commondir|gitdir|locked|description|objects|refs|reftable|logs|info|worktrees|rebase-merge|rebase-apply|sequencer)$/;
+const GIT_INFO = /^(?:exclude|attributes|sparse-checkout|grafts|refs)(?:\.lock)?$/;
+const MAX_HIDDEN_GIT_ENTRIES = 500;
+const MAX_INCLUDED_CONFIGS = 50;
+
+/** The entries of a linked worktree's Git directory that a command must not see, or undefined when they cannot be told. */
+function hiddenLinkedGitEntries({ common, gitDir }: { common: string; gitDir: string }): { files: string[]; directories: string[] } | undefined {
+  const files: string[] = [];
+  const directories: string[] = [];
+  const config = path.join(common, "config");
+  const registered = fs.readdirSync(path.join(common, "worktrees")).map((name) => path.join(common, "worktrees", name));
+  for (const dir of [common, ...registered]) {
+    for (const [place, known] of [[dir, GIT_STATE], [path.join(dir, "info"), GIT_INFO]] as const) {
+      if (place !== dir && !fs.lstatSync(place, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const entry of fs.readdirSync(place, { withFileTypes: true })) {
+        const file = path.join(place, entry.name);
+        // This worktree's own submodules are part of the workspace.
+        if (known.test(entry.name) || file === config || file === path.join(gitDir, "modules")) continue;
+        if (entry.isDirectory()) directories.push(file);
+        else if (!entry.isSymbolicLink()) files.push(file);
+        // What another link leads to is hidden or shown where it lies.
+        else if (entry.name === "config.worktree" || entry.name === "modules") return undefined;
+      }
+    }
+  }
+  return files.length + directories.length > MAX_HIDDEN_GIT_ENTRIES ? undefined : { files, directories };
+}
+
+/**
+ * Names what a sandbox for `workspace` was built from (gitSettingsIdentity). Under Bubblewrap a linked worktree's
+ * repository belongs to it: when Git on the host replaces a hidden file, a running sandbox no longer hides it.
+ */
+export function sandboxGitIdentity(workspace: string, options: GitSettingsLockOptions = {}): string {
+  const own = gitSettingsIdentity(workspace, options);
+  const linked = process.platform === "linux" ? linkedWorktreeMetadata(workspace) : undefined;
+  if (!linked) return own;
+  try {
+    const hidden = hiddenLinkedGitEntries(linked);
+    const git = trustedSystemTool("git");
+    const config = path.join(linked.common, "config");
+    const settings = readSmallFile(config, MAX_LINKED_CONFIG_BYTES);
+    const shown = settings !== undefined && hidden !== undefined && git !== undefined && !includesGitState(git, linked.common, config);
+    // The sandbox holds what these settings said when it started, so a change in place counts too.
+    const said = settings === undefined ? undefined : createHash("sha256").update(settings).digest("hex");
+    const covered = [config, ...(hidden ? [...hidden.files, ...hidden.directories] : [])];
+    return JSON.stringify([own, shown, said, covered.map((file) => {
+      const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      return [file, stat ? `${stat.dev}:${stat.ino}` : "missing"];
+    })]);
+  } catch (error) {
+    return JSON.stringify([own, (error as NodeJS.ErrnoException).code ?? "unreadable"]); // the sandbox then hides the whole directory
+  }
+}
+
+/**
+ * Bubblewrap mounts that let Git read a linked worktree: its repository's Git directory, read-only. Nothing in there may
+ * be writable, a worktree's own part included: host Git trusts what lies outside the worktree, so a command could leave
+ * a repository there whose settings name a program. Settings can hold credentials, so in place of the configuration Git
+ * gets one with the repository's format only; what is not Git's own state, and other checkouts' submodules, are hidden.
+ * When that cannot be done, the whole Git directory is hidden. Undefined when the workspace is not a linked worktree.
+ */
+function linkedGitMounts(workspace: string): { common: string; mounts: string[]; directory?: string } | undefined {
+  const linked = linkedWorktreeMetadata(workspace);
+  if (!linked) return undefined;
+  return readableLinkedGitMounts(linked) ?? { common: linked.common, mounts: ["--tmpfs", linked.common] };
+}
+
+/** Whether a file that `config` includes, at any depth and whatever the condition, lies among the state in `common`. */
+function includesGitState(git: string, common: string, config: string): boolean {
+  const seen = new Set([config]);
+  for (const file of seen) {
+    if (seen.size > MAX_INCLUDED_CONFIGS) return true;
+    let listed = "";
+    try {
+      listed = execFileSync(git, ["config", "--no-includes", "--file", file, "--type=path", "--null", "--get-regexp", "^include(if\\..*)?\\.path$"], {
+        cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME || os.homedir() }, timeout: 2_000, maxBuffer: 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch (error) {
+      if ((error as { status?: number }).status !== 1) return true; // 1: it includes nothing
+    }
+    for (const entry of listed.split("\0").filter(Boolean)) {
+      const value = entry.slice(entry.indexOf("\n") + 1);
+      // Not normalized: `link/..` is the parent of where the link leads. Only the native call keeps it so.
+      const named = path.isAbsolute(value) ? value : `${path.dirname(file)}${path.sep}${value}`;
+      const exists = fs.existsSync(named);
+      const target = exists ? path.join(fs.realpathSync.native(path.dirname(named)), path.basename(named)) : path.resolve(named);
+      for (const place of exists ? [target, fs.realpathSync.native(named)] : [target]) {
+        const [top, inner = ""] = path.relative(common, place).split(path.sep);
+        if (top === "info" ? GIT_INFO.test(inner) : GIT_STATE.test(top)) return true;
+      }
+      if (exists) seen.add(target);
+    }
+  }
+  return false;
+}
+
+function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: string }): { common: string; mounts: string[]; directory: string } | undefined {
+  const git = trustedSystemTool("git");
+  if (!git) return undefined;
+  let directory: string | undefined;
+  try {
+    const config = path.join(common, "config");
+    if (readSmallFile(config, MAX_LINKED_CONFIG_BYTES) === undefined) return undefined;
+    const listed = execFileSync(git, ["config", "--no-includes", "--file", config, "--null", "--list"], {
+      cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent" }, timeout: 2_000, maxBuffer: 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    });
+    // Included files are hidden by their place. One that lies among Git's state is not, so nothing is shown then.
+    if (includesGitState(git, common, config)) return undefined;
+    const lines = ["[core]", "\tbare = false"];
+    const extensions = ["[extensions]"];
+    let version = "0";
+    for (const entry of listed.split("\0")) {
+      const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
+      const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
+      if (extension === undefined && key !== "core.repositoryformatversion") continue;
+      // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
+      if (extension !== undefined) {
+        const shown = GIT_EXTENSIONS.get(extension.toLowerCase())?.(value);
+        extensions.push(shown === undefined ? "\tunknown-to-nexus = true" : `\t${extension} = ${shown}`);
+      } else if (/^\d{1,3}$/.test(value)) version = value;
+      else return undefined;
+    }
+    lines.push(`\trepositoryformatversion = ${version}`);
+    const hidden = hiddenLinkedGitEntries({ common, gitDir });
+    if (!hidden) return undefined;
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-config-"));
+    const projected = path.join(directory, "config");
+    fs.writeFileSync(projected, `${[...lines, ...extensions].join("\n")}\n`, { mode: 0o600, flag: "wx" });
+    return {
+      common, directory,
+      mounts: [
+        "--ro-bind", common, common, "--ro-bind", projected, config,
+        ...hidden.files.flatMap((file) => ["--ro-bind", "/dev/null", file]),
+        ...hidden.directories.flatMap((dir) => ["--tmpfs", dir]),
+      ],
+    };
+  } catch {
+    if (directory) fs.rmSync(directory, { recursive: true, force: true });
+    return undefined;
+  }
+}
+
 function resolveSeatbeltWorkspace(workspace: string): string {
   const resolved = path.resolve(workspace);
   try { return fs.realpathSync(resolved); } catch { /* retain paths for workspaces planned before creation */ }
@@ -438,15 +634,23 @@ export function isSeatbeltAvailable(): boolean {
   }
 }
 
+/**
+ * The operator's own Git configuration is hidden from sandboxed commands. Bubblewrap makes it absent; under Seatbelt it
+ * exists and cannot be read, which Git treats as fatal, so Git is told to look elsewhere.
+ */
+export function seatbeltGitEnvironment(tempDirectory: string): Record<string, string> {
+  return { GIT_CONFIG_GLOBAL: "/dev/null", XDG_CONFIG_HOME: path.join(tempDirectory, ".config") };
+}
+
 /** Build a Seatbelt invocation without launching it. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories"> = {}): string[] {
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories" | "readOnlyGitDirectory"> = {}): string[] {
   const absWorkspace = resolveSeatbeltWorkspace(workspace);
   const state = stateRootPlan(absWorkspace);
   if (state?.refusal) throw new Error(state.refusal);
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
 }
 
-function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories" | "readOnlyGitDirectory">, state: StateRootPlan, tempDirectory?: string): string[] {
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
@@ -468,6 +672,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     "(version 1)",
     "(deny default)",
     "(allow process*)",
+    // Without this a sandboxed worker can neither end its commands nor see which of its services still run.
+    "(allow signal (target same-sandbox))",
     "(allow sysctl-read)",
     "(deny file-write*)",
   ];
@@ -514,6 +720,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     for (const mount of homeMounts) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
     }
+    // Names the shell /bin/sh stands for; without it every shell prints an error first.
+    allow.push('(allow file-read* (subpath "/private/var/select"))');
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
     if (tempDirectory) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
@@ -538,6 +746,15 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   }
   for (const dir of state.pins) {
     deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
+  }
+  if (!options.readOnlyHost) {
+    const settings = gitSettingsLock(absWorkspace, { wholeGitDirectory: options.readOnlyGitDirectory });
+    if (settings.refusal) throw new Error(settings.refusal);
+    // Rules name paths: a directory above a locked file must not be replaced by one that brings its own.
+    for (const dir of settings.pins) deny.push(`(deny file-write* (literal ${quoteProfilePath(dir)}))`);
+    // Git never creates this file in a main repository; it would redirect the configuration.
+    deny.push(`(deny file-write* (literal ${quoteProfilePath(path.join(absWorkspace, ".git", "commondir"))}))`);
+    for (const locked of settings.readOnly) deny.push(`(deny file-write* (subpath ${quoteProfilePath(locked)}))`);
   }
   if (!options.readOnlyHost) {
     allow.push(`(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`);
@@ -579,13 +796,17 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
     }
   }
+  // A linked worktree's repository can lie in a directory granted above, such as /usr/local or a toolchain. Its settings
+  // can hold credentials, so its Git directory stays unreadable there too. The worktree itself may lie inside it.
+  const linked = options.readOnlyHost ? undefined : linkedWorktreeMetadata(absWorkspace);
+  if (linked) allow.push(`(deny file-read-data (require-all (subpath ${quoteProfilePath(linked.common)}) (require-not (subpath ${quoteProfilePath(absWorkspace)}))))`);
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   const script = tempDirectory && !options.readOnlyHost
-    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
+    ? `${Object.entries({ TMPDIR: tempDirectory, TMP: tempDirectory, TEMP: tempDirectory, ...seatbeltGitEnvironment(tempDirectory) }).map(([name, value]) => `${name}=${quoteForShell(value)}; export ${name}; `).join("")}trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
     : command;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
 }
@@ -635,7 +856,7 @@ export function sandboxStartupRefusal(requested: SandboxMode | boolean | string,
     ? requested as SandboxMode
     : "auto";
   if (available ?? isSandboxAvailable(mode)) return undefined;
-  return `Cannot start a Nexus session: no enforcing sandbox engine is available for ${mode}. Install the platform sandbox or explicitly pass --sandbox none to run unconfined.`;
+  return sandboxRefusalText(sandboxHelp(mode));
 }
 
 /** `candidate` is `root` or below it. A first segment that merely starts with two dots (`..hid`) is inside. */
@@ -888,6 +1109,24 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
   return npmNodePath;
 }
 
+/**
+ * The container engine's control sockets to mask, each by its real path and once. `/var/run` is a symlink to `/run` on
+ * current distributions, and bwrap cannot create a mount point through it, so masking both names made every sandboxed
+ * command fail while Docker was running. Masking the real path covers the symlinked name too.
+ */
+export function containerControlSockets(candidates: readonly string[] = ["/run/docker.sock", "/var/run/docker.sock"]): string[] {
+  const found = new Set<string>();
+  for (const candidate of candidates) {
+    try {
+      const real = fs.realpathSync(candidate);
+      if (fs.lstatSync(real).isSocket()) found.add(real);
+    } catch {
+      // Not present.
+    }
+  }
+  return [...found];
+}
+
 /** Exercise the actual mount boundary, not just the presence of a binary. */
 export function probeBwrapSandbox(dependencies: {
   resolveTrustedBwrap?: () => string | undefined;
@@ -899,6 +1138,7 @@ export function probeBwrapSandbox(dependencies: {
   if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
   let root: string | undefined;
   let probe: SandboxedCommandResult | undefined;
+  recordBubblewrapProbeError(undefined);
   try {
     const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
     root = createProbeRoot();
@@ -907,12 +1147,18 @@ export function probeBwrapSandbox(dependencies: {
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
     probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
-    if (!probe.sandboxed) return false;
+    if (!probe.sandboxed) {
+      recordBubblewrapProbeError(probe.denial?.reason ?? probe.warning);
+      return false;
+    }
     if (!probe.argv?.length) return false;
-    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: probe.seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", probe.seccompFd], timeout: 5000 });
+    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: ["ignore", "ignore", "pipe", ...(probe.seccompFd === undefined ? [] : [probe.seccompFd])], timeout: 5000 });
     return fs.readFileSync(outside, "utf8") === "protected"
       && fs.readFileSync(path.join(workspace, "probe.txt"), "utf8") === "writable";
-  } catch {
+  } catch (error) {
+    // Kept for the operator: "the sandbox does not work" without bwrap's own reason cannot be acted on.
+    const { stderr, message } = error as Error & { stderr?: Buffer };
+    recordBubblewrapProbeError(String(stderr ?? "").trim() || message);
     return false;
   } finally {
     try { probe?.cleanup?.(); } catch { /* best-effort probe cleanup */ }
@@ -957,7 +1203,7 @@ export interface SandboxedWorkerLaunch {
   hostProxyEnvironment?: Record<string, string>;
 }
 
-export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
+export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network" | "hideDirectories" | "readOnlyGitDirectory"> {
   /** Engines to try, in order. Default: Bubblewrap only. */
   engines?: readonly ("bwrap" | "docker" | "seatbelt")[];
   /** Injectable platform probes and resource creation for deterministic launch tests. */
@@ -1007,7 +1253,7 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
   const exec = `exec ${[canonicalWorkerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
-  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, hideDirectories: options.hideDirectories, readOnlyGitDirectory: options.readOnlyGitDirectory, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
     return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
@@ -1027,6 +1273,8 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     mode: "bwrap",
     shell: "bash",
     network: options.network,
+    hideDirectories: options.hideDirectories,
+    readOnlyGitDirectory: options.readOnlyGitDirectory,
     customBwrapArgs: ["--ro-bind", path.dirname(workerPath), path.dirname(workerPath)],
   }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) {
@@ -1220,7 +1468,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
   const placeholder = "true";
-  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network, hideDirectories: options.hideDirectories, readOnlyGitDirectory: options.readOnlyGitDirectory }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) {
     return refuse(wrapped.warning ?? "The Docker sandbox could not be built for the worker.", wrapped.denial);
   }
@@ -1289,6 +1537,12 @@ export function wrapSandboxedCommand(
   }
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
+  const gitSettings = options.readOnlyHost ? { readOnly: [], pins: [] } : gitSettingsLock(absWorkspace, { wholeGitDirectory: options.readOnlyGitDirectory });
+  if (gitSettings.refusal) return refuseStateRoot(cmd, gitSettings.refusal);
+  const gitSettingsMounts = [
+    ...gitSettings.pins.flatMap((dir) => ["--bind", dir, dir]),
+    ...gitSettings.readOnly.flatMap((locked) => ["--ro-bind", locked, locked]),
+  ];
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
     if (networkRequested) {
       const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
@@ -1353,6 +1607,7 @@ export function wrapSandboxedCommand(
       }
     }
 
+    let linked: ReturnType<typeof linkedGitMounts>;
     if (options.readOnlyHost) {
       if (!Number.isInteger(options.workspaceFd) || options.workspaceFd! < 3) {
         return {
@@ -1379,6 +1634,10 @@ export function wrapSandboxedCommand(
 
       bwrapArgs.push("--tmpfs", "/");
       const knownDirectories = new Set<string>(["/"]);
+      linked = linkedGitMounts(absWorkspace);
+      const linkedNeedsLaterCreation = linked && (isPathWithin(linked.common, "/tmp") ||
+        (userHome !== "/" && isPathWithin(linked.common, userHome)));
+      if (linked && !linkedNeedsLaterCreation) appendDirectoryTree(bwrapArgs, linked.common, knownDirectories);
       for (const mountpoint of ["/dev", "/proc", "/tmp"]) {
         appendDirectoryTree(bwrapArgs, mountpoint, knownDirectories);
       }
@@ -1410,6 +1669,13 @@ export function wrapSandboxedCommand(
         const containingMount = homeIsUsable && isPathWithin(absWorkspace, userHome) ? userHome : "/tmp";
         appendDirectoryTree(bwrapArgs, absWorkspace, new Set(["/", containingMount]));
       }
+      if (linked) {
+        if (linkedNeedsLaterCreation) {
+          const containingMount = userHome !== "/" && isPathWithin(linked.common, userHome) ? userHome : "/tmp";
+          appendDirectoryTree(bwrapArgs, linked.common, new Set(["/", containingMount]));
+        }
+        bwrapArgs.push(...linked.mounts);
+      }
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
@@ -1419,9 +1685,12 @@ export function wrapSandboxedCommand(
       for (const dir of workspaceOverlays.dirs) if (fs.existsSync(dir)) bwrapArgs.push("--tmpfs", dir);
       for (const file of workspaceOverlays.files) if (fs.existsSync(file)) bwrapArgs.push("--ro-bind", "/dev/null", file);
       // This synthetic root holds only /tmp (a fresh tmpfs), $HOME (masked) and the workspace, so a hidden directory
-      // elsewhere is absent already. Mask it where it could be visible: under $HOME, or inside the workspace.
+      // elsewhere is absent already. Mask it where it could be visible: under $HOME, inside the workspace, or in the
+      // Git directory of a linked worktree.
       for (const dir of directoriesToHide(state.root, options.hideDirectories)) {
-        if (isPathWithin(dir, absWorkspace) || (homeIsUsable && isPathWithin(dir, userHome))) bwrapArgs.push("--tmpfs", dir);
+        if (isPathWithin(dir, absWorkspace) || (homeIsUsable && isPathWithin(dir, userHome)) || (linked && isPathWithin(dir, linked.common))) bwrapArgs.push("--tmpfs", dir);
+        // Of a hidden directory above the Git directory, that is the only part this root shows.
+        else if (linked && isPathWithin(linked.common, dir)) bwrapArgs.push("--tmpfs", linked.common);
       }
       bwrapArgs.push("--clearenv");
       bwrapArgs.push("--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
@@ -1450,19 +1719,16 @@ export function wrapSandboxedCommand(
       if (typeof process.getuid === "function" && fs.existsSync(`/run/user/${process.getuid()}`)) {
         bwrapArgs.push("--tmpfs", `/run/user/${process.getuid()}`);
       }
-      for (const socket of ["/run/docker.sock", "/var/run/docker.sock"]) {
-        try {
-          if (fs.lstatSync(socket).isSocket()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
-        } catch {
-          // Not present.
-        }
-      }
+      for (const socket of containerControlSockets()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
       // HOME=/ means the host root remains visible read-only in this profile. If
       // Nexus credentials already exist there, mask them before binding a workspace.
       if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
+      linked = linkedGitMounts(absWorkspace);
+      if (linked) bwrapArgs.push(...linked.mounts);
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
+      bwrapArgs.push(...gitSettingsMounts);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
       const overlays = sandboxWorkspaceOverlays(absWorkspace);
       for (const dir of overlays.dirs) bwrapArgs.push("--tmpfs", dir);
@@ -1473,7 +1739,24 @@ export function wrapSandboxedCommand(
       // environment, so a sandboxed command cannot see the operator's credentials either (read-only branch above
       // already starts from --clearenv with a fixed PATH/HOME).
       bwrapArgs.push("--clearenv");
-      for (const [name, value] of Object.entries(buildCommandEnvironment())) {
+      const commandEnv = buildCommandEnvironment();
+      // Resolve a workspace-local Cargo target through existing symlinks before passing it to the shell.
+      const target = commandEnv.CARGO_TARGET_DIR;
+      // `..` after a link leads out of the link's target, which path.resolve does not follow.
+      if (target && path.isAbsolute(target) && !target.split(path.sep).includes("..")) {
+        const absolute = path.resolve(target);
+        let parent = absolute;
+        const suffix: string[] = [];
+        while (!fs.existsSync(parent) && parent !== path.dirname(parent)) {
+          suffix.unshift(path.basename(parent));
+          parent = path.dirname(parent);
+        }
+        try {
+          const canonical = path.join(fs.realpathSync(parent), ...suffix);
+          if (isPathWithin(canonical, absWorkspace)) commandEnv.CARGO_TARGET_DIR = canonical;
+        } catch { /* leave an unresolved target unchanged */ }
+      }
+      for (const [name, value] of Object.entries(commandEnv)) {
         bwrapArgs.push("--setenv", name, value);
       }
     }
@@ -1494,10 +1777,15 @@ export function wrapSandboxedCommand(
     if (!options.readOnlyHost && options.customBwrapArgs && options.customBwrapArgs.length > 0) {
       if (networkAllowed && options.customBwrapArgs.includes("--share-net")) {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+        if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
         const reason = "Custom Bubblewrap network namespace arguments are incompatible with proxy-only network access.";
         return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "denied", category: "network", reason } };
       }
-      bwrapArgs.push(...options.customBwrapArgs);
+      // A verifier hides the workspace's parents and binds the workspace again, which would bring its Git settings back writable.
+      const custom = [...options.customBwrapArgs];
+      const rebind = custom.findIndex((arg, index) => arg === "--bind" && path.resolve(custom[index + 2] ?? "") === absWorkspace);
+      if (rebind >= 0) custom.splice(rebind + 3, 0, ...gitSettingsMounts);
+      bwrapArgs.push(...custom);
     }
     // Network opt-in remains isolated; only the mounted socket connects to the host proxy.
     bwrapArgs.push("--unshare-net");
@@ -1509,6 +1797,7 @@ export function wrapSandboxedCommand(
       const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
       const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
       if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+      if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
     bwrapArgs.push("--seccomp", String(seccompFd));
@@ -1535,6 +1824,7 @@ export function wrapSandboxedCommand(
     const cleanup = () => {
       try { seccomp.close(); } finally {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+        if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
       }
     };
     const hostProxyEnvironment: Record<string, string> = {};
@@ -1622,6 +1912,8 @@ export function wrapSandboxedCommand(
     dockerArgs.push("-v", `${absWorkspace}:${absWorkspace}`);
     // Ancestors of the state root inside the workspace are nested bind mounts, so they cannot be renamed or removed.
     for (const dir of state.pins) dockerArgs.push("-v", `${dir}:${dir}`);
+    for (const dir of gitSettings.pins) dockerArgs.push("-v", `${dir}:${dir}`);
+    for (const locked of gitSettings.readOnly) dockerArgs.push("-v", `${locked}:${locked}:ro`);
     // When the workspace is HOME or above it, the bind would bring credential paths back (same hole as bwrap's
     // workspace bind, see sandboxWorkspaceOverlays). Docker mounts by destination depth, so these nested mounts sit
     // on top of the workspace mount. The docker socket and /run/user cannot lie inside a workspace bind, so they

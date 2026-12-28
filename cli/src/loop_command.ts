@@ -34,7 +34,7 @@ export function parseLoopCondition(value: string): DurableLoopCondition | undefi
 
 function render(result: LoopResult): string {
   const state = result.state;
-  const rows = [`Loop ${state.id}: ${state.status}`, `Objective: ${state.originalObjective}`, `Iterations: ${state.iterations.length}/${state.maxIterations}`, `Deadline: ${state.deadlineAt}`];
+  const rows = [`Loop ${state.id}: ${state.status}`, `Objective: ${state.originalObjective}`, `Iterations: ${state.iterations.length}/${state.maxIterations ?? "unlimited"}`, `Deadline: ${state.deadlineAt ?? "unlimited"}`];
   if (state.condition) rows.push(`Condition: ${JSON.stringify(state.condition)}`);
   if (state.reason) rows.push(`Status: ${state.reason}`);
   for (const iteration of state.iterations) {
@@ -78,7 +78,7 @@ export async function executeLoopCommand(
   if (action === "list") {
     if (words.length !== 1) return { success: false, output: "Usage: /loop list" };
     const loops = orchestrator.list();
-    return { success: true, output: loops.length ? loops.map((loop) => `${loop.id}  ${loop.status}  ${loop.state.iterations.length}/${loop.state.maxIterations}  ${loop.state.originalObjective}`).join("\n") : "No loops in this workspace." };
+    return { success: true, output: loops.length ? loops.map((loop) => `${loop.id}  ${loop.status}  ${loop.state.iterations.length}/${loop.state.maxIterations ?? "unlimited"}  ${loop.state.originalObjective}`).join("\n") : "No loops in this workspace." };
   }
   let condition: DurableLoopCondition | undefined;
   let maxIterations: number | undefined;

@@ -41,8 +41,8 @@ export type Reply =
   | { kind: "http"; status: number; body?: string; headers?: Record<string, string> }
   | { kind: "reset" }
   | { kind: "empty_stream" }
-  /** A streamed response the provider ends with an error frame, as a gateway does at its response time limit. */
-  | { kind: "error_frame"; message: string };
+  /** A streamed response the provider ends with an error frame, optionally after emitting partial tokens. */
+  | { kind: "error_frame"; message: string; partialText?: string; code?: string; type?: string; extra?: Record<string, unknown> };
 
 export interface Gateway {
   url: string;
@@ -58,7 +58,7 @@ export interface Gateway {
 
 const sse = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 
-export async function startGateway(script: (n: number, body: any) => Reply, opts: { startDown?: boolean } = {}): Promise<Gateway> {
+export async function startGateway(script: (n: number, body: any) => Reply, opts: { startDown?: boolean; models?: () => unknown[] } = {}): Promise<Gateway> {
   const sockets = new Set<import("node:net").Socket>();
   const gw: Gateway = {
     url: "",
@@ -81,14 +81,14 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
       // Capability discovery also reads /models; only availability probes count as probes.
       if (req.headers["x-nexus-purpose"] !== "capabilities") gw.probes++;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ data: [{ id: "m" }] }));
+      res.end(JSON.stringify({ data: opts.models ? opts.models() : [{ id: "m" }] }));
       return;
     }
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
       if (!isChat) {
         res.statusCode = 404;
@@ -110,8 +110,18 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
         return void res.end(r.body ?? "{}");
       }
       if (r.kind === "error_frame") {
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        return void res.end(sse({ error: { message: r.message } }));
+        // Close after the partial/error frame so a recovery resubmission uses a fresh socket instead of a
+        // stale keep-alive connection (which can surface as ECONNRESET under load).
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+        const prefix = r.partialText ? sse({ choices: [{ index: 0, delta: { content: r.partialText } }] }) : "";
+        return void res.end(prefix + sse({
+          error: {
+            message: r.message,
+            ...(r.code ? { code: r.code } : {}),
+            ...(r.type ? { type: r.type } : {}),
+            ...(r.extra ?? {}),
+          },
+        }));
       }
       if (r.kind === "empty_stream") {
         res.writeHead(200, { "content-type": "text/event-stream" });

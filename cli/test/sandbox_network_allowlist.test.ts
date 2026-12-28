@@ -10,6 +10,7 @@ test("default network allowlist contains the documented registry and GitHub host
   const policy = parseSandboxNetworkAllowlist();
   assert.deepEqual(DEFAULT_SANDBOX_NETWORK_HOSTS, [
     "registry.npmjs.org",
+    "registry.yarnpkg.com",
     "pypi.org",
     "files.pythonhosted.org",
     "index.crates.io",
@@ -23,6 +24,8 @@ test("default network allowlist contains the documented registry and GitHub host
     assert.equal(isSandboxNetworkHostAllowed(host, policy), true, host);
   }
   assert.equal(isSandboxNetworkHostAllowed("gist.github.com", policy), false);
+  assert.equal(isSandboxNetworkHostAllowed("yarnpkg.com", policy), false);
+  assert.equal(isSandboxNetworkHostAllowed("evil.registry.yarnpkg.com", policy), false);
 });
 
 test("configured host additions are normalized and match complete DNS names only", () => {

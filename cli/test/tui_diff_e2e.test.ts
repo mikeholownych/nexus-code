@@ -69,7 +69,7 @@ function script(repo: string) {
           .replace("\tretries: number;\n}", "\tretries: number;\n\ttimeoutMs: number;\n}")
           .replace('retries: raw.retries ?? 3 };', "retries: raw.retries ?? 3, timeoutMs: raw.timeoutMs ?? 5000 };")
           .replace("\treturn `${config.name} (${config.retries} retries)`;", "\tconst tries = config.retries === 1 ? \"retry\" : \"retries\";\n\treturn `${config.name} (${config.retries} ${tries}, ${config.timeoutMs} ms)`;");
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/app.ts", content: next, overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/app.ts" } }, { name: "write_file", args: { path: "src/app.ts", content: next, overwrite: true } }], ...pace };
       }
       case 2:
         return { kind: "tools", calls: [{ name: "edit_file", args: { path: "src/app.ts", old_content: "\tconst raw = JSON.parse(text);\n", new_content: "\tconst raw = JSON.parse(text) as Partial<Config>;\n" } }], ...pace };
@@ -78,15 +78,15 @@ function script(repo: string) {
       case 4:
         return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/new_module.py", content: 'def greet(name: str) -> str:\n    """Say hello."""\n    return f"hello {name}"\n' } }], ...pace };
       case 5:
-        return { kind: "tools", calls: [{ name: "delete_file", args: { path: "legacy.txt" } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "legacy.txt" } }, { name: "delete_file", args: { path: "legacy.txt" } }], ...pace };
       case 6: {
         const next = read(LONG_PATH).replace('    "short"', `    "${"long banner text ".repeat(9)}— 設定ローダー ✓\tEND_OF_LONG_LINE"`);
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: LONG_PATH, content: next, overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: LONG_PATH } }, { name: "write_file", args: { path: LONG_PATH, content: next, overwrite: true } }], ...pace };
       }
       case 7:
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "nofinal.txt", content: "alpha\nbeta\ngamma", overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "nofinal.txt" } }, { name: "write_file", args: { path: "nofinal.txt", content: "alpha\nbeta\ngamma", overwrite: true } }], ...pace };
       case 8:
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "big.txt", content: BIG.replace(/value/g, "updated value"), overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "big.txt" } }, { name: "write_file", args: { path: "big.txt", content: BIG.replace(/value/g, "updated value"), overwrite: true } }], ...pace };
       case 9:
         return { kind: "tools", calls: [{ name: "write_file", args: { path: "esc.txt", content: "title\n\u001b]52;c;SGVsbG8=\u0007copied\u001b[2J\r\nend\n" } }], ...pace };
       case 10:
@@ -95,7 +95,7 @@ function script(repo: string) {
         if (n % 2 === 1) {
           const small = read("small.txt");
           const next = small.includes("blue") ? small.replace("blue", "green") : small.replace("green", "blue");
-          return { kind: "tools", calls: [{ name: "write_file", args: { path: "small.txt", content: next, overwrite: true } }] };
+          return { kind: "tools", calls: [{ name: "read_file", args: { path: "small.txt" } }, { name: "write_file", args: { path: "small.txt", content: next, overwrite: true } }] };
         }
         return { kind: "text", content: "Done." };
     }
@@ -161,10 +161,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     const events = lines(plan.env.NEXUS_RECORD_EVENTS);
     const commands = lines(plan.env.NEXUS_RECORD_COMMANDS);
     const metrics = path.join(EVIDENCE, "tui_diff.metrics.json");
-    let head = "unknown";
-    try {
-      head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {}
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
     const summary = { ...r, scrollback_pages: undefined, depths: Object.fromEntries(Object.entries(r.depths).map(([k, v]: [string, any]) => [k, v.lines])) };
     fs.writeFileSync(metrics, JSON.stringify({ run: { id: randomUUID(), generatedAt: new Date().toISOString(), gitHead: head, tuiSha256: sha256(TUI), sidecarSha256: sha256(SIDECAR) }, ...summary }, null, 2) + "\n");
     fs.writeFileSync(path.join(EVIDENCE, "tui_diff.manifest.json"), JSON.stringify({ files: Object.fromEntries([plan.cast, plan.screens, metrics].map((f) => [path.basename(f), sha256(f)])) }, null, 2) + "\n");
@@ -197,7 +194,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     }
     // Two edits of src/app.ts are two cards; nothing else is repeated.
     assert.equal(seen.size, diffs.length, [...seen].join(" | "));
-    assert.ok(pages.flat().some((l) => l.includes("× Edit src/app.ts")), "the failed edit is marked failed");
+    assert.ok(pages.flat().some((l) => l.includes("× Edited src/app.ts")), "the failed edit is marked failed");
     const big = diffs.find((d) => d.path === "big.txt");
     assert.ok(pages.flat().some((l) => l.includes(`… ${big.diff_lines - 14} more lines`)), `exact omission count for ${big.diff_lines} lines`);
     // 4. Terminal escapes in file content are shown, never executed.
@@ -238,6 +235,81 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
   } finally {
     await gw.close();
     fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+ptyTest("inspector Enter follows the selected session path across reordered and missing rows", { timeout: 90_000 }, async () => {
+  const home = makeHome();
+  const fixture = path.join(home, "inspector.mjs");
+  const writes = path.join(home, "writes");
+  try {
+    fs.writeFileSync(fixture, String.raw`import fs from "node:fs";
+import readline from "node:readline";
+const emit = event => console.log(JSON.stringify({v:1, ...event}));
+const mode = process.env.FIX_MODE;
+const row = path => ({path,added:1,removed:1});
+const file = path => ({
+  ...row(path), status:"modified", ownership:"session", hunks:1, reviewed:false, revertible:true,
+  diff:"--- a/"+path+"\n+++ b/"+path+"\n@@ -1 +1 @@\n-before\n+net-"+path+"\n",
+});
+readline.createInterface({input:process.stdin}).on("line", line => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(process.env.HOME+"/writes", line+"\n");
+  if (msg.type === "shutdown") process.exit(0);
+  if (msg.type !== "slash") return;
+  const files = mode === "gone" ? [file("other.ts")] : [file("other.ts"),file("wanted.ts")];
+  emit({type:"slash.result", id:msg.id, command:"diff",success:true,output:JSON.stringify({
+    version:1, scope:"session", sessionId:"s1", workspace:"/w", freshness:"final",
+    summary:{fileCount:files.length,sessionOwnedCount:files.length,externalCount:0,reviewedCount:0,
+      conflictCount:0,added:files.length,removed:files.length},
+    files,requirements:[],validation:{verdict:"UNVERIFIED",staleAfterEdit:false},errors:[],
+  })});
+});
+emit({type:"hello",protocol:1,pid:process.pid});
+if (mode !== "restore") {
+  for (const [evidence,path] of [["e1","wanted.ts"],["e2","other.ts"],["e3","wanted.ts"]]) {
+    emit({type:"file.diff",turn_id:"t1",call_id:evidence,evidence,path,kind:"modified",added:1,removed:1,
+      preview:"-before\n+edit",truncated:true,total_lines:100});
+  }
+}
+emit({type:"session.state",workspace:"/w",workspace_name:"w",session:"s1",model:"m",mode:"auto",busy:false,git:null,
+  session_files:{total:2,added:2,removed:2,files:[row("wanted.ts"),row("other.ts")]}});
+`);
+    const drive = String.raw`
+import os, sys
+from tui_diff_driver import DiffSession, has
+from tui_pty_driver import pty_env
+tui, fixture, node, mode = sys.argv[1:]
+s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
+                pty_env({"TERM": "xterm-256color", "FIX_MODE": mode}), 140, 35, [])
+try:
+    s.wait_screen(lambda rows: has(rows, "[Inspector ^B]") and has(rows, "Enter send"), 8, "ready")
+    s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "wanted.ts"), 5, "files")
+    s.send("\r")
+    expected = "no longer listed" if mode == "gone" else "net-wanted.ts"
+    s.wait_screen(lambda rows: has(rows, expected), 5, expected)
+finally:
+    s.send("\x1b")
+    s.send("\x1b")
+    s.send("\x03\x03")
+    if s.wait_exit(5) != 0:
+        raise RuntimeError("review did not exit cleanly")
+`;
+    for (const mode of ["restore", "edits", "gone"]) {
+      fs.rmSync(writes, { force: true });
+      execFileSync("python3", ["-B", "-c", drive, TUI, fixture, process.execPath, mode], {
+        cwd: path.dirname(DRIVER),
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") },
+        timeout: 25_000,
+      });
+      const commands = fs.readFileSync(writes, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(commands.map(command => command.type), ["slash", "shutdown"]);
+      assert.equal(commands[0].command, "diff");
+      assert.equal(commands[0].args, "--review-json session");
+    }
+  } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

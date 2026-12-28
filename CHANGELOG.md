@@ -6,6 +6,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
+## [v1.4.2] - Unreleased
+
+**Implemented, qualification pending** — [Bounded durable memory](docs/DURABLE_MEMORY_V1_4_2.md) provides scoped recall, working state and parent-reviewed findings. The `/memory` inspector reports admitted context. [DM1–5](docs/v1.4.2/PLAN.md#effective-durable-memory) track remaining qualification.
+
+**Implemented, qualification pending** — The [Markdown rules system](docs/RULES_SYSTEM_V1_4_2.md) provides scoped guidance, bounded context, verification checks and `/rules` inspection. [Implementation phases](docs/v1.4.2/PLAN.md#markdown-rules) track remaining qualification.
+
+**Implemented, qualification pending** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) provides executable checks, budgets, stall detection and resumable progress. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) track remaining qualification.
+
+**In progress for v1.4.2** — [Runtime hardening](docs/RUNTIME_HARDENING_V1_4_2.md) on this branch: startup waits at most 200ms for MCP connect and does not retry a failed connect every turn; a mutation of an existing file with no read baseline is refused with `CONFLICT_NO_BASELINE`; headless `tool.start` / `tool.end` for `spawn_subagent` carry `profile`, a stable `child_id`, and `status`, and a catchable run with an open tool emits `error.partial`. `schemaVersion` stays 1. Tool arguments and outputs are not streamed.
+
+### First run on Linux
+
+- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints steps to fix it, with commands where they are known. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. When AppArmor blocks Bubblewrap, as it does by default on Ubuntu 24.04, the installer offers the fix the same way: it shows the commands that load Ubuntu's own profile for `bwrap` and runs them only after a yes. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
+- Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
+- Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
+
+### Finding a model server
+
+- Added: `nexus connect` without a provider, and a first start with nothing configured, look for a gateway on the local network and for llama.cpp and Ollama on this computer. A server that was found is used only after a yes, and its self-signed certificate is pinned after you confirm the fingerprint. See [Cloud providers](docs/CLOUD_PROVIDERS.md#finding-a-server-on-your-network-nexus-connect).
+- Changed: `NEXUS_BASE_URL`, or else `OPENAI_BASE_URL`, now sets the endpoint when neither a provider nor `LOCAL_LLM_ENDPOINT` is set. If you have `OPENAI_BASE_URL` set for another program, Nexus uses that server too.
+
+### Stored API keys
+
+- Fixed: with a locked keyring, an API key in `config.env` was silently not sent. When the keyring refuses to take the key, Nexus now uses the copy in `config.env` and says so. When the keyring cannot be read and may hold a newer key, Nexus still sends none and says why, on stderr and in the error for a rejected request that lacked that key.
+
+### Workspace trust
+
+- Fixed: when several Nexus processes trusted folders or withdrew trust at the same time, changes were lost, so a folder whose trust had been withdrawn could stay trusted. Changes now wait for each other.
+- Fixed: approvals of event triggers had the same problem, so a revoked trigger could stay approved.
+- Fixed: on macOS and Windows, a process that held the lock of an approval store for over 30 seconds, for example across a sleep, could lose the lock while still running. It now keeps the lock until it has finished or is gone.
+- Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
+
+### Security: Git settings in the sandbox
+
+- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and so is the file with which Git can be sent to another repository's settings (`.git/commondir`, created if it is missing). Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it, or one whose Git directory lies elsewhere in the workspace, is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
+- Changed: `git config`, `git remote add` and `git submodule add` no longer work in a sandboxed command; commits, branches, merges and stashes do. The command's result says why in `sandbox_note`. See [Git settings and hooks](docs/SANDBOX_PROFILES.md#git-settings-and-hooks).
+- Fixed: on macOS a sandboxed session could not end its own commands and background services on cancellation, timeout or exit, and listed no services.
+- Fixed: on macOS every Git command in the sandbox failed, because Git stopped at your own Git configuration, which the sandbox hides. As on Linux, sandboxed commands now run without it.
+
+### Sandbox options
+
+- Added: `--dangerously-bypass-approvals-and-sandbox` (alias `--dangerously-skip-permissions`) runs commands on the host without a sandbox or approval prompts, for a machine you isolate yourself. Only the command line can switch it on; workspace configuration cannot, and managed policy still applies. The terminal shows a warning for the whole session, and session records, receipts and audit exports name it. See [Explicit dangerous bypass](docs/SANDBOX_PROFILES.md#explicit-dangerous-bypass).
+- Fixed: under Bubblewrap, read-only Git commands such as `git status` and `git log` now work in a linked worktree. `git add` and `git commit` still fail there. See [Linked worktrees](docs/SANDBOX_PROFILES.md#linked-worktrees).
+- Changed: `--sandbox-network` together with `--sandbox none` or read-only mode is now an error instead of being ignored. `NEXUS_SANDBOX_NETWORK` in the same case prints a warning.
+
+### Stopping a quiet reply
+
+- Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
+- Fixed: a background job could leave a verification check running for a moment after the job had ended, and that check could still write to the state directory. It now stops with the process that started it.
+- Fixed: batch and goal runs, and helpers started where nothing shows their details, no longer start a verification check after every tool call. Nobody read the result, and the last check could delay the exit.
+
 ## [v1.4.1] - 2026-12-15
 
 Released from `v1.4.1-rc.2` (commit `bef36b3cb`) as a version-only commit. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. The installed Linux x86_64 TUI check passed on `rc.2` ([evidence](docs/evidence/v1.4.1/TUI.md)). [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial, and WSL2, evaluator, T4 fault-injection, macOS Seatbelt and other-distribution checks were not run. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
@@ -32,6 +83,7 @@ Released from `v1.4.1-rc.2` (commit `bef36b3cb`) as a version-only commit. [X-1]
 
 ### Changed
 
+- The default sandbox network allowlist now includes `registry.yarnpkg.com`, so Yarn classic installs through the proxy resolve their package metadata and tarballs without an operator addition. The host is matched as a complete DNS name only; `yarnpkg.com` and subdomains of the registry host stay denied.
 - The agent blocks redundant reads in the same turn when the result is still available. An edit or external action resets that history.
 - Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
 - Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus record.

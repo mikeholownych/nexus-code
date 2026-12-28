@@ -27,6 +27,7 @@ import { createManageKnowledgeHandler } from "./core/spine_handlers.js";
 import { egressOriginOf, logAudit } from "./core/agent_support.js";
 import { effectiveSearchBackendHosts } from "./search_web.js";
 import { getBuildIdentity } from "./build_identity.js";
+import { readResponseBodyWithSignal } from "./protocols/common.js";
 import pc from "picocolors";
 
 export interface McpServerConfig {
@@ -115,15 +116,62 @@ class McpRequestCancelledError extends Error {
   }
 }
 
+function rpcObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function rpcResult(reply: unknown, id: number): unknown {
+  if (!rpcObject(reply) || reply.jsonrpc !== "2.0" || reply.id !== id || "method" in reply ||
+      ("error" in reply) === ("result" in reply)) {
+    throw new McpOutcomeUnknownError("invalid or unrelated JSON-RPC reply");
+  }
+  if ("error" in reply) {
+    const error = reply.error;
+    if (!rpcObject(error) || !Number.isInteger(error.code) || typeof error.message !== "string") {
+      throw new McpOutcomeUnknownError("invalid JSON-RPC error");
+    }
+    throw new Error(error.message || "MCP server rejected the request");
+  }
+  return reply.result;
+}
+
+function validToolContent(item: unknown): boolean {
+  if (!rpcObject(item)) return false;
+  switch (item.type) {
+    case "text": return typeof item.text === "string";
+    case "audio":
+    case "image": return typeof item.mimeType === "string" && typeof item.data === "string";
+    case "resource_link": return typeof item.uri === "string" && typeof item.name === "string";
+    case "resource": return rpcObject(item.resource) && typeof item.resource.uri === "string" &&
+      (typeof item.resource.text === "string" || typeof item.resource.blob === "string");
+    default: return false;
+  }
+}
+
 /** These responses identify a missing/unsupported route and allow the legacy endpoint to be tried. */
 const MCP_ROUTE_ABSENT = new Set([404, 405, 501]);
 
+type InventoryKind = "tools" | "resources" | "prompts";
+const MAX_INVENTORY_PAGES = 100;
+
 export class McpConnection {
+  private incomplete: InventoryKind[] = [];
+
+  public get discoveryIncomplete(): readonly InventoryKind[] | undefined {
+    return this.incomplete.length ? [...this.incomplete] : undefined;
+  }
+
   public serverName: string;
   public config: McpServerConfig;
   public transport: "stdio" | "sse" | "websocket" | "http" = "stdio";
+  /** Bounded detail used by the one startup notice for a failed connection. */
+  public lastConnectError = "";
   private child: ChildProcess | null = null;
   private ws: any = null;
+  private httpEndpoint?: string;
+  private readonly httpRequests = new Set<AbortController>();
+  private openingSocket?: () => void;
+  private generation = 0;
   private nextRequestId: number = 1;
   private pendingRequests: Map<number, { resolve: (val: any) => void; reject: (err: any) => void }> = new Map();
   private tools: McpToolSchema[] = [];
@@ -160,17 +208,27 @@ export class McpConnection {
   }
 
   public async connect(): Promise<boolean> {
+    if (this.child || this.ws || this.connected || this.httpRequests.size) this.disconnect();
+    this.incomplete = [];
+    this.tools = [];
+    this.resources = [];
+    this.prompts = [];
+    const generation = this.generation;
+    this.lastConnectError = "";
     try {
-      if (this.transport === "websocket" && this.config.url) {
-        return await this.connectWebSocket(this.config.url);
-      } else if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
-        return await this.connectHttp(this.config.url);
-      } else {
-        return await this.connectStdio();
-      }
-    } catch {
-      this.connected = false;
+      const ok = this.transport === "websocket" && this.config.url
+        ? await this.connectWebSocket(this.config.url)
+        : (this.transport === "sse" || this.transport === "http") && this.config.url
+          ? await this.connectHttp()
+          : await this.connectStdio();
+      if (generation !== this.generation) return false;
+      this.connected = ok;
+      return ok;
+    } catch (err) {
+      this.lastConnectError = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
       return false;
+    } finally {
+      if (generation === this.generation && !this.connected) this.disconnect();
     }
   }
 
@@ -186,87 +244,90 @@ export class McpConnection {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    this.child.on("error", () => {
-      this.connected = false;
+    const child = this.child;
+    const lost = () => {
+      if (this.child === child) this.disconnect();
+    };
+    child.on("error", lost);
+    child.stdin?.on("error", lost);
+    child.stdout?.on("error", lost);
+    child.stderr?.on("error", lost);
+    child.stderr?.resume();
+    // The stream owns its UTF-8 decoder. Wait for stdout EOF, not process
+    // exit, so a reply written immediately before exit is still delivered.
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (data: string) => {
+      if (this.child === child) this.handleLineBuffer(data);
     });
-
-    this.child.on("exit", () => {
-      this.connected = false;
-    });
-
-    this.child.stdout?.on("data", (data: Buffer) => {
-      this.handleLineBuffer(data.toString("utf-8"));
-    });
+    child.stdout?.on("end", lost);
+    child.on("close", lost);
 
     return await this.performHandshake();
   }
 
-  private async connectHttp(url: string): Promise<boolean> {
-    try {
-      const cleanUrl = url.replace(/\/+$/, "");
-      const res = await fetch(`${cleanUrl}/sse`, {
-        headers: { Accept: "text/event-stream" },
-        signal: AbortSignal.timeout(2000),
-      }).catch(async () => {
-        return await fetch(cleanUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "ping",
-            params: {},
-          }),
-          signal: AbortSignal.timeout(2000),
-        });
-      });
-
-      if (!res || !res.ok) {
-        this.connected = false;
-        return false;
-      }
-
-      return await this.performHandshake();
-    } catch {
-      this.connected = false;
-      return false;
-    }
+  private async connectHttp(): Promise<boolean> {
+    // Negotiate with initialize itself. An unrelated SSE probe cannot prove
+    // that a server accepts requests on either POST endpoint.
+    this.httpEndpoint = undefined;
+    this.connected = false;
+    return this.performHandshake();
   }
 
   private async connectWebSocket(url: string): Promise<boolean> {
-    // If global WebSocket exists (Node 21+)
-    if (typeof (globalThis as any).WebSocket !== "undefined") {
-      try {
-        const WebSocketClass = (globalThis as any).WebSocket;
-        this.ws = new WebSocketClass(url);
+    if (typeof globalThis.WebSocket === "undefined") return false;
+    const socket = new globalThis.WebSocket(url);
+    this.ws = socket;
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("WS timeout")), 5000);
+      this.openingSocket = () => {
+        clearTimeout(timeout);
+        reject(new Error("MCP WebSocket closed before opening"));
+      };
+      socket.onopen = () => {
+        if (this.ws !== socket) return;
+        clearTimeout(timeout);
+        this.openingSocket = undefined;
+        resolve();
+      };
+      socket.onclose = socket.onerror = () => {
+        if (this.ws === socket) this.disconnect();
+      };
+      socket.onmessage = event => {
+        if (this.ws === socket) this.handleJsonRpcMessage(String(event.data));
+      };
+    });
+    return this.ws === socket && await this.performHandshake();
+  }
 
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error("WS timeout")), 5000);
-          this.ws.onopen = () => {
-            clearTimeout(timeout);
-            resolve();
-          };
-          this.ws.onerror = (e: any) => {
-            clearTimeout(timeout);
-            reject(e);
-          };
-          this.ws.onmessage = (event: any) => {
-            const data = typeof event.data === "string" ? event.data : event.data.toString();
-            this.handleJsonRpcMessage(data);
-          };
-        });
-
-        this.connected = true;
-        return await this.performHandshake();
-      } catch {
-        this.connected = false;
-        return false;
+  private async discover<T>(kind: InventoryKind, destination: T[], generation: number): Promise<void> {
+    const items: T[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < MAX_INVENTORY_PAGES; page++) {
+        const result = await this.sendRequest(kind + "/list", cursor === undefined ? {} : { cursor }, 4000);
+        if (generation !== this.generation) return;
+        const entries = result?.[kind];
+        if (!Array.isArray(entries) || !entries.every(item => rpcObject(item) &&
+            typeof item.name === "string" && (kind !== "resources" || typeof item.uri === "string"))) break;
+        for (const entry of entries) items.push(entry);
+        // An absent, null or empty cursor all mean the last page.
+        if (result.nextCursor === undefined || result.nextCursor === null || result.nextCursor === "") {
+          for (const item of items) destination.push(item);
+          return;
+        }
+        if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) break;
+        cursor = result.nextCursor;
+        cursors.add(result.nextCursor);
       }
+    } catch {
+      // Do not expose a partial inventory as the complete set of capabilities.
     }
-    return false;
+    if (generation === this.generation) this.incomplete.push(kind);
   }
 
   private async performHandshake(): Promise<boolean> {
+    const generation = this.generation;
     try {
       // Handshake: initialize
       const initResult = await this.sendRequest("initialize", {
@@ -278,51 +339,31 @@ export class McpConnection {
         },
         clientInfo: {
           name: "nexus-code",
-          version: "1.2.1",
+          version: getBuildIdentity().version,
         },
       });
 
-      if (!initResult) {
+      if (generation !== this.generation || !initResult) {
         return false;
       }
 
       // Send initialized notification
       this.sendNotification("notifications/initialized", {});
 
-      // 1. Query tools
-      if (initResult.capabilities?.tools !== undefined || !initResult.capabilities) {
-        try {
-          const toolsResult = await this.sendRequest("tools/list", {}, 4000);
-          if (toolsResult && Array.isArray(toolsResult.tools)) {
-            this.tools = toolsResult.tools;
-          }
-        } catch {}
+      const capabilities = initResult.capabilities;
+      if (capabilities?.tools !== undefined || !capabilities) {
+        await this.discover("tools", this.tools, generation);
       }
-
-      // 2. Query resources (Candidate #37)
-      if (initResult.capabilities?.resources !== undefined) {
-        try {
-          const resourcesResult = await this.sendRequest("resources/list", {}, 4000);
-          if (resourcesResult && Array.isArray(resourcesResult.resources)) {
-            this.resources = resourcesResult.resources;
-          }
-        } catch {}
+      if (generation !== this.generation) return false;
+      if (capabilities?.resources !== undefined) {
+        await this.discover("resources", this.resources, generation);
       }
-
-      // 3. Query prompts (Candidate #37)
-      if (initResult.capabilities?.prompts !== undefined) {
-        try {
-          const promptsResult = await this.sendRequest("prompts/list", {}, 4000);
-          if (promptsResult && Array.isArray(promptsResult.prompts)) {
-            this.prompts = promptsResult.prompts;
-          }
-        } catch {}
+      if (generation !== this.generation) return false;
+      if (capabilities?.prompts !== undefined) {
+        await this.discover("prompts", this.prompts, generation);
       }
-
-      this.connected = true;
-      return true;
+      return generation === this.generation;
     } catch {
-      this.connected = false;
       return false;
     }
   }
@@ -342,15 +383,24 @@ export class McpConnection {
   private handleJsonRpcMessage(raw: string): void {
     try {
       const msg = JSON.parse(raw);
-      if (msg.id !== undefined && this.pendingRequests.has(msg.id)) {
-        const { resolve, reject } = this.pendingRequests.get(msg.id)!;
-        this.pendingRequests.delete(msg.id);
-
-        if (msg.error) {
-          reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        } else {
-          resolve(msg.result);
+      if (!rpcObject(msg)) return;
+      if ("method" in msg) {
+        if (msg.jsonrpc === "2.0" && msg.method === "ping" &&
+            (typeof msg.id === "number" || typeof msg.id === "string")) {
+          const response = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} });
+          if (this.transport === "websocket") this.ws?.send(response);
+          else this.child?.stdin?.write(response + "\n");
         }
+        return;
+      }
+      if (typeof msg.id !== "number") return;
+      const pending = this.pendingRequests.get(msg.id);
+      if (!pending) return;
+      this.pendingRequests.delete(msg.id);
+      try {
+        pending.resolve(rpcResult(msg, msg.id));
+      } catch (error) {
+        pending.reject(error);
       }
     } catch {
       // Ignore non-JSON line output from MCP servers (logs, etc.)
@@ -400,6 +450,7 @@ export class McpConnection {
     if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
       const cleanUrl = this.config.url.replace(/\/+$/, "");
       const requestController = new AbortController();
+      this.httpRequests.add(requestController);
       const cancelReason = (reason: string): void => {
         if (method !== "initialize") this.sendCancellation(id, reason);
         requestController.abort(new Error(reason));
@@ -411,19 +462,22 @@ export class McpConnection {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
+        redirect: "error",
         signal: requestController.signal,
       });
       const execute = async (): Promise<any> => {
+        let endpoint = this.httpEndpoint ?? `${cleanUrl}/message`;
         let res: Response;
         if (method === "tools/call") {
           // A lost response does not prove the server did not perform the effect. Never retransmit an ambiguous call.
           let first: Response;
           try {
-            first = await post(`${cleanUrl}/message`);
+            first = await post(endpoint);
           } catch (err: any) {
             throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' got no answer (${err?.message ?? err})`);
           }
-          if (MCP_ROUTE_ABSENT.has(first.status)) {
+          if (!this.httpEndpoint && MCP_ROUTE_ABSENT.has(first.status)) {
+            await first.body?.cancel().catch(() => {});
             try {
               res = await post(cleanUrl);
             } catch (err: any) {
@@ -440,7 +494,18 @@ export class McpConnection {
           }
         } else {
           // Discovery and other read requests retain legacy fallback behavior.
-          res = await post(`${cleanUrl}/message`).catch(async () => await post(cleanUrl));
+          try {
+            res = await post(endpoint);
+          } catch (error) {
+            if (this.httpEndpoint || requestController.signal.aborted) throw error;
+            endpoint = cleanUrl;
+            res = await post(endpoint);
+          }
+          if (!this.httpEndpoint && endpoint !== cleanUrl && MCP_ROUTE_ABSENT.has(res.status)) {
+            await res.body?.cancel().catch(() => {});
+            endpoint = cleanUrl;
+            res = await post(endpoint);
+          }
         }
 
         if (!res.ok) {
@@ -448,19 +513,22 @@ export class McpConnection {
         }
         let data: any;
         try {
-          data = await res.json();
+          data = await readResponseBodyWithSignal(res, "json", requestController.signal);
         } catch (err: any) {
           if (method === "tools/call") {
             throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' returned an unreadable response (${err?.message ?? err})`);
           }
           throw err;
         }
-        if (data.error) {
-          throw new Error(data.error.message || JSON.stringify(data.error));
+        const result = rpcResult(data, id);
+        if (method === "initialize") {
+          if (!rpcObject(result)) throw new Error("Invalid MCP initialization result");
+          this.httpEndpoint = endpoint;
         }
-        return data.result;
+        return result;
       };
       return execute().finally(() => {
+        this.httpRequests.delete(requestController);
         clearTimeout(timeout);
         signal?.removeEventListener("abort", abort);
       });
@@ -506,8 +574,8 @@ export class McpConnection {
       else if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
         const cleanUrl = this.config.url.replace(/\/+$/, "");
         const options = { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal: AbortSignal.timeout(500) };
-        void fetch(`${cleanUrl}/message`, options).then(async (response) => {
-          if (MCP_ROUTE_ABSENT.has(response.status)) await fetch(cleanUrl, options).then((fallback) => fallback.body?.cancel()).catch(() => {});
+        void fetch(this.httpEndpoint ?? `${cleanUrl}/message`, options).then(async (response) => {
+          if (!this.httpEndpoint && MCP_ROUTE_ABSENT.has(response.status)) await fetch(cleanUrl, options).then((fallback) => fallback.body?.cancel()).catch(() => {});
           else await response.body?.cancel();
         }).catch(() => {});
       }
@@ -532,11 +600,11 @@ export class McpConnection {
 
     if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
       const cleanUrl = this.config.url.replace(/\/+$/, "");
-      fetch(`${cleanUrl}/message`, {
+      fetch(this.httpEndpoint ?? `${cleanUrl}/message`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
-      }).catch(() => {});
+      }).then(response => response.body?.cancel()).catch(() => {});
       return;
     }
 
@@ -559,8 +627,9 @@ export class McpConnection {
   public async readResource(uri: string): Promise<string> {
     const res = await this.sendRequest("resources/read", { uri });
     if (res && Array.isArray(res.contents) && res.contents.length > 0) {
+      if (res.contents.length > 1) return JSON.stringify(res.contents);
       const item = res.contents[0];
-      return item.text || item.blob || JSON.stringify(item);
+      return item?.text ?? item?.blob ?? JSON.stringify(item);
     }
     return typeof res === "string" ? res : JSON.stringify(res, null, 2);
   }
@@ -581,23 +650,23 @@ export class McpConnection {
         arguments: args,
       }, timeoutMs, signal);
 
-      if (!res) {
-        return { success: false, output: "", outcomeUnknown: true, error: "MCP call outcome unknown: the server returned no result; the tool may have run, so check its effect before retrying." };
+      // Legacy servers can return plain text. Standard results must carry
+      // an explicit content array, which may legitimately be empty.
+      if (typeof res === "string") return { success: true, output: res };
+      if (!rpcObject(res) || !Array.isArray(res.content) ||
+          !res.content.every(validToolContent) || ("isError" in res && typeof res.isError !== "boolean")) {
+        throw new McpOutcomeUnknownError("the server returned an invalid tool result");
       }
 
       let textOutput = "";
-      if (Array.isArray(res.content)) {
-        for (const item of res.content) {
-          if (item.type === "text" && item.text) {
-            textOutput += (textOutput ? "\n" : "") + item.text;
-          } else if (item.type === "image") {
-            textOutput += (textOutput ? "\n" : "") + `[MCP Image Content (${item.mimeType || "image"})]`;
-          } else {
-            textOutput += (textOutput ? "\n" : "") + JSON.stringify(item);
-          }
+      for (const item of res.content) {
+        if (item.type === "text") {
+          textOutput += (textOutput ? "\n" : "") + item.text;
+        } else if (item.type === "image") {
+          textOutput += (textOutput ? "\n" : "") + `[MCP Image Content (${item.mimeType || "image"})]`;
+        } else {
+          textOutput += (textOutput ? "\n" : "") + JSON.stringify(item);
         }
-      } else {
-        textOutput = typeof res === "string" ? res : JSON.stringify(res, null, 2);
       }
 
       const isError = res.isError === true;
@@ -627,6 +696,17 @@ export class McpConnection {
   }
 
   public disconnect(): void {
+    this.generation++;
+    this.connected = false;
+    this.stdoutBuffer = "";
+    this.openingSocket?.();
+    this.openingSocket = undefined;
+    for (const controller of this.httpRequests) controller.abort();
+    this.httpRequests.clear();
+    for (const pending of this.pendingRequests.values()) {
+      pending.reject(new McpOutcomeUnknownError("MCP transport closed before the reply arrived"));
+    }
+    this.pendingRequests.clear();
     if (this.child) {
       try {
         this.child.stdin?.end();
@@ -637,12 +717,12 @@ export class McpConnection {
       this.child = null;
     }
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      const socket = this.ws;
       this.ws = null;
+      try {
+        socket.close();
+      } catch {}
     }
-    this.connected = false;
   }
 }
 
@@ -664,12 +744,29 @@ export class McpClientManager {
   private readOnly: boolean;
   private trusted: boolean;
   private connections: Map<string, McpConnection> = new Map();
+  private readonly ambiguousTools = new Set<string>();
   private toolToServerMap: Map<string, { server: McpConnection; originalName: string; serverName: string }> = new Map();
   private sanitizedToolSchemas: Map<string, Record<string, any>> = new Map();
   private rejectedToolSchemas: Map<string, string> = new Map();
   private readonly policy: () => EffectivePolicy;
   private readonly notify: (notice: string) => void;
   private policyRefusals: string[] = [];
+  private readonly connecting = new Set<McpConnection>();
+  private lifecycle = 0;
+  private connectingServer: string | undefined;
+  private configProblems: string[] = [];
+  private failedConnects: Array<{ name: string; error: string }> = [];
+  private joinNotified = new Set<string>();
+
+  private async startConnection(conn: McpConnection): Promise<boolean> {
+    McpClientManager.activeManagers.add(this);
+    this.connecting.add(conn);
+    try {
+      return await conn.connect() && this.connecting.has(conn);
+    } finally {
+      this.connecting.delete(conn);
+    }
+  }
 
   constructor(workspace: string, options: { readOnly?: boolean; trusted?: boolean; policy?: () => EffectivePolicy; notify?: (notice: string) => void } = {}) {
     this.workspace = path.resolve(workspace);
@@ -714,7 +811,12 @@ export class McpClientManager {
 
   public async loadAndConnect(): Promise<void> {
     this.shutdownAll();
+    const lifecycle = this.lifecycle;
+    McpClientManager.activeManagers.add(this);
     this.policyRefusals = [];
+    this.configProblems = [];
+    this.failedConnects = [];
+    this.joinNotified.clear();
 
     for (const file of mcpConfigFiles(this.workspace, this.trusted, this.readOnly)) {
       if (fs.existsSync(file)) {
@@ -727,15 +829,22 @@ export class McpClientManager {
               if ((serverCfg.command || serverCfg.url) && !this.connections.has(name)) {
                 const conn = new McpConnection(name, serverCfg);
                 if (this.refusedByPolicy(conn, fromWorkspace)) continue;
-                const ok = await conn.connect();
-                if (ok) {
-                  this.connections.set(name, conn);
+                this.connectingServer = name;
+                let ok = false;
+                try {
+                  ok = await this.startConnection(conn);
+                } finally {
+                  if (this.connectingServer === name) this.connectingServer = undefined;
                 }
+                if (lifecycle !== this.lifecycle) return;
+                if (ok) {
+                  this.installConnection(name, conn);
+                } else this.failedConnects.push({ name, error: conn.lastConnectError || "connection failed" });
               }
             }
           }
-        } catch {
-          // Ignore invalid JSON configs
+        } catch (err) {
+          this.configProblems.push(`${file}: not valid JSON (Nexus ignores the whole file): ${(err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200)}`);
         }
       }
     }
@@ -743,9 +852,37 @@ export class McpClientManager {
     this.rebuildToolMap();
   }
 
+  /** The MCP server currently inside connect(), if the startup join budget expires first. */
+  public connectingServerName(): string | undefined {
+    return this.connectingServer;
+  }
+
+  public markJoinTimeout(name: string): void {
+    this.joinNotified.add(name);
+  }
+
+  public drainStartupProblems(): { config: string[]; connects: Array<{ name: string; error: string }> } {
+    const config = this.configProblems;
+    const connects = this.failedConnects.filter((item) => !this.joinNotified.has(item.name));
+    this.configProblems = [];
+    this.failedConnects = [];
+    return { config, connects };
+  }
+
+  public connectedServerNames(): string[] {
+    return [...this.connections.values()].filter((conn) => conn.connected).map((conn) => conn.serverName);
+  }
+
+  private installConnection(name: string, connection: McpConnection): void {
+    McpClientManager.activeManagers.add(this);
+    const old = this.connections.get(name);
+    this.connections.set(name, connection);
+    if (old && old !== connection) old.disconnect();
+  }
+
   public addConnection(name: string, connection: McpConnection): void {
     if (this.refusedByPolicy(connection, false)) return;
-    this.connections.set(name, connection);
+    this.installConnection(name, connection);
     this.rebuildToolMap();
   }
 
@@ -769,8 +906,9 @@ export class McpClientManager {
     const conn = new McpConnection(name, config);
     const refusal = this.refusedByPolicy(conn, false);
     if (refusal) return { success: false, error: refusal, toolCount: 0, resourceCount: 0, promptCount: 0 };
-    const connected = await conn.connect();
-    if (!connected) {
+    const lifecycle = this.lifecycle;
+    const connected = await this.startConnection(conn);
+    if (!connected || lifecycle !== this.lifecycle) {
       return {
         success: false,
         error: `Failed to connect to MCP server '${name}'`,
@@ -780,7 +918,7 @@ export class McpClientManager {
       };
     }
 
-    this.connections.set(name, conn);
+    this.installConnection(name, conn);
     this.rebuildToolMap();
 
     let persisted: boolean | undefined;
@@ -847,12 +985,24 @@ export class McpClientManager {
     this.toolToServerMap.clear();
     this.sanitizedToolSchemas.clear();
     this.rejectedToolSchemas.clear();
+    this.ambiguousTools.clear();
+    const seen = new Set<string>();
 
     for (const [serverName, conn] of this.connections.entries()) {
       if (!conn.connected) continue;
 
       for (const t of conn.getTools()) {
         const qualifiedName = `mcp__${serverName}__${t.name}`;
+        // Identity must be unique even if one definition fails schema validation.
+        if (seen.has(qualifiedName)) {
+          this.ambiguousTools.add(qualifiedName);
+          this.toolToServerMap.delete(qualifiedName);
+          this.sanitizedToolSchemas.delete(qualifiedName);
+          this.rejectedToolSchemas.delete(qualifiedName);
+          this.notify(`Ambiguous MCP tool '${qualifiedName}' excluded`);
+          continue;
+        }
+        seen.add(qualifiedName);
         // F-07: Preserve supported JSON Schema semantics losslessly; reject unsupported/invalid schemas
         // with an explicit diagnostic rather than silently stripping items/enum/nested constraints.
         const sanitized = sanitizeToolParametersSchema(t.inputSchema, qualifiedName);
@@ -912,6 +1062,9 @@ export class McpClientManager {
   }
 
   public async executeMcpTool(toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<ExecutionResult> {
+    if (this.ambiguousTools.has(toolName)) {
+      return { success: false, output: "", error: `Ambiguous MCP tool: ${toolName}` };
+    }
     const rejected = this.rejectedToolSchemas.get(toolName);
     if (rejected) {
       return { success: false, output: "", error: `MCP tool '${toolName}' unavailable due to unsupported/invalid schema: ${rejected}` };
@@ -932,6 +1085,7 @@ export class McpClientManager {
     toolCount: number;
     resourceCount: number;
     promptCount: number;
+    discoveryIncomplete?: readonly InventoryKind[];
   }> {
     const list: Array<{
       name: string;
@@ -941,11 +1095,14 @@ export class McpClientManager {
       toolCount: number;
       resourceCount: number;
       promptCount: number;
+      discoveryIncomplete?: readonly InventoryKind[];
     }> = [];
 
     for (const [name, conn] of this.connections.entries()) {
       const desc = conn.config.url || `${conn.config.command || ""} ${(conn.config.args || []).join(" ")}`.trim();
+      const incomplete = conn.discoveryIncomplete;
       list.push({
+        ...(incomplete ? { discoveryIncomplete: incomplete } : {}),
         name,
         connected: conn.connected,
         transport: conn.transport,
@@ -981,20 +1138,17 @@ export class McpClientManager {
   /**
    * Read resource content by URI from the appropriate connected server (Candidate #37)
    */
-  public async readResource(uri: string): Promise<{ success: boolean; content?: string; error?: string }> {
-    for (const conn of this.connections.values()) {
-      if (!conn.connected) continue;
-      const found = conn.getResources().find((r) => r.uri === uri);
-      if (found) {
-        try {
-          const content = await conn.readResource(uri);
-          return { success: true, content };
-        } catch (err: any) {
-          return { success: false, error: err.message };
-        }
-      }
+  public async readResource(uri: string, server?: string): Promise<{ success: boolean; content?: string; error?: string }> {
+    const owners = this.listResources().filter(item => item.uri === uri &&
+      (server === undefined || item.server === server));
+    if (owners.length > 1) return { success: false, error: `Ambiguous resource: ${uri}. Select a server with --server.` };
+    const conn = owners.length ? this.connections.get(owners[0].server) : undefined;
+    if (!conn) return { success: false, error: `Resource not found: ${uri}` };
+    try {
+      return { success: true, content: await conn.readResource(uri) };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
-    return { success: false, error: `Resource not found: ${uri}` };
   }
 
   /**
@@ -1019,28 +1173,28 @@ export class McpClientManager {
   /**
    * Get prompt template contents by name from the appropriate server (Candidate #37)
    */
-  public async getPrompt(name: string, args: Record<string, string> = {}): Promise<{ success: boolean; description?: string; messages?: any[]; error?: string }> {
-    for (const conn of this.connections.values()) {
-      if (!conn.connected) continue;
-      const found = conn.getPrompts().find((p) => p.name === name);
-      if (found) {
-        try {
-          const res = await conn.getPrompt(name, args);
-          return { success: true, description: res.description, messages: res.messages };
-        } catch (err: any) {
-          return { success: false, error: err.message };
-        }
-      }
+  public async getPrompt(name: string, args: Record<string, string> = {}, server?: string): Promise<{ success: boolean; description?: string; messages?: Awaited<ReturnType<McpConnection["getPrompt"]>>["messages"]; error?: string }> {
+    const owners = this.listPrompts().filter(item => item.name === name &&
+      (server === undefined || item.server === server));
+    if (owners.length > 1) return { success: false, error: `Ambiguous prompt: ${name}. Select a server with --server.` };
+    const conn = owners.length ? this.connections.get(owners[0].server) : undefined;
+    if (!conn) return { success: false, error: `Prompt not found: ${name}` };
+    try {
+      return { success: true, ...await conn.getPrompt(name, args) };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
-    return { success: false, error: `Prompt not found: ${name}` };
   }
 
   public shutdownAll(): void {
-    for (const conn of this.connections.values()) {
+    this.lifecycle++;
+    for (const conn of this.connecting) conn.disconnect();
+    this.connecting.clear();
+    for (const conn of new Set(this.connections.values())) {
       conn.disconnect();
     }
     this.connections.clear();
-    this.toolToServerMap.clear();
+    this.rebuildToolMap();
     McpClientManager.activeManagers.delete(this);
   }
 }

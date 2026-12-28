@@ -12,6 +12,7 @@ import {
   SOCKET_ATTACH_TIMEOUT_MS, SOCKET_MAX_CONNECTIONS, SOCKET_MAX_LINE_BYTES, SOCKET_MAX_PREAUTH, SessionSocketServer, type SocketSession,
 } from "../src/session_socket.js";
 import { newToken, readDescriptor, realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath, sweepStaleSockets, tokenMatches } from "../src/core/socket_files.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const REFUSAL = '{"v":1,"type":"error","code":"UNAUTHORIZED","message":"attach refused"}\n';
 const scratch: string[] = [];
@@ -90,7 +91,7 @@ class Client {
       while ((at = this.buffer.indexOf("\n")) >= 0) { this.lines.push(this.buffer.slice(0, at + 1)); this.buffer = this.buffer.slice(at + 1); }
     });
     socket.on("close", () => { this.ended = true; });
-    socket.on("error", () => { this.ended = true; });
+    socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); this.ended = true; });
   }
   send(text: string): void { this.socket.write(text.endsWith("\n") ? text : `${text}\n`); }
   async until(test: () => boolean, what: string, ms = 3000): Promise<void> {
@@ -322,6 +323,23 @@ test("initialize is answered per connection and never forwarded; a second one is
   assert.deepEqual(r.session.forwarded, []);
 });
 
+test("goal progress reaches only the clients that negotiated, starting with the current state", async () => {
+  const r = await rig();
+  r.session.negotiatedStateLine = () => '{"v":1,"type":"session.state","goal":{"id":"goal-1"}}\n';
+  const legacy = await attached(r, "observe");
+  assert.equal(r.server.hasNegotiatedClient(), false);
+  const modern = await attached(r, "observe");
+  modern.send(JSON.stringify({ v: 1, type: "initialize", id: "i1", client: { name: "t", version: "1" } }));
+  await modern.until(() => modern.parsed().some((e) => e.goal), "the goal state after initialize");
+  assert.equal(r.server.hasNegotiatedClient(), true);
+  const before = { legacy: legacy.lines.length, modern: modern.lines.length };
+  r.server.broadcast('{"v":1,"type":"session.state"}\n', false, '{"v":1,"type":"session.state","goal":{"id":"goal-1","sequence":2}}\n');
+  await legacy.until(() => legacy.lines.length > before.legacy, "the broadcast");
+  await modern.until(() => modern.lines.length > before.modern, "the broadcast");
+  assert.equal(modern.parsed().at(-1).goal.sequence, 2);
+  assert.ok(legacy.parsed().every((e) => e.goal === undefined), "a client that never negotiated sees no goal field");
+});
+
 test("a bad command line gets BAD_REQUEST to its sender alone", async () => {
   const r = await rig();
   const controller = await attached(r, "control");
@@ -514,7 +532,7 @@ test("close removes the socket and descriptor, refuses new connections, and drop
   assert.equal(fs.existsSync(r.socket), false);
   assert.equal(fs.existsSync(r.descriptor), false);
   await controller.closed();
-  await assert.rejects(connect(r.socket));
+  await assert.rejects(connect(r.socket), { code: "ENOENT" });
   await r.server.close(); // twice is fine
 });
 

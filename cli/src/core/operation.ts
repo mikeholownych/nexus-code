@@ -50,12 +50,8 @@ import { redactForPersistence } from "./persistence_protection.js";
 import type { ResourceConditionRecord, ResourceDescriptor, ResourceRegistry, WorkRequirements } from "./resources.js";
 import type { InferenceFailure } from "./turn.js";
 import { REVISION_MARKER } from "./scheduler.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
-import {
-  DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
-  MAX_OPERATION_ACTIVE_MS,
-  MAX_OPERATION_INFERENCE_SUBMISSIONS,
-} from "./operation_budget_constants.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
+import type { RemoteExecutionRecord } from "./remote_execution_store.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 export { ConvergenceScheduler, DecisionRejected, isRequired } from "./scheduler.js";
 export {
@@ -266,11 +262,13 @@ export interface OperationEvent {
 
 export interface OperationPolicy {
   /** How long the operation may wait with nothing runnable before asking for a decision. */
-  maxWaitMs: number;
+  maxWaitMs?: number;
   /** Executions restarted after their outcome was lost; matches the UNKNOWN inference replay bound. */
   unknownResumeBudget: number;
   /** Runs of one unit before the scheduler stops retrying it. */
-  maxRunsPerUnit: number;
+  maxRunsPerUnit?: number;
+  /** Total work unit starts across all resources and resumes. */
+  maxAgentRuns?: number;
   /** Consecutive failures with the same fingerprint before the scheduler treats the unit as stalled (not turn count). */
   maxStallsPerFingerprint?: number;
   /** Floor between WAITING wake-ups. */
@@ -290,9 +288,9 @@ export interface OperationPolicy {
   /** Explicit operation-level override for each unit's objective-wide tool-dispatch ceiling. */
   maxToolInvocationsPerUnit?: number;
   /** Maximum active wall time across this operation's durable runs, including all concurrently executing units. */
-  maxTotalActiveMs: number;
+  maxTotalActiveMs?: number;
   /** Maximum provider submissions across all durable units, retries and resumes in this operation. */
-  maxInferenceCalls: number;
+  maxInferenceCalls?: number;
 }
 
 /** Explicit execution reservation. Missing values are unknown, never inferred from provider or model identity. */
@@ -304,13 +302,9 @@ export interface ExecutionResourceRequest {
 }
 
 export const DEFAULT_OPERATION_POLICY: OperationPolicy = {
-  maxWaitMs: 12 * 60 * 60_000,
   unknownResumeBudget: 2,
-  maxRunsPerUnit: 25,
   maxStallsPerFingerprint: 3,
   minWaitMs: 1_000,
-  maxTotalActiveMs: MAX_OPERATION_ACTIVE_MS,
-  maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
 };
 
 /** Exact content identity captured before review. The commit identifies content; callers still re-check it before merge. */
@@ -377,6 +371,8 @@ export interface OperationGitState {
     recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }>;
   };
   acceptedPlanDigest?: string;
+  /** The accepted plan has not passed its admission checks yet; nothing may run until it does. */
+  admissionPending?: true;
   /** The most recent declared-check failure retained per integrating unit. */
   retainedVerificationCandidates?: RetainedVerificationCandidate[];
   /** Deliberate operator exceptions tied to exact failed candidates. */
@@ -697,16 +693,28 @@ export interface QualityChangeRecord {
   deliveryAttempts: QualityDeliveryAttempt[];
 }
 
+/** Versioned goal state lives in the operation document and shares its driver lock. */
+export interface DurableGoalPayload {
+  version: 1;
+  journal: import("../goal_reducer.js").GoalRecord;
+  progress: import("./goal_progress.js").GoalProgressState | null;
+}
+
 export interface DurableOperationState {
   /** Operation document version; see `operation_schema.ts`. Independent of the task-store envelope version. */
-  schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION;
+  schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION | typeof REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION;
+  /** Present only on operations that use the fenced remote execution journal. */
+  nxeRemoteExecutions?: RemoteExecutionRecord[];
   id: string;
   objective: string;
+  goalPayload?: DurableGoalPayload;
   status: OperationStatus;
   createdAt: string;
   updatedAt: string;
   units: WorkUnit[];
   resources: ResourceDescriptor[];
+  /** Whether model metadata discovery was explicitly enabled for this operation. Absent in older records. */
+  discoverCatalog?: boolean;
   conditions: ResourceConditionRecord[];
   wait?: { since: string; wakeAt: string; reason: string; parkedUnits: string[] };
   blocked?: { since: string; decisions: EscalationDecision[] };
@@ -952,6 +960,21 @@ export function newOperation(
   }
   if (!units.some((u) => u.required !== false)) throw new Error("An operation needs at least one required work unit");
   assertAcyclic(units);
+  const dependenciesOf = (unitId: string, seen = new Set<string>()): Set<string> => {
+    const unit = byId.get(unitId);
+    if (!unit) return seen;
+    for (const dependency of unit.dependsOn ?? []) {
+      if (seen.has(dependency)) continue;
+      seen.add(dependency);
+      dependenciesOf(dependency, seen);
+    }
+    return seen;
+  };
+  for (const unit of units) for (const source of unit.requires?.independentOf ?? []) {
+    if (source === unit.id || dependenciesOf(source).has(unit.id)) {
+      throw new Error(`Work unit '${unit.id}' cannot be an independentOf source dependency of '${source}' because that creates a scheduling cycle`);
+    }
+  }
   validateOperationPolicy(policy);
   validateResourceSlots(resources);
   const at = new Date(now).toISOString();

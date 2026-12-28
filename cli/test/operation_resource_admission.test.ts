@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -824,5 +825,47 @@ test("cancellation releases a resource slot after the active executor settles", 
     next.release();
   } finally {
     f.cleanup();
+  }
+});
+
+test("failed parent closes release guards that were never handed to the caller", () => {
+  for (const weighted of [false, true]) {
+    for (const parent of ["catalog", "identity"]) {
+      const f = fixture();
+      const close = fs.closeSync;
+      let injected = false;
+      const admission = new SharedResourceAdmission(f.dir);
+      const acquire = () => weighted
+        ? admission.acquireExecutionResources(
+          { cpuMilli: 1000, memoryBytes: 1024 },
+          { cpuMilli: 1000, memoryBytes: 1024 },
+        )
+        : admission.acquire(resource());
+      try {
+        fs.closeSync = (fd) => {
+          const names = fs.readdirSync(f.dir);
+          const name = parent === "catalog"
+            ? "catalog.guard"
+            : names.find((entry) => /^[0-9a-f]{64}\.guard$/.test(entry));
+          const stat = fs.fstatSync(fd);
+          const named = name ? fs.statSync(path.join(f.dir, name), { throwIfNoEntry: false }) : undefined;
+          const fail = !injected && named?.dev === stat.dev && named.ino === stat.ino;
+          close(fd);
+          if (fail) { injected = true; throw new Error("injected parent close"); }
+        };
+        syncBuiltinESMExports();
+        assert.throws(acquire, /injected parent close/);
+        assert.equal(injected, true);
+        fs.closeSync = close;
+        syncBuiltinESMExports();
+        const lease = acquire();
+        assert.ok(lease, "unreturned guard must have been released");
+        lease.release();
+      } finally {
+        fs.closeSync = close;
+        syncBuiltinESMExports();
+        f.cleanup();
+      }
+    }
   }
 });

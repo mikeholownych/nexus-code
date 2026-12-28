@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { realpathAllowingMissing } from "./core/socket_files.js";
+import { isPathWithin } from "./path_within.js";
+import { sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -821,7 +824,7 @@ const RPC_CANCEL_CONFIRM_MS = 5_000;
 const RPC_WORKER_SHUTDOWN_GRACE_MS = 5_000;
 const RPC_WORKER_GROUP_KILL_GRACE_MS = 2_500;
 /** Rust serializes these bounded model-facing results within its byte cap; pretty printing would expand them past it. */
-const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree"]);
+const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree", "read_file"]);
 
 type WorkerRole = "all" | "files" | "commands";
 
@@ -834,9 +837,12 @@ interface WorkerChannel {
   pending: Map<number, { resolve: (res: ExecutionResult) => void; timeoutTimer: NodeJS.Timeout; toolName: string }>;
   buffer: string;
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
-  handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
+  /** The Git settings the running sandboxed worker holds read-only (sandboxGitIdentity). */
+  gitSettings?: string;
+  /** The worker is being replaced because the Git settings changed; every request that needs the new one waits for it. */
+  replacing?: Promise<void>;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
@@ -845,7 +851,20 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+function fileVersionReply(output: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(output);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Legacy workers may return plain text. Never substitute the current disk version.
+  }
+}
+
+function workerDigest(value: Record<string, unknown>): string | undefined {
+  return typeof value.content_sha256 === "string" ? value.content_sha256 : undefined;
+}
+
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== "win32" && worker.pid !== undefined) {
@@ -871,8 +890,41 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
   }
 }
 
+/**
+ * A command's result with what the sandbox has to say about it: `notes` (emptied once told), and the reason when its Git
+ * settings lock refused a change, which Git reports as a busy device. The notes belong to this command, so they are told
+ * with it whatever its outcome: one whose worker was lost or timed out has no JSON result to carry them.
+ */
+function withSandboxNote(result: ExecutionResult, notes: string[]): ExecutionResult {
+  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks|commondir)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
+  if (notes.length === 0 && !refused.test(result.output || "")) return result;
+  let command: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(result.output);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) command = parsed;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const told = notes.splice(0);
+  // A command can quote such a message (a log, a search result), so it counts only when the command failed.
+  if (command && command.exit_code !== 0 && [command.stderr, command.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name, and .git/commondir stays as Nexus made it. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
+  if (told.length === 0) return result;
+  const note = told.join(" ");
+  const noted = command ? { ...result, output: JSON.stringify({ ...command, sandbox_note: note }) } : result;
+  // The model is shown the error of a failed call, and the output of any other.
+  if (!result.success) return { ...noted, error: `${result.error || "Unknown error"}\n${note}` };
+  return command ? noted : { ...result, output: `${note}\n${result.output}` };
+}
+
+/** Requests about processes the current worker started: a new worker could not answer them. */
+const WORKER_CONTROL_METHODS: ReadonlySet<string> = new Set(["hello", "cancel", "end_background", "list_services"]);
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
+// Keep client outstanding requests below the worker's bounded response lanes.
+const RPC_CLIENT_ORDINARY_LIMIT = 32;
+const RPC_CLIENT_CONTROL_LIMIT = 2;
+// Includes the newline, matching core/src/main.rs.
+const RPC_LINE_CAP = 16 * 1024 * 1024;
 
 let unsandboxedCommandWarningEmitted = false;
 
@@ -881,6 +933,20 @@ function warnIfCommandsAreUnsandboxed(sandbox: boolean | string, readOnly: boole
   if (unsandboxedCommandWarningEmitted || readOnly || requireSandbox || (sandbox && sandbox !== "none")) return;
   unsandboxedCommandWarningEmitted = true;
   console.error("nexus: command execution is not sandboxed. Pass --sandbox auto, bwrap, or docker to confine it.");
+}
+
+/**
+ * A delegate sees only its memory snapshot. The sandbox masks `.nexus` from it, but a parent running with
+ * `--sandbox none` has an unconfined worker, so a path into that directory is refused here for every engine.
+ */
+function childMemoryRefusal(workspace: string, target: string): string | undefined {
+  if (!hasChildMemoryContext()) return undefined;
+  const stateDir = path.join(fs.realpathSync(workspace), ".nexus");
+  const resolved = realpathAllowingMissing(path.resolve(workspace, target));
+  // Compared without case: a case-insensitive volume opens the same directory under any spelling.
+  return isPathWithin(resolved.toLowerCase(), stateDir.toLowerCase())
+    || isPathWithin(resolved.toLowerCase(), realpathAllowingMissing(stateDir).toLowerCase())
+    ? "Child memory isolation: a delegate cannot use the workspace's .nexus directory; it works from its inherited snapshot." : undefined;
 }
 
 export class RustCoreBridge {
@@ -898,6 +964,7 @@ export class RustCoreBridge {
   private channels: { primary: WorkerChannel; files: WorkerChannel } = { primary: newWorkerChannel(), files: newWorkerChannel() };
   private fallbackWorkers = new Set<FallbackWorker>();
   private nextRequestId: number = 1;
+  private backgroundSweep?: { worker: ChildProcess; requested: boolean; promise: Promise<number> };
   private dryRun: boolean = false;
   private readOnly: boolean = false;
   private sandbox: boolean | string = false;
@@ -1011,11 +1078,14 @@ export class RustCoreBridge {
   private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
+    const hideChildMemory = hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined;
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
     if (mode !== "off" && useBinary) {
       const launch = wrapSandboxedWorker(this.coreBinaryPath!, coreArgs, this.workspace, {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
+        hideDirectories: hideChildMemory,
+        readOnlyGitDirectory: this.readOnly,
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
@@ -1102,6 +1172,7 @@ export class RustCoreBridge {
       return channel.process;
     }
 
+    const gitSettings = this.workerSandboxMode() === "off" ? undefined : sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
     const launch = this.workerLaunch(["rpc"], this.roleOf(channel));
     if ("refused" in launch) {
       // Containment was requested and cannot be provided: do not start the worker outside the box. The caller reports it.
@@ -1120,12 +1191,16 @@ export class RustCoreBridge {
         stdio: launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
       channel.process = child;
+      channel.gitSettings = launch.sandboxed ? gitSettings : undefined;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
       if (channel === this.channels.primary && launch.sandboxed) {
         const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
         this.workerBoxCache = { key, engine: launch.engine };
       }
 
+      // The RPC protocol uses stdout only. Drain diagnostics without retaining
+      // potentially sensitive bytes or blocking a worker on a full stderr pipe.
+      child.stderr?.resume();
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         this.handleRpcStdout(channel, chunk);
@@ -1221,7 +1296,6 @@ export class RustCoreBridge {
     }
     channel.pending.clear();
     channel.handshakePromise = null;
-    channel.handshakeError = null;
 
     try {
       worker.stdin?.end();
@@ -1254,11 +1328,22 @@ export class RustCoreBridge {
           clearTimeout(timeoutTimer);
           channel.pending.delete(reqId);
 
-          if (msg.error) {
+          // RpcResponse (core/src/main.rs) omits the unused field. A null
+          // result and an empty string are both valid payloads.
+          const hasResult = Object.hasOwn(msg, "result");
+          const hasError = Object.hasOwn(msg, "error");
+          if (hasResult === hasError || (hasError && typeof msg.error !== "string")) {
             resolve({
               success: false,
               output: "",
-              error: typeof msg.error === "string" ? msg.error : JSON.stringify(msg.error),
+              outcomeUnknown: true,
+              error: `Invalid RPC reply for '${toolName}': expected exactly one result or string error (result unknown)`,
+            });
+          } else if (hasError) {
+            resolve({
+              success: false,
+              output: "",
+              error: msg.error,
             });
           } else {
             const outStr = typeof msg.result === "string"
@@ -1275,6 +1360,9 @@ export class RustCoreBridge {
       }
     }
   }
+
+  /** What to tell the model with its next command result about the sandbox. */
+  private readonly sandboxNotes: string[] = [];
 
   private lsp?: import("./lsp.js").LspBridgeManager;
 
@@ -1326,7 +1414,6 @@ export class RustCoreBridge {
   public resetHandshake(): void {
     for (const channel of [this.channels.primary, this.channels.files]) {
       channel.handshakePromise = null;
-      channel.handshakeError = null;
     }
   }
 
@@ -1335,55 +1422,51 @@ export class RustCoreBridge {
    * version and release version via the `hello` JSON-RPC method.
    */
   public async ensureHandshake(channel: WorkerChannel = this.channelFor("read_file")): Promise<{ version: string; protocol: number }> {
-    if (channel.handshakeError) {
-      throw channel.handshakeError;
-    }
     if (channel.handshakePromise) {
       return channel.handshakePromise;
     }
 
-    channel.handshakePromise = (async () => {
-      try {
-        const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
-        if (!result) {
-          throw new Error("Failed to communicate with core engine during startup handshake.");
-        }
-        if (!result.success) {
-          throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
-        }
-        let data: any;
-        try {
-          data = JSON.parse(result.output);
-        } catch {
-          throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
-        }
-        const coreProtocol = data.protocol;
-        const coreVersion = data.version;
-        const expectedVersion = getBuildIdentity().version;
-
-        if (coreProtocol !== CORE_PROTOCOL_VERSION) {
-          throw new Error(
-            `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
-          );
-        }
-        if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
-          throw new Error(
-            `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
-          );
-        }
-        // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
-        // `--files-only` would otherwise be trusted with the role.
-        if (this.roleOf(channel) === "files" && data.files_only !== true) {
-          throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
-        }
-        return { version: coreVersion, protocol: coreProtocol };
-      } catch (err: any) {
-        channel.handshakeError = err;
-        this.cleanupChannel(channel);
-        throw err;
+    const handshake = (async () => {
+      const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
+      if (!result) {
+        throw new Error("Failed to communicate with core engine during startup handshake.");
       }
-    })();
+      if (!result.success) {
+        throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
+      }
+      let data: { protocol: number; version: string; files_only?: boolean };
+      try {
+        data = JSON.parse(result.output);
+      } catch {
+        throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
+      }
+      const coreProtocol = data.protocol;
+      const coreVersion = data.version;
+      const expectedVersion = getBuildIdentity().version;
 
+      if (coreProtocol !== CORE_PROTOCOL_VERSION) {
+        throw new Error(
+          `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
+        );
+      }
+      if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
+        throw new Error(
+          `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
+        );
+      }
+      // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
+      // `--files-only` would otherwise be trusted with the role.
+      if (this.roleOf(channel) === "files" && data.files_only !== true) {
+        throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
+      }
+      return { version: coreVersion, protocol: coreProtocol };
+    })().catch((error: unknown) => {
+      // Disconnect may already have cleared this generation and started another.
+      if (channel.handshakePromise === handshake) this.cleanupChannel(channel);
+      throw error;
+    });
+
+    channel.handshakePromise = handshake;
     return channel.handshakePromise;
   }
 
@@ -1411,7 +1494,7 @@ export class RustCoreBridge {
     const daemon = channel.process;
     if (!daemon?.stdin || daemon.stdin.destroyed) return;
     try {
-      daemon.stdin.write(JSON.stringify({ id: this.nextRequestId++, method: "cancel", params: { request_id: requestId } }) + "\n");
+      daemon.stdin.write(JSON.stringify({ method: "cancel", params: { request_id: requestId } }) + "\n");
     } catch {}
   }
 
@@ -1419,14 +1502,58 @@ export class RustCoreBridge {
    * Ends background processes that finished commands left running (`server &`), for a cancelled turn. Returns how many
    * process groups were ended, or 0 when the runner is not running.
    */
-  public async endBackground(): Promise<number> {
-    if (!this.rpcProcess) return 0;
-    const result = await this.executeViaRpc("end_background", {}, { ignoreTurnSignal: true });
-    try {
-      return Number(JSON.parse(result?.output ?? "{}").ended ?? 0);
-    } catch {
-      return 0;
+  public endBackground(): Promise<number> {
+    const worker = this.rpcProcess;
+    if (!worker) return Promise.resolve(0);
+    if (this.backgroundSweep?.worker === worker) {
+      this.backgroundSweep.requested = true;
+      return this.backgroundSweep.promise;
     }
+    // A later cancellation may leave new groups after the first sweep's snapshot.
+    const sweep = { worker, requested: false, promise: Promise.resolve(0) };
+    this.backgroundSweep = sweep;
+    sweep.promise = (async () => {
+      let ended = 0;
+      try {
+        do {
+          sweep.requested = false;
+          const result = await this.executeViaRpc("end_background", {}, { ignoreTurnSignal: true });
+          if (result?.success) {
+            try {
+              const response = JSON.parse(result.output ?? "{}") as { ended?: unknown } | null;
+              if (typeof response?.ended === "number" && Number.isFinite(response.ended)) ended += response.ended;
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) throw error;
+            }
+          }
+        } while (sweep.requested && this.rpcProcess === worker);
+        return ended;
+      } finally {
+        if (this.backgroundSweep === sweep) this.backgroundSweep = undefined;
+      }
+    })();
+    return sweep.promise;
+  }
+
+  /** Ends a worker whose sandbox holds outdated Git settings, and notes for the next command which services end with it. */
+  private async replaceWorker(channel: WorkerChannel): Promise<void> {
+    if (this.roleOf(channel) === "files") return this.cleanupChannel(channel); // it runs no services
+    const worker = channel.process;
+    const listed = await this.executeViaRpc("list_services", {}, { ignoreTurnSignal: true, channel });
+    let ended: string | undefined;
+    try {
+      const services: unknown = listed?.success ? JSON.parse(listed.output) : undefined;
+      if (Array.isArray(services)) ended = services.map((service) => String(service?.name)).join(", ");
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (channel.retiring) {
+      this.sandboxNotes.push("The repository's Git settings changed, and the old sandbox did not answer when it was asked for its background services. It was stopped, and any services started in it ended with it. Start them again if they are still needed.");
+    } else if (ended !== "") {
+      this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${ended ?? "the old one did not say which"}. Start them again if they are still needed.`);
+    }
+    // A worker that did not answer in time is shutting down already, and no other starts before it has exited.
+    if (channel.process === worker && !channel.retiring) this.cleanupChannel(channel);
   }
 
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
@@ -1434,6 +1561,27 @@ export class RustCoreBridge {
     const signal = options.ignoreTurnSignal ? undefined : this.turnSignal;
     if (signal?.aborted) {
       return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    }
+    // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
+    // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
+    if (!WORKER_CONTROL_METHODS.has(toolName)) {
+      if (!channel.replacing && !channel.retiring && channel.process && channel.gitSettings !== undefined &&
+          channel.gitSettings !== sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+        if (channel.pending.size > 0) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+        }
+        channel.replacing = this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
+      }
+      if (channel.replacing) {
+        // A cancelled turn stops waiting. The replacement goes on, because other requests can be waiting for it too.
+        let release = () => {};
+        const cancelled = new Promise<void>((resolve) => { release = resolve; });
+        signal?.addEventListener("abort", release, { once: true });
+        try { await Promise.race([channel.replacing, cancelled]); } finally { signal?.removeEventListener("abort", release); }
+        if (signal?.aborted) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+        }
+      }
     }
     if (channel.retiring) {
       return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
@@ -1449,8 +1597,19 @@ export class RustCoreBridge {
       } catch (err: any) {
         return { success: false, output: "", error: err.message };
       }
+      // Hello is shared, but this caller may have been cancelled while it waited.
+      if (signal?.aborted) {
+        return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+      }
     }
 
+    const control = toolName === "cancel" || toolName === "end_background";
+    const outstanding = [...channel.pending.values()].filter((request) =>
+      (request.toolName === "cancel" || request.toolName === "end_background") === control
+    ).length;
+    if (outstanding >= (control ? RPC_CLIENT_CONTROL_LIMIT : RPC_CLIENT_ORDINARY_LIMIT)) {
+      return { success: false, output: "", error: "RPC client busy; request was not started, retry later" };
+    }
     const id = this.nextRequestId++;
     const deadlines = rpcDeadlines(toolName, args);
     // The runner's deadline is stated explicitly (never left to the Rust default) so the two timers cannot disagree.
@@ -1460,6 +1619,9 @@ export class RustCoreBridge {
       method: toolName,
       params,
     });
+    if (Buffer.byteLength(payload, "utf8") + 1 > RPC_LINE_CAP) {
+      return { success: false, output: "", error: `'${toolName}' was not started: RPC request exceeds the byte limit` };
+    }
 
     return new Promise<ExecutionResult>((outerResolve) => {
       let cancelTimer: NodeJS.Timeout | undefined;
@@ -1692,13 +1854,8 @@ export class RustCoreBridge {
       const targetPath = args.path || args.target_file || args.file_path || args.path_filter || args.output_path || "";
       if (targetPath) {
         const check = this.securityManager.isPathProtected(targetPath);
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(targetPath));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 
@@ -1716,13 +1873,8 @@ export class RustCoreBridge {
     if (toolName === "batch_read" && Array.isArray(args.paths)) {
       for (const p of args.paths) {
         const check = this.securityManager.isPathProtected(p || "");
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(p || ""));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 
@@ -1885,6 +2037,8 @@ export class RustCoreBridge {
           ...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
           ...(res.executorFailed ? { executorFailed: true } : {}),
           ...(res.timedOut ? { timedOut: true } : {}),
+          ...(res.cancelled ? { cancelled: true } : {}),
+          ...(res.evidenceMissing ? { evidenceMissing: true } : {}),
           failures: res.failures,
           diagnostics: res.diagnostics,
           // The end of the run's output (where runners report counts): bounded, and what coverage is judged from.
@@ -2050,7 +2204,15 @@ export class RustCoreBridge {
     // execute through the host shell environment.
     let clampedNotice = "";
     let commandSandboxCleanup: (() => void) | undefined;
+    let commandSandboxed = false;
+    if (toolName === "run_command" && args.background &&
+        (args.pty || typeof args.service_name !== "string" || !args.service_name.trim())) {
+      return { success: false, output: "", error: "Background commands require a nonblank service_name and cannot use PTY." };
+    }
     if (toolName === "run_command") {
+      if (hasChildMemoryContext() && (this.sandbox === undefined || this.sandbox === false || this.sandbox === "none")) {
+        return { success: false, output: "", error: "Child memory isolation requires an enforcing command sandbox; run_command was refused." };
+      }
       const maxSecs = maxToolTimeoutSecs(toolName);
       if (typeof args.timeout_secs === "number" && args.timeout_secs > maxSecs) {
         clampedNotice = `[Notice: timeout_secs clamped from ${args.timeout_secs} to ${maxSecs} (${timeoutClampSetting(toolName)})]\n`;
@@ -2128,6 +2290,7 @@ export class RustCoreBridge {
               readOnlyHost: true,
               workspaceFd,
               network: false,
+              hideDirectories: hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined,
             });
             commandSandboxCleanup = sandboxed.cleanup;
             if (!sandboxed.sandboxed || !supportsReadOnlySandboxEngine(sandboxed.engine) || !sandboxed.argv) {
@@ -2175,6 +2338,7 @@ export class RustCoreBridge {
               shell: args.shell,
               readOnlyHost: this.readOnly,
               network: this.readOnly ? false : undefined,
+              hideDirectories: hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined,
             });
         commandSandboxCleanup = sandboxed.cleanup;
         const explicitlyRequestedSandbox = Boolean(this.sandbox) && configuredMode !== "none";
@@ -2193,6 +2357,7 @@ export class RustCoreBridge {
             sandboxDenial: { kind: "unavailable", category: "engine", reason: sandboxed.warning || "No supported sandbox engine is available." },
           };
         }
+        commandSandboxed = sandboxed.sandboxed;
         args.command = sandboxed.command;
         if (sandboxed.argv) {
           args.argv = sandboxed.argv;
@@ -2201,13 +2366,16 @@ export class RustCoreBridge {
     }
 
     const applyNotice = (res: ExecutionResult): ExecutionResult => {
-      if (clampedNotice && !res.output?.includes("[Notice: timeout_secs clamped")) {
-        return {
-          ...res,
-          output: clampedNotice + (res.output || ""),
-        };
-      }
-      return res;
+      if (!clampedNotice) return res;
+      try {
+        const parsed = JSON.parse(res.output || "");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (!JSON.stringify(parsed).includes("[Notice: timeout_secs clamped")) parsed.timeout_notice = clampedNotice.trimEnd();
+          return { ...res, output: JSON.stringify(parsed) };
+        }
+      } catch {}
+      if (res.output?.includes("[Notice: timeout_secs clamped")) return res;
+      return { ...res, output: clampedNotice + (res.output || "") };
     };
 
     // V132-12: Common optimistic concurrency & advisory claim guard across all file-mutation tools.
@@ -2241,6 +2409,7 @@ export class RustCoreBridge {
           output: "",
           error: writePrecondition.message || `Conflict detected on '${mutationTarget}'.`,
           denialReason: writePrecondition.code,
+          ...(writePrecondition.outcome === "UNKNOWN" ? { outcomeUnknown: true } : {}),
         };
       }
       peerClaims = this.concurrency.claimPath(mutationTarget);
@@ -2277,19 +2446,26 @@ export class RustCoreBridge {
       }
     }
 
-    const finalResult = applyNotice(rawResult);
+    const finalResult = applyNotice(commandSandboxed ? withSandboxNote(rawResult, this.sandboxNotes) : rawResult);
 
-    // Update read/write optimistic baselines and classify concurrent failures
+    const requestedPath = typeof args.path === "string" ? args.path : "";
+    const trimmedRequestPath = requestedPath.trim();
+    if (toolName === "read_file" && !finalResult.success && trimmedRequestPath) {
+      const missing = `FILE_NOT_FOUND: File does not exist: ${trimmedRequestPath}`;
+      const missingRaw = `FILE_NOT_FOUND: File does not exist: ${requestedPath}`;
+      if (finalResult.error === missing || finalResult.error === `Error executing read_file: ${missing}\n` ||
+          finalResult.error === missingRaw || finalResult.error === `Error executing read_file: ${missingRaw}\n`) {
+        this.concurrency.recordWorkerVersion(trimmedRequestPath, "read", null);
+      }
+    }
     if (finalResult.success) {
-      if (toolName === "read_file" || toolName === "file_info") {
-        const p = String(args.path || "").trim();
-        if (p) this.concurrency.recordRead(p);
-      } else if (toolName === "batch_read" && Array.isArray(args.paths)) {
-        for (const p of args.paths) {
-          if (typeof p === "string" && p.trim()) this.concurrency.recordRead(p.trim());
-        }
+      if (toolName === "read_file" || toolName === "file_info" || toolName === "batch_read") {
+        this.recordReadVersions(toolName, args, finalResult.output);
       } else if (isFileMutation && mutationTarget) {
-        this.concurrency.recordWriteSuccess(mutationTarget);
+        const result = fileVersionReply(finalResult.output);
+        const deleted = toolName === "delete_file" && result?.status === "deleted";
+        this.concurrency.recordWorkerVersion(mutationTarget, "write",
+          typeof result?.path === "string" && result.path.trim() === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
         if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
           try {
             const parsed = JSON.parse(finalResult.output || "{}");
@@ -2308,8 +2484,17 @@ export class RustCoreBridge {
       }
     } else if (isFileMutation && mutationTarget && writePrecondition) {
       const errText = finalResult.error || "";
-      if (finalResult.timedOut || finalResult.cancelled || /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
-        this.concurrency.recordUncertainOutcome(mutationTarget);
+      if (finalResult.outcomeUnknown || finalResult.timedOut || finalResult.cancelled ||
+          /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
+        // A blind first write has no read baseline. Preserve its pre-dispatch
+        // version so a peer change during disconnect cannot authorize replay.
+        if ((toolName === "write_file" || toolName === "delete_file") &&
+            !this.concurrency.getBaseline(mutationTarget) &&
+            (writePrecondition.expectedAbsent || writePrecondition.expectedSha256)) {
+          this.concurrency.recordWorkerVersion(mutationTarget, "read",
+            writePrecondition.expectedAbsent ? null : writePrecondition.expectedSha256);
+        }
+        this.concurrency.recordUncertainOutcome(mutationTarget, writePrecondition);
       } else {
         const classified = this.concurrency.classifyWriteFailure(toolName, mutationTarget, writePrecondition, errText);
         return {
@@ -2321,6 +2506,24 @@ export class RustCoreBridge {
     }
 
     return finalResult;
+  }
+
+  private recordReadVersions(tool: string, args: Record<string, unknown>, output: string): void {
+    const result = fileVersionReply(output);
+    if (tool === "batch_read") {
+      if (!Array.isArray(result?.files) || !Array.isArray(args.paths)) return;
+      const requested = new Set(args.paths);
+      for (const entry of result.files) {
+        if (entry?.success === true && typeof entry.path === "string" && requested.has(entry.path) && entry.path.trim()) {
+          this.concurrency.recordWorkerVersion(entry.path.trim(), "read", workerDigest(entry));
+        }
+      }
+    } else if (typeof args.path === "string" && result?.path === args.path && args.path.trim()) {
+      const key = args.path.trim();
+      if (tool === "read_file") this.concurrency.recordWorkerVersion(key, "read", workerDigest(result));
+      else if (result.exists === false) this.concurrency.recordWorkerVersion(key, "read", null);
+      else if (tool === "file_info" && result.exists === true) this.concurrency.recordWorkerVersion(key, "read", undefined);
+    }
   }
 
   public async listServices(): Promise<Array<{ name: string; pgid: number; command: string }>> {

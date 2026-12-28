@@ -8,11 +8,12 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import * as path from "node:path";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { getBuildIdentity } from "./build_identity.js";
-import { JobRunner, loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, RunnerBusyError, runnerAlive, submitRequest } from "./core/job_runner.js";
+import { JobRunner, loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, resumeOutcome, RunnerBusyError, runnerAlive, submitRequest } from "./core/job_runner.js";
 import { buildJobStatus } from "./core/job_receipt.js";
 import { buildJobSubmission, promptSpec } from "./core/job_submission.js";
 import { EVENT_LOG_LIMIT, runJobWorker } from "./core/job_worker.js";
@@ -58,7 +59,7 @@ export function requireRunner(paths: RunnerPaths): void {
 
 /** The job's budgets from the command line; unset flags take the unattended defaults. The command line's floor for both deadlines is one minute. */
 export function budgetsFrom(options: Record<string, unknown>): JobBudgets {
-  const number = (flag: string, key: keyof JobBudgets, min: number): number => {
+  const number = (flag: string, key: keyof JobBudgets, min: number): number | undefined => {
     const raw = options[key];
     if (raw === undefined) return DEFAULT_JOB_BUDGETS[key];
     const value = Number(raw);
@@ -134,6 +135,7 @@ const EXIT_OF: Record<string, number> = { COMPLETE: 0, CANCELLED: 130 };
 async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
   let offset = 0;
   let pending = "";
+  const decoder = new StringDecoder("utf8");
   const drain = () => {
     let fd: number;
     try {
@@ -149,7 +151,7 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
       const end = Math.min(stat.size, EVENT_LOG_LIMIT + 4096);
       for (let count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0; count > 0; count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0) {
         offset += count;
-        pending += buffer.subarray(0, count).toString("utf8");
+        pending += decoder.write(buffer.subarray(0, count));
       }
     } finally {
       fs.closeSync(fd);
@@ -169,7 +171,16 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
     const job = readJob(paths, id);
     drain();
     if (!job) throw new Error(`Job ${id} disappeared.`);
-    if (isTerminal(job.state)) return job;
+    if (isTerminal(job.state)) {
+      pending += decoder.end();
+      if (pending) {
+        try {
+          const event = JSON.parse(pending);
+          console.log(pc.dim(`${safeTerminal(String(event.type ?? "?"))}${event.message ? ` ${safeTerminal(String(event.message))}` : ""}`));
+        } catch { /* incomplete final line */ }
+      }
+      return job;
+    }
     await sleep(250);
   }
 }
@@ -260,7 +271,7 @@ function ensurePrivateUnitDirectory(configHome: string): string {
 
 function printJob(job: JobRecord): void {
   console.log(pc.bold(`Job ${safeTerminal(job.id)}: ${job.state}`) + pc.dim(`  (${job.policy}, unattended, operation ${safeTerminal(job.operationId)})`));
-  console.log(pc.dim(`  workspace ${safeTerminal(job.workspace)} at ${job.baseCommit.slice(0, 12)}; deadline ${job.deadlineAt}; attempts ${job.attempts.length}, crash resumes ${job.autoResumes}/${job.maxAutoResumes}`));
+  console.log(pc.dim(`  workspace ${safeTerminal(job.workspace)} at ${job.baseCommit.slice(0, 12)}; deadline ${job.deadlineAt ?? "unlimited"}; attempts ${job.attempts.length}, crash resumes ${job.autoResumes}/${job.maxAutoResumes}`));
 }
 
 export function registerBackgroundCommands(program: Command): void {
@@ -392,11 +403,11 @@ export function registerBackgroundCommands(program: Command): void {
     .option("--allow-worktree-write", "Let the job write files inside its own worktree (default: read-only)")
     .option("--verifier <command>", "Your verifier command: it gates every completion")
     .option("--deliverable-file <path>", "Workspace-relative file the job must deliver (repeatable)", (value: string, all: string[] = []) => [...all, value])
-    .option("--max-total-steps <n>", `Steps for the whole job (default ${DEFAULT_JOB_BUDGETS.maxTotalSteps})`)
-    .option("--max-tool-invocations <n>", `Tool calls for the whole job (default ${DEFAULT_JOB_BUDGETS.maxToolInvocations})`)
-    .option("--max-inference-submissions <n>", `Model requests for the whole job (default ${DEFAULT_JOB_BUDGETS.maxInferenceSubmissions})`)
-    .option("--max-turn-minutes <n>", `Minutes for one attempt's turn (default ${DEFAULT_JOB_BUDGETS.maxTurnMinutes})`)
-    .option("--timeout-minutes <n>", `Minutes until the job is stopped as TIMED_OUT (default ${DEFAULT_JOB_BUDGETS.timeoutMinutes})`)
+    .option("--max-total-steps <n>", `Steps for the whole job (default unlimited)`)
+    .option("--max-tool-invocations <n>", `Tool calls for the whole job (default unlimited)`)
+    .option("--max-inference-submissions <n>", `Model requests for the whole job (default unlimited)`)
+    .option("--max-turn-minutes <n>", `Minutes for one attempt's turn (default unlimited)`)
+    .option("--timeout-minutes <n>", `Minutes until the job is stopped as TIMED_OUT (default unlimited)`)
     .option("-e, --endpoint <url>", "Endpoint (default: your configured endpoint)")
     .option("-m, --model <name>", "Model")
     .option("--provider <id>", "Cloud provider (openrouter, openai, anthropic, compatible)")
@@ -476,13 +487,9 @@ export function registerBackgroundCommands(program: Command): void {
       if (record.state !== "BLOCKED") throw new BackgroundUsageError(`Job ${id} is ${record.state}; only a BLOCKED job can be resumed.`);
       requireRunner(paths);
       const requestId = submitRequest(paths, { kind: "resume", jobId: id });
-      const accepted = await waitFor(() => {
-        const current = readJob(paths, id);
-        if (current && current.state !== "BLOCKED") return current;
-        return requestRefusal(paths, requestId);
-      }, ACK_WAIT_MS);
-      if (typeof accepted === "string") throw new BackgroundUsageError(`The runner refused the resume: ${accepted}`);
-      if (!accepted) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} remains available for inspection.`);
+      const outcome = await waitFor(() => resumeOutcome(paths, requestId, id), ACK_WAIT_MS);
+      if (outcome && "refused" in outcome) throw new BackgroundUsageError(`The runner refused the resume: ${outcome.refused}\nJob ${id} is unchanged. Once the cause is fixed, run \`nexus job resume ${id}\` again; \`nexus job status ${id}\` shows the job.`);
+      if (!outcome) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} is still in the runner inbox. Check that \`nexus runner serve\` is running and look at its log, then \`nexus job status ${id}\` before retrying.`);
       console.log(`Job ${id} queued to resume.`);
     }));
 

@@ -94,6 +94,32 @@ test("syntax_ast parses TypeScript, JavaScript and Python with the built-in pars
   }
 });
 
+// Node 26 dropped the transform mode: the parser must not depend on it, and an invalid file must fail because of its
+// syntax, never because the parser itself could not run.
+test("syntax_ast judges TypeScript by its syntax, including constructs that type stripping cannot erase", { skip: !HAS_TS_PARSER }, async () => {
+  const valid: Record<string, string> = {
+    "enum.ts": "enum Mode { A, B }\nexport const m: Mode = Mode.A;\n",
+    "namespace.ts": "namespace N { export const v = 1; }\n",
+    "parameter_property.ts": "class P { constructor(private x: number) {} }\n",
+    "import_equals.cts": "import fs = require('node:fs');\n",
+  };
+  const invalid: Record<string, string> = {
+    "after_enum.ts": "enum Mode { A }\nconst = ;\n",
+    "before_enum.ts": "const = ;\nenum Mode { A }\n",
+    "inside_enum.ts": "enum Mode { A = , }\n",
+  };
+  const root = workspace({ ...valid, ...invalid });
+  try {
+    const pass = await ev.evaluateSyntaxAst({ root, files: Object.keys(valid) });
+    assert.equal(pass.passed, true, JSON.stringify(pass.details));
+    const fail = await ev.evaluateSyntaxAst({ root, files: Object.keys(invalid) });
+    assert.deepEqual(fail.details.failures.map((f: any) => f.file).sort(), Object.keys(invalid).sort());
+    for (const failure of fail.details.failures) assert.match(failure.error, /^ERR_INVALID_TYPESCRIPT_SYNTAX: \S.*[a-z]/, failure.file);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("syntax_ast fails closed on unsafe paths, escaping symlinks, unsupported files and languages without a parser", async () => {
   const outside = workspace({ "secret.ts": "export {};\n" });
   const root = workspace({ "a.rs": "fn main() {}\n", "b.tsx": "export const C = () => <div/>;\n", "c.txt": "x\n" });

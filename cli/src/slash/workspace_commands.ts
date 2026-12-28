@@ -1,3 +1,5 @@
+import { addHunkFeedback, previewHunkRejection, applyHunkEdit, withdrawHunkRejection } from "../core/hunk_feedback.js";
+import { createHash } from "node:crypto";
 import { knowledgeSuggestionAudit } from "../knowledge_suggestions.js";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -15,6 +17,7 @@ import { providerCompleter } from "../worktrunk/provider.js";
 import { assessContextMaturity, buildContextInventory, compareWorkspaceState, inventorySourcesFromMessagesBounded, isContextInventorySnapshot, renderContextInventoryText, renderContextMaturityText, type BoundedContextSourceItems, type ContextSourceItemInput, type ContextSourceStatus, type ContextSourceOutcome } from "../core/context_inventory.js";
 import { formatContextEvidenceMap } from "../core/context_discovery.js";
 import { NOT_A_REPO, SlashContext, SlashHandler, SlashOutcome, errorText, reply } from "./catalog.js";
+import { parsePruneKeepArgs } from "../checkpoint.js";
 import { MAX_PASTE, MAX_SLASH_OUTPUT } from "../protocol.js";
 import { formatSessionDiffText, type DiffReviewScope } from "../core/session_diff.js";
 import {
@@ -89,7 +92,7 @@ function parseDiffScope(token: string | undefined): DiffReviewScope | undefined 
   return undefined;
 }
 
-function diff(ctx: SlashContext): SlashOutcome {
+async function diff(ctx: SlashContext): Promise<SlashOutcome> {
   const cwd = workspace(ctx);
   const rawArgs = ctx.args.trim();
 
@@ -116,6 +119,42 @@ function diff(ctx: SlashContext): SlashOutcome {
   const headMatch = rawArgs.match(/^(\S+)(?:\s+([\s\S]*))?$/);
   const head = headMatch?.[1]?.toLowerCase();
   const afterHead = headMatch?.[2] ?? "";
+
+  if (head === "hunk") {
+    const match = /^(comment|reject|withdraw|preview|apply|undo)\s+([a-f0-9-]{32,64})(?:\s+([\s\S]*))?$/.exec(afterHead);
+    if (!match) return reply("diff", "Usage: /diff hunk <comment|reject|withdraw|preview|apply|undo> <id> [comment]", false);
+    const [, intent, id, message = ""] = match;
+    try {
+      if (intent === "comment" || intent === "reject") {
+        if (ctx.host.isBusy?.()) throw new Error("Hunk review is unavailable while a turn is active");
+        const result = addHunkFeedback(cwd, tracker, id, intent, message);
+        return reply("diff", JSON.stringify(result));
+      }
+      if (intent === "withdraw") {
+        if (ctx.host.isBusy?.()) throw new Error("Hunk review is unavailable while a turn is active");
+        return reply("diff", JSON.stringify(withdrawHunkRejection(cwd, tracker, id, message)));
+      }
+      if (intent === "preview") return reply("diff", JSON.stringify(previewHunkRejection(cwd, tracker, id)));
+      if (ctx.host.isBusy?.()) throw new Error("Hunk edits are unavailable while a turn is active");
+      if (agent.getApprovalMode() === "read-only" || ctx.host.app.getConfig().readOnly) throw new Error("Read-only session");
+      const approved = await ctx.host.requestApproval?.("edit_file", { detail: `Confirm hunk ${intent} ${id}` }, ctx.signal);
+      if (!approved || ctx.signal.aborted) throw new Error("Hunk edit was not approved");
+      await applyHunkEdit(cwd, tracker, id, intent === "undo", async (rel, before, after) => {
+        const protection = agent.getSecurityManager().isPathProtected(path.resolve(cwd, rel));
+        if (protection.protected) throw new Error(protection.reason || "Protected path");
+        const expected_sha256 = createHash("sha256").update(before).digest("hex");
+        const approval = { operator: true, approved: { path: rel } };
+        // edit_file converts new text to a CRLF file's line endings; apply and undo need exactly the approved bytes.
+        const result = before && !before.includes("\r\n")
+          ? await agent.getBridge().executeTool("edit_file", { path: rel, old_content: before, new_content: after, expected_sha256 }, approval)
+          : await agent.getBridge().executeTool("write_file", { path: rel, content: after, overwrite: true, expected_sha256 }, approval);
+        return result.success;
+      }, () => agent.noteHunkMutation());
+      return reply("diff", JSON.stringify({ ok: true, reverify: true }));
+    } catch (err) {
+      return reply("diff", JSON.stringify({ ok: false, error: errorText(err) }), false);
+    }
+  }
 
   // `/diff review <path> [done|todo|clear]` — durable per-file reviewed toggle
   if (head === "review") {
@@ -281,22 +320,10 @@ function commit(ctx: SlashContext): SlashOutcome {
 
   // V132-12: Never silently stage/commit unowned user/external changes when committing Nexus session work.
   if (hasSessionEdits && !explicitAll) {
-    const snap = tracker.buildReviewSnapshot("session");
-    const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
-    if (conflicts.length > 0) {
-      return reply(
-        "commit",
-        `Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Review with /diff session, or run /commit --all <message> to commit everything intentionally.`,
-        false,
-      );
-    }
-    const ownedPaths = snap.files.map((f) => f.path);
-    if (ownedPaths.length > 0) {
-      const result = commitChanges(cwd, message, { paths: ownedPaths, rejectUnownedStaged: true });
-      return result.success
-        ? reply("commit", `Committed ${result.hash ?? ""} (${ownedPaths.length} session-owned file(s)): ${message}`)
-        : reply("commit", `Commit failed: ${result.error}`, false);
-    }
+    const result = commitChanges(cwd, message, { sessionTracker: tracker });
+    return result.success
+      ? reply("commit", `Committed ${result.hash ?? ""} (${result.committedPaths?.length} session-owned file(s)): ${message}`)
+      : reply("commit", `Commit failed: ${result.error}`, false);
   }
 
   const result = commitChanges(cwd, message);
@@ -316,8 +343,10 @@ function checkpoint(ctx: SlashContext): SlashOutcome {
       : reply("checkpoint", `No changes between ${id} and ${base ?? "the working tree"}.`);
   }
   if (sub?.toLowerCase() === "prune") {
-    const keep = Number.parseInt(rest[0] ?? "20", 10);
-    return reply("checkpoint", manager.pruneCheckpoints(Number.isNaN(keep) ? 20 : keep).message);
+    const parsed = parsePruneKeepArgs(rest);
+    if (!parsed.ok) return reply("checkpoint", parsed.error, false);
+    const result = manager.pruneCheckpoints(parsed.keep);
+    return reply("checkpoint", result.message, result.failedIds.length === 0);
   }
   const created = manager.createCheckpoint(ctx.args.trim() || undefined);
   return reply("checkpoint", `Checkpoint saved: ${created.name} (${created.id})`);
@@ -351,12 +380,16 @@ async function worktree(ctx: SlashContext): Promise<SlashOutcome> {
     if (moveTo) ctx.host.setWorkspace(moveTo);
     return reply("worktree", moveTo ? `${result.output}\nWorkspace changed to ${moveTo}` : result.output, result.success);
   }
-  if (sub === "merge" || sub === "discard") {
-    if (!active) return reply("worktree", `No active speculative worktree to ${sub}.`, false);
-    if (sub === "merge") {
-      const result = agent.mergeActiveWorktree();
+  const advance = sub.split(/\s+/).join(" ") === "merge --advance";
+  if (sub === "merge" || advance || sub === "discard") {
+    if (!active) return reply("worktree", `No active speculative worktree to ${advance ? "merge" : sub}.`, false);
+    if (sub === "merge" || advance) {
+      // Typed by the operator only: the decision to merge onto a moved or unrecorded destination.
+      const result = advance ? agent.mergeActiveWorktree(undefined, undefined, { allowDestinationAdvance: true }) : agent.mergeActiveWorktree();
       return result.success
-        ? reply("worktree", `Merged ${result.commitsMerged} speculative commit(s) from ${result.branch}.`)
+        ? reply("worktree", result.commitsMerged === 0 && !result.cleanup
+          ? `Already merged: finished removing the worktree for ${result.branch}.`
+          : `Merged ${result.commitsMerged} speculative commit(s) from ${result.branch}.${result.cleanup && result.error ? ` ${result.error}` : ""}`)
         : reply("worktree", `Merge failed: ${result.error}`, false);
     }
     const result = agent.discardActiveWorktree();
@@ -386,7 +419,10 @@ function audit(ctx: SlashContext): SlashOutcome {
       }
     });
   const rows = records.map((r) => {
-    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${r.success ? "PASS" : "FAIL"}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms`;
+    const verdict = r.status === "DENIED" ? "DENIED" : r.success ? "PASS" : "FAIL";
+    const target = typeof r.targetPath === "string" && r.targetPath ? `  ${r.targetPath}` : "";
+    const reason = typeof r.denialReason === "string" && r.denialReason ? ` (${r.denialReason})` : "";
+    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${verdict}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms${target}${reason}`;
     return r.error ? `${row}\n    error: ${r.error}` : row;
   });
   return reply("audit", rows.join("\n") || "No audit records yet.");
@@ -837,6 +873,7 @@ async function context({ host, args, signal }: SlashContext): Promise<SlashOutco
     maxItems,
     contextLimit,
     contextLimitSource: caps?.contextSource ?? (config.contextLimit ? "operator" : "client_default_or_unknown"),
+    settledTurns: agent.getSettledTurns(),
     ...(last ? { lastRequestTokens: last.promptTokens, lastRequestTokenSource: last.source } : {}),
   });
   snapshot.metrics.assemblyDurationMs = Math.round((performance.now() - assemblyStarted) * 100) / 100;

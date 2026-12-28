@@ -78,6 +78,8 @@ Use lowercase CLI subcommands and aliases, including `merge` and `rm`. The inter
 
 When verification is missing, the CLI requires both stdin and stderr to be terminals for a waiver. Check the displayed branch, commit and target, then type exactly `waive`. Redirected input, EOF or any other answer stops the merge. A matching receipt takes precedence and skips the prompt. For unattended merges, record a passing verification through a Nexus session in the worktree. Plain Git outside Nexus records no Nexus waiver.
 
+A merge stops before backup when a staged path differs from both HEAD and the proposed working tree. Commit that staged version separately or reconcile the two versions first. A verification waiver does not override this check. Rebase replays apparent cherry-picks so that whitespace differences can produce a conflict. If the target already contains the exact change, Git can drop the empty commit.
+
 A terminal check cannot establish who typed the answer. A harness with a pseudo-terminal can supply input, and a process with the operator's rights can create a terminal.
 
 `merge [target]` (default: the default branch) commits uncommitted changes with a deterministic message (or `-m`), squashes
@@ -85,6 +87,11 @@ the branch to one commit (`--no-squash` keeps them), rebases onto the target (`-
 target (never a merge commit) and removes the worktree and branch (`--no-remove` keeps them). The target's worktree must be
 clean. The state being merged (HEAD, plus uncommitted work) needs a recorded passing verification: a Nexus session records one
 when its deliverable-bound verifier passes inside that worktree (the verifier must be the configured `--authoritative-verifier` or an independent one, never a discovered generic command), keyed by branch, head and tree and authenticated with an HMAC-SHA256 under `~/.config/nexus/receipt.key` (mode 0600; the sandbox does not mount `~/.config/nexus`). Receipts only resist sandboxed sessions: an unsandboxed process running as you can read that key, or create one, and sign its own receipt. A row with no mac, or a mac that does not match that key, does not authorise a merge, so a later edit or commit
+The receipt also names a composite proof, stored under the common Git directory in `nexus/proofs/` and covered by the
+signature. It lists the commit and tree, the rules in effect, every check with its exit code, output digest and whether
+all of its output was read, and each mandatory review with the candidate it read. `merge` reads it back and refuses with
+`proof_invalid` when it is missing, altered or incomplete. A pass whose output could not be read to the end earns no
+receipt. Receipts recorded before proofs existed name none and stay valid for their exact state.
 If recording or merge reports that the key is invalid or unavailable, inspect it with `stat -c '%a %n' ~/.config/nexus/receipt.key` (Linux) or `stat -f '%Lp %N' ~/.config/nexus/receipt.key` (macOS). A valid existing key is mode `600`; preserve its contents and repair only permissions with `chmod 600 ~/.config/nexus/receipt.key`, then rerun the configured verifier. If the key contents are malformed, do not replace it silently: stop and preserve the existing key for operator recovery. No receipt is issued while the key remains invalid. Without a valid receipt, merge refuses unless you pass `--no-verify-receipt --reason "why"`; the waiver (branch, head,
 reason) is recorded in the registry. A session that starts in a worktree that already holds uncommitted work (or one that cannot be certified, such as one with a nested repository or a missing or replaced `.git`; judged where the session starts, so its own later verified work does not count) verifies as usual, but its baseline came from files the agent may have rewritten, so no receipt is issued and that merge needs the waiver. `--ai-message` asks your configured model (`nexus worktree merge` takes the endpoint from your operator settings, never from a `.env` inside the worktree; a session's `/worktree merge` uses the settings the session started with) for the commit message instead: it receives the diffstat and a diff of what will be
 committed, capped at 20,000 characters and redacted, labelled as untrusted data; the reply is validated (at most 100
@@ -98,8 +105,10 @@ command and leaves the rebase open in the worktree. Ignored leftovers (build cac
 a successful merge, but never while tracked, staged, untracked or submodule changes remain: then the worktree is kept
 and the command says so. When `merge` removes the worktree an interactive session (`/worktree merge ^` in the REPL or the TUI) is standing in, the session moves to the worktree of the branch it was merged into and its checkpoints and session saves keep working.
 
+Patch-ID matches alone cannot authorize removal. Git ignores whitespace in those comparisons, including indentation and spaces inside strings. Automatic branch deletion verifies both the checked branch and the integration target in one Git transaction. If the target moves after checkout removal, inspect the retained branch before retrying.
+
 `prune` removes worktrees whose HEAD is already integrated into the default branch (same commit, ancestor, empty diff,
-same tree or patch-id equivalent), that have no changes or untracked files, and that were last touched longer ago than
+or identical tree), that have no changes or untracked files, and that were last touched longer ago than
 `--min-age` (default `1d`). It never touches the main checkout, the worktree you are in, locked worktrees or speculative
 task worktrees; worktrees holding ignored files are kept unless `--discard-ignored`; `--limit` bounds one run (default 100). `--discard-ignored` removes ignored files only: tracked, staged and untracked changes are checked again under the removal lock, so an edit made while prune waited keeps the worktree. Worktrees whose directory was deleted by hand are judged too: a detached one is cleared only if its HEAD is integrated and old enough (its administrative HEAD may be the only reference to its commits), a branch one always (the branch stays), and only the selected entries are cleared, never every stale one at once.
 

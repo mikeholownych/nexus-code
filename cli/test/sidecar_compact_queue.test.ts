@@ -10,7 +10,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { DEFAULT_CONTINUATION } from "../src/types.js";
 import { startGateway, makeRepo, makeHome, waitForEvent, Reply } from "./helpers/fixtures.js";
 
-async function rig(script: (n: number) => Reply, fn: (r: { events: any[]; send: (m: Record<string, unknown>) => Promise<void>; app: ApplicationCore; gw: Awaited<ReturnType<typeof startGateway>> }) => Promise<void>) {
+async function rig(script: (n: number) => Reply, fn: (r: { events: any[]; send: (m: Record<string, unknown>) => Promise<void>; app: ApplicationCore; server: SidecarServer; gw: Awaited<ReturnType<typeof startGateway>> }) => Promise<void>) {
   const gw = await startGateway(script);
   const repo = makeRepo();
   const home = makeHome();
@@ -21,7 +21,7 @@ async function rig(script: (n: number) => Reply, fn: (r: { events: any[]; send: 
   const server = new SidecarServer({ app, mode: "auto", write: (line) => events.push(JSON.parse(line)) });
   server.start();
   try {
-    await fn({ events, send: (msg) => server.handleLine(JSON.stringify({ v: 1, ...msg })), app, gw });
+    await fn({ events, send: (msg) => server.handleLine(JSON.stringify({ v: 1, ...msg })), app, server, gw });
   } finally {
     await server.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
     await server.handleLine(JSON.stringify({ v: 1, type: "shutdown" }));
@@ -82,4 +82,30 @@ describe("sidecar /compact during work", () => {
       assert.match(r.output, /Not compacted: the originals could not be archived .*EROFS/);
     });
   });
+});
+
+test("coalesced compactions settle every id when a group throws or shutdown intervenes", async () => {
+  for (const failure of ["normal", "llm", "shutdown"]) {
+    await rig(() => ({ kind: "text", content: "unused" }), async ({ server, app, events, send }) => {
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      (server as any).runJob("held", undefined, async () => gate);
+      const calls: boolean[] = [];
+      app.getAgent().compactNow = async (llm) => {
+        calls.push(!!llm);
+        if ((failure === "normal" && !llm) || (failure === "llm" && llm)) throw new Error("archive failed");
+        if (failure === "shutdown") void send({ type: "shutdown" });
+        return { ok: false, durable: false, message: "refused" };
+      };
+      for (const [id, args] of [["a", ""], ["b", ""], ["c", "--llm"]]) await send({ type: "slash", id, command: "compact", args });
+      release();
+      await server.idle();
+      for (const id of ["a", "b", "c"]) {
+        const results = events.filter(e => e.type === "slash.result" && e.id === id);
+        assert.equal(results.length, 1, id);
+        assert.equal(results[0].success, false);
+      }
+      assert.deepEqual(calls, failure === "shutdown" ? [false] : [false, true]);
+    });
+  }
 });

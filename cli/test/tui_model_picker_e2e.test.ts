@@ -1,7 +1,5 @@
 /**
- * Real-binary journey through the live TUI: /model opens the picker, ctrl+p connects Anthropic with a pasted key
- * (verified by the provider, never drawn on screen), the picker returns with Anthropic's models, enter switches the
- * session, and the next prompt is answered by Anthropic with its own key.
+ * Real-binary journey through the TUI using a loopback Anthropic mock and an isolated home.
  */
 
 import assert from "node:assert/strict";
@@ -70,8 +68,7 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
   let child: ChildProcess | undefined;
   let pty = "";
   const diag = () => `\n--- commands ---\n${read(commandsLog).replaceAll(KEY, "<key>")}\n--- events ---\n${read(eventsLog)}\n--- screen ---\n${stripCsi(pty).slice(-3000)}`;
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NEXUS_PROVIDER"]) delete env[k];
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, TERM: process.env.TERM, LANG: process.env.LANG };
   try {
     const cmd = `stty rows 40 cols 120; exec ${quote(TUI)} --live --sidecar ${quote(RECORDER)} --node ${quote(process.execPath)} -- -w ${quote(repo)} -e ${quote(gw.url)} -m m`;
     const proc = spawn("script", ["-qfec", cmd, "/dev/null"], {
@@ -79,6 +76,9 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
       env: {
         ...env,
         HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        XDG_CACHE_HOME: path.join(home, ".cache"),
+        NODE_OPTIONS: `--require=${path.join(here, "helpers/loopback_only.cjs")}`,
         NEXUS_DEBUG: "0",
         NEXUS_NO_BROWSER: "1",
         NEXUS_ANTHROPIC_BASE_URL: `${anth.url}/v1`,
@@ -105,7 +105,7 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
     const screenSince = (mark: number) => stripCsi(pty.slice(mark));
 
-    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch(() => {
+    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch((error) => {
       throw new Error(`the live TUI never became ready${diag()}`);
     });
     await sleep(300);
@@ -114,37 +114,38 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     let mark = pty.length;
     await send("/model");
     await send("\r");
-    await waitUntil(() => read(eventsLog).includes('"type":"models.catalog"'), 20_000).catch(() => { throw new Error(`no catalog${diag()}`); });
+    await waitUntil(() => read(eventsLog).includes('"type":"models.catalog"'), 20_000).catch((error) => { throw new Error(`no catalog${diag()}`, { cause: error }); });
     await sleep(400);
     assert.ok(screenSince(mark).includes("Select model"), diag());
     assert.ok(screenSince(mark).replace(/\s+/g, "").includes("ConnectAnthropic"), diag());
 
-    // 2. ctrl+p: the connect panel; the appliance setup row precedes OpenRouter, OpenAI, and Anthropic.
+    // 2. The connect panel starts with the current session, then appliance, OpenRouter and OpenAI.
     mark = pty.length;
     await send("\x10");
     assert.ok(screenSince(mark).includes("Connect a provider"), diag());
     await send("\x1b[B");
     await send("\x1b[B");
     await send("\x1b[B");
+    await send("\x1b[B");
     await send("\r");
     await send(`\x1b[200~${KEY}\x1b[201~`);
     await send("\r");
-    await waitUntil(() => events().some((e) => e.type === "provider.result"), 20_000).catch(() => { throw new Error(`no provider.result${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "provider.result"), 20_000).catch((error) => { throw new Error(`no provider.result${diag()}`, { cause: error }); });
     const result = events().find((e) => e.type === "provider.result");
     assert.equal(result.success, true, diag());
 
     // 3. The picker returns showing Anthropic's models; enter switches the session.
-    await waitUntil(() => events().filter((e) => e.type === "models.catalog").length >= 2, 20_000).catch(() => { throw new Error(`picker did not reopen${diag()}`); });
+    await waitUntil(() => events().filter((e) => e.type === "models.catalog").length >= 2, 20_000).catch((error) => { throw new Error(`picker did not reopen${diag()}`, { cause: error }); });
     await sleep(400);
     await send("\r");
-    await waitUntil(() => events().some((e) => e.type === "model.result"), 20_000).catch(() => { throw new Error(`no model.result${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "model.result"), 20_000).catch((error) => { throw new Error(`no model.result${diag()}`, { cause: error }); });
     assert.equal(events().find((e) => e.type === "model.result").success, true, diag());
-    await waitUntil(() => events().some((e) => e.type === "session.state" && e.model === "anthropic · claude-e2e"), 5_000).catch(() => { throw new Error(`session did not switch${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "session.state" && e.model === "anthropic · claude-e2e"), 5_000).catch((error) => { throw new Error(`session did not switch${diag()}`, { cause: error }); });
 
     // 4. The next prompt is answered by Anthropic with its own key.
     await send("hello");
     await send("\r");
-    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch(() => { throw new Error(`no turn.result${diag()}`); });
+    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch((error) => { throw new Error(`no turn.result${diag()}`, { cause: error }); });
     const messages = anth.seen.filter((s) => s.path.startsWith("/v1/messages"));
     assert.equal(messages.length, 1, diag());
     assert.equal(messages[0].key, KEY);

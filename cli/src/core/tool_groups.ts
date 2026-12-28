@@ -4,8 +4,12 @@
  * the operator's request mentions it, the model asks for it with enable_tools, or the model calls one of its tools
  * (hidden tools still execute: dispatch resolves tools from the registry, not from the offered list). Once offered, a
  * group stays for the conversation, so the provider's prompt cache is broken at most once per group.
+ *
+ * Connected MCP servers become groups too, one per server, but only when their definitions together would take more than
+ * MCP_DEFER_SHARE of the context window. Below that they are all offered.
  */
 
+import type { ToolDefinition } from "../types.js";
 import type { CanonicalCapability } from "./capabilities.js";
 
 export interface ToolGroup {
@@ -58,6 +62,56 @@ export function groupsTriggeredBy(text: string): string[] {
     .map(([name]) => name);
 }
 
+/** Share of the context window all MCP tool definitions may take before servers are offered on demand. */
+export const MCP_DEFER_SHARE = 0.1;
+
+/** The group of an MCP server's tools. A colon keeps it apart from the built-in group names. */
+export const mcpGroupName = (server: string): string => `mcp:${server}`;
+
+/** Whether these MCP definitions are too large to send with every request (about four characters to a token). */
+export function mcpToolsNeedGroups(definitions: readonly ToolDefinition[], contextLimit: number): boolean {
+  if (!definitions.length) return false;
+  return JSON.stringify(definitions).length / 4 > contextLimit * MCP_DEFER_SHARE;
+}
+
+/** MCP servers the operator's request names, as groups. */
+export function mcpGroupsTriggeredBy(text: string, servers: Iterable<string>): string[] {
+  const lower = text.toLowerCase();
+  return [...servers].filter((server) => {
+    const name = server.toLowerCase();
+    for (let at = lower.indexOf(name); name && at >= 0; at = lower.indexOf(name, at + 1)) {
+      const inWord = (index: number): boolean => /[\p{L}\p{N}_]/u.test(lower[index] ?? "");
+      if (!inWord(at - 1) && !inWord(at + name.length)) return true;
+    }
+    return false;
+  }).map(mcpGroupName);
+}
+
+/**
+ * The enable_tools definition offered to the model. `mcp`: each MCP group not offered yet, with its tools' own names; the
+ * names are what lets the model see that a hidden tool fits the task.
+ */
+export function enableToolsDefinition(mcp: ReadonlyMap<string, readonly string[]> = new Map()): ToolDefinition {
+  const groups = [
+    ...Object.entries(TOOL_GROUPS).map(([name, g]) => `${name} — ${g.summary}`),
+    ...[...mcp].map(([name, tools]) => `${name} — MCP server tools: ${tools.join(", ")}`),
+  ];
+  return {
+    type: "function",
+    function: {
+      name: "enable_tools",
+      description: `Make more tools available from your next step. Groups: ${groups.join("; ")}.`,
+      parameters: {
+        type: "object",
+        properties: {
+          groups: { type: "array", items: { type: "string", enum: [...Object.keys(TOOL_GROUPS), ...mcp.keys()] }, description: "Groups to enable" },
+        },
+        required: ["groups"],
+      },
+    },
+  };
+}
+
 export const ENABLE_TOOLS_CAPABILITY: CanonicalCapability = {
   id: "orchestrate_enable_tools",
   modelToolName: "enable_tools",
@@ -66,21 +120,16 @@ export const ENABLE_TOOLS_CAPABILITY: CanonicalCapability = {
   effect: "internal",
   sideEffectContract: "Offer more tools to the model for the rest of the conversation (no workspace change)",
   backend: "ts_native",
+  // What a call is validated against. It lists no group names: MCP groups come and go with their servers, and the
+  // handler refuses an unknown name with the ones that exist.
   toolDefinition: {
     type: "function",
     function: {
       name: "enable_tools",
-      description:
-        "Make more tools available from your next step. Groups: " +
-        Object.entries(TOOL_GROUPS)
-          .map(([name, g]) => `${name} — ${g.summary}`)
-          .join("; ") +
-        ".",
+      description: "Make more tools available from your next step.",
       parameters: {
         type: "object",
-        properties: {
-          groups: { type: "array", items: { type: "string", enum: Object.keys(TOOL_GROUPS) }, description: "Groups to enable" },
-        },
+        properties: { groups: { type: "array", items: { type: "string" }, description: "Groups to enable" } },
         required: ["groups"],
       },
     },

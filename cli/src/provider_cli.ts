@@ -6,6 +6,7 @@ import type { Command } from "commander";
 import { randomUUID } from "node:crypto";
 import pc from "picocolors";
 import { InferenceError, LocalLlmClient, operatorSetting } from "./client.js";
+import { connectionOf } from "./model_catalog.js";
 import { buildConfig } from "./config.js";
 import { baseUrlSetting, allProviders, disclosureClass, providerDefinition, providerIds, providerSource } from "./providers.js";
 import { snapshotCacheDate, snapshotDate } from "./core/models_snapshot.js";
@@ -13,7 +14,10 @@ import type { ChatMessage, HarnessConfig, ToolDefinition } from "./types.js";
 import { UsageLedger } from "./usage.js";
 import { resolveCredential } from "./credentials.js";
 import { connectLocalEndpoint, connectWithKey, disconnect, startSignIn } from "./provider_connect.js";
+import { readSecret } from "./secret_prompt.js";
 import { formatDiagnosticForOutput } from "./ui.js";
+import { completeEndpointManifestHandshake, runAutoDiscoveryHandshake, explicitOverrideMessage } from "./provider/handshake.js";
+import { DEFAULT_GATEWAY_PROVIDER_ID, type TofuPromptContext } from "./provider/discovery.js";
 
 /** One line naming each role's selected destination and its disclosure class. */
 export function describeTarget(config: HarnessConfig): string {
@@ -251,23 +255,6 @@ export async function verifyProvider(
   return steps;
 }
 
-/** Reads a secret: piped stdin as-is, or typed at the terminal without echo. */
-async function readSecret(prompt: string): Promise<string> {
-  if (!process.stdin.isTTY) {
-    let data = "";
-    for await (const chunk of process.stdin) data += chunk;
-    return data.trim();
-  }
-  const readline = await import("node:readline");
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  let muted = false;
-  (rl as any)._writeToOutput = (text: string) => { if (!muted || text.includes("\n")) process.stdout.write(muted ? "\n" : text); };
-  return new Promise((resolve) => {
-    rl.question(prompt, (answer) => { rl.close(); resolve(answer.trim()); });
-    muted = true;
-  });
-}
-
 async function readText(prompt: string): Promise<string> {
   const readline = await import("node:readline/promises");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -286,12 +273,69 @@ export interface ProviderCliPrompts {
 export function registerProviderCommands(program: Command, prompts?: ProviderCliPrompts): void {
   const askText = prompts?.text ?? readText;
   const askSecret = prompts?.secret ?? readSecret;
+  const promptTofuCli = async (ctx: Pick<TofuPromptContext, "prompt">): Promise<boolean> => {
+    const answer = await askText(`${formatDiagnosticForOutput(ctx.prompt)} `);
+    return /^y(?:es)?$/i.test(answer.trim());
+  };
+
   program
     .command("connect")
-    .description("Connect a cloud provider or configure a local OpenAI-compatible endpoint")
-    .argument("<provider>", "local, openrouter, openai, anthropic, chatgpt, copilot, compatible")
+    .description("Connect a cloud provider or auto-discover / configure a local inference endpoint")
+    .argument("[provider]", "auto (default), local, homelab-ai-gateway, openrouter, openai, anthropic, chatgpt, copilot, compatible", "auto")
     .option("--method <id>", "api-key (default where offered), openrouter-oauth, chatgpt-oauth, copilot-device")
     .action(async (providerId: string, options: any) => {
+      if (providerId === "auto" || (providerId === DEFAULT_GATEWAY_PROVIDER_ID && !providerDefinition(providerId))) {
+        if (!prompts && !process.stdin.isTTY) {
+          console.error(pc.red("Provider auto-discovery setup requires an interactive terminal."));
+          process.exitCode = 2;
+          return;
+        }
+        const handshake = await runAutoDiscoveryHandshake({
+          ignoreSavedConfig: true,
+          persistPlainLocalhost: true,
+          callbacks: {
+            onPromptTrust: promptTofuCli,
+            onPromptUse: promptTofuCli,
+            onPromptApiKey: async (info) =>
+              askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
+          },
+        });
+        if (handshake.status === "configured") {
+          const origin = safeOriginOf(handshake.endpoint) ?? "local endpoint";
+          console.log(
+            pc.green(
+              `${formatDiagnosticForOutput(handshake.displayName)} connected (${origin} · ${safeModelId(handshake.model)}).`,
+            ),
+          );
+          process.exitCode = 0;
+          return;
+        }
+        if (handshake.status === "configured_localhost") {
+          const origin = safeOriginOf(handshake.local.endpoint) ?? "localhost";
+          const modelLabel = handshake.local.model ? ` · ${safeModelId(handshake.local.model)}` : "";
+          console.log(pc.green(`Discovered ${formatDiagnosticForOutput(handshake.local.displayName)} (${origin}${modelLabel}).`));
+          process.exitCode = 0;
+          return;
+        }
+        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "declined" || handshake.status === "not_saved" || handshake.status === "error") {
+          const msg = "message" in handshake ? handshake.message : `TLS certificate at ${handshake.hostPort} was not trusted.`;
+          console.error(pc.red(formatDiagnosticForOutput(msg)));
+          process.exitCode = 1;
+          return;
+        }
+        if (handshake.status === "explicit_override") {
+          console.error(pc.yellow(explicitOverrideMessage(handshake.source)));
+          process.exitCode = 1;
+          return;
+        }
+        console.log(
+          pc.yellow(
+            `No LAN (_nexus-llm._tcp.local.) or localhost (llama.cpp, Ollama) server responded. Connect a cloud provider with: nexus connect <${providerIds().join("|")}>`,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
       if (providerId === "local" || providerId === "appliance") {
         if (!prompts && !process.stdin.isTTY) {
           console.error(pc.red("Local endpoint setup requires an interactive terminal."));
@@ -308,8 +352,33 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
         }
         const endpointDisplay = safeOriginOf(base.endpoint) ?? "endpoint unavailable";
         const endpoint = await askText(`OpenAI-compatible endpoint URL [${endpointDisplay}]: `) || base.endpoint;
+        // Check /.well-known/nexus-provider.json first (including TOFU TLS pinning for LAN/local HTTPS gateways).
+        const manifestHandshake = await completeEndpointManifestHandshake(endpoint, {
+          callbacks: {
+            onPromptTrust: promptTofuCli,
+            onPromptUse: promptTofuCli,
+            onPromptApiKey: async (info) =>
+              askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
+          },
+        });
+        if (manifestHandshake.status === "configured") {
+          const origin = safeOriginOf(manifestHandshake.endpoint) ?? "local endpoint";
+          console.log(
+            pc.green(
+              `${formatDiagnosticForOutput(manifestHandshake.displayName)} connected via provider manifest (${origin} · ${safeModelId(manifestHandshake.model)}).`,
+            ),
+          );
+          process.exitCode = 0;
+          return;
+        }
+        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing" || manifestHandshake.status === "declined" || manifestHandshake.status === "not_saved") {
+          const msg = "message" in manifestHandshake ? manifestHandshake.message : `TLS certificate at ${manifestHandshake.hostPort} was not trusted.`;
+          console.error(pc.red(formatDiagnosticForOutput(msg)));
+          process.exitCode = 1;
+          return;
+        }
         const key = await askSecret("Optional endpoint API key (press Enter for none): ");
-        const discovered = await connectLocalEndpoint(base, endpoint, undefined, key);
+        const discovered = await connectLocalEndpoint(base, endpoint, undefined, key, promptTofuCli);
         if (discovered.models.length === 0) {
           console.error(pc.red(formatDiagnosticForOutput(discovered.message)));
           process.exitCode = 1;
@@ -324,7 +393,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 2;
           return;
         }
-        const result = await connectLocalEndpoint(base, endpoint, model, key);
+        const result = await connectLocalEndpoint(base, endpoint, model, key, promptTofuCli);
         const resultMessage = formatDiagnosticForOutput(result.message);
         console.log(result.ok ? pc.green(resultMessage) : pc.red(resultMessage));
         process.exitCode = result.ok ? 0 : 1;
@@ -380,7 +449,8 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
         const baseUrl = configuredBase || def.baseUrl;
         const base = baseUrl ? safeOriginOf(baseUrl) ?? "(invalid endpoint)" : "(set --base-url or " + baseUrlSetting(def.id) + ")";
         const found = resolveCredential(def.id, def.credentialEnv);
-        const key = found ? pc.green(`connected via ${found.source}`) : pc.yellow(`not connected (${def.credentialEnv ? `$${def.credentialEnv} or ` : ""}nexus connect ${def.id})`);
+        const connection = connectionOf(def.id);
+        const key = connection.connected ? pc.green(`connected via ${connection.source ?? "configured endpoint"}`) : pc.yellow(`not connected (${def.credentialEnv ? `$${def.credentialEnv} or ` : ""}nexus connect ${def.id})`);
         console.log(`  ${pc.bold(def.id.padEnd(11))} ${def.protocol.padEnd(19)} ${base}${providerSource(def.id) === "providers.json" ? pc.dim("  · providers.json") : providerSource(def.id) === "catalog" ? pc.dim("  · catalog") : ""}`);
         console.log(`  ${"".padEnd(11)} ${key}${def.methods.some((m) => m.unofficial) ? pc.dim("  · unofficial sign-in") : ""}`);
       }

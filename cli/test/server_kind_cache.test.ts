@@ -219,7 +219,7 @@ test("request token counting sends X-Task-Class only to a verified gateway", asy
     }, async (endpoint) => {
       const client = new LocalLlmClient({ endpoint: `${endpoint}/v1`, model: "model-a", taskClass: "subagent" } as any);
       await client.discoverAdvertisement();
-      await client.countRequestTokens(msg, [], "req-count").catch(() => undefined);
+      await client.countRequestTokens(msg, [], "req-count");
     });
   }
   assert.deepEqual(seen, ["subagent", undefined]);

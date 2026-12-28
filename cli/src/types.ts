@@ -1,3 +1,5 @@
+import type { RulesConfig } from "./rules/config.js";
+import type { WorkflowStage } from "./rules/scope.js";
 import type { QualityChangeBinding } from "./core/operation.js";
 
 export interface FunctionCall {
@@ -24,6 +26,8 @@ export interface EvaluationToolReceipt {
 }
 
 export interface ChatMessage {
+  /** Harness-owned marker on the user message that began a settled turn. */
+  settledTurn?: true;
   role: "system" | "user" | "assistant" | "tool";
   content?: string | null | any[];
   tool_calls?: ToolCall[];
@@ -42,6 +46,23 @@ export interface ChatMessage {
    * sessions and never sent to a provider; text that merely looks like a note is the operator's.
    */
   harness?: "skill-note" | "note";
+  /**
+   * Internal provenance for the first system message: UTF-16 code-unit offsets (JavaScript string lengths/slices) of
+   * the generated memory Prefix span and the point where one belongs. Kept in saved conversations so resume edits only
+   * that generated section, never rules; never sent to a provider.
+   */
+  memoryPromptProvenance?: MemoryPromptProvenance;
+}
+
+export interface MemoryPromptProvenance {
+  /** SHA-256 of the exact system prompt string this provenance describes. */
+  promptDigest: string;
+  /** UTF-16 code-unit offset where the generated memory section starts (including its leading newline). */
+  memoryStart: number;
+  /** UTF-16 code-unit offset just after the generated memory section (after its trailing newline). */
+  memoryEnd: number;
+  /** UTF-16 code-unit offset where a generated memory section belongs when none is present. */
+  insertAt: number;
 }
 
 export interface ToolParameterProperty {
@@ -108,7 +129,11 @@ export interface HarnessConfig {
   readOnly?: boolean;        // Reject all mutating tool executions and commands
   readOnlyModeSelected?: boolean; // Read-only is mode-selected (not the explicit --read-only launch) and may be changed deliberately
   approvalMode?: "auto" | "review" | "read-only"; // Permission posture: auto, review, or read-only (DEC-01, independent of folder trust)
+  /** Operator approval-persistence settings (`[approval]` in nexus.toml; `retain_denied_diffs` defaults to true). */
+  approval?: { retainDeniedDiffs?: boolean };
   yes?: boolean;             // Run non-interactively without confirmation prompts (forces auto mode)
+  /** Explicit operator CLI opt-in. Never loaded from workspace configuration. */
+  dangerouslyBypassApprovalsAndSandbox?: boolean;
   fullAccess?: boolean;      // Broad full-access mode executing without confirmation prompts (AUTH-007, AUTH-008)
   taskClass?: string;        // Routing hint sent to the gateway as X-Task-Class (e.g. "review", "architecture")
   plannerTaskClass?: string; // Same, for the planner client
@@ -147,6 +172,8 @@ export interface HarnessConfig {
   coderModel?: string;       // Ultra-fast surgical implementation model (e.g. Qwen 2.5 Coder 32B @ 150 tok/s)
   coderEndpoint?: string;    // Dedicated endpoint for coder model
   coderApiKey?: string;      // API key for coder model
+  /** Operator-owned inference routes, resolved from [routing.roles] in nexus.toml. Keys never enter session events. */
+  roleRoutes?: Partial<Record<ModelRoutingRole, ModelRoute>>;
   tdd?: boolean;             // Enforce strict RED-GREEN-REFACTOR protocol
   role?: "researcher" | "architect" | "implementer" | "tester" | "reviewer"; // Specialized agent role
   provider?: string;         // Cloud provider id (see providers.ts); undefined = the appliance/endpoint path
@@ -160,11 +187,20 @@ export interface HarnessConfig {
   surface?: "repl" | "tui" | "headless" | string;
   reasoningEffort?: string;  // OpenAI Responses reasoning effort; enables owner-scoped reasoning replay
   anthropicThinkingBudget?: number; // Anthropic extended-thinking budget tokens; enables signed thinking replay
+  /** Effective Markdown rules settings (`[rules]` in operator/project nexus.toml plus explicit flags). */
+  rules?: RulesConfig;
+  /** Workflow stage that selects stage-scoped Markdown rules (`--stage`); undefined is ordinary development. */
+  rulesStage?: WorkflowStage;
+  /** Validated explicit `--rules-max-*` flags, retained so a workspace switch can reload project settings. */
+  rulesFlags?: { readonly maxBytes?: number; readonly maxTokens?: number };
+  /** A malformed or over-broad rules configuration; inspection stays available while affected execution is refused. */
+  rulesConfigError?: { readonly field: string; readonly source: string; readonly message: string };
   /** Operator-owned defaults for durable operation scheduling; the tool-dispatch ceiling is operator-only. */
   operationPolicy?: Partial<{
     maxWaitMs: number;
     unknownResumeBudget: number;
     maxRunsPerUnit: number;
+    maxAgentRuns: number;
     minWaitMs: number;
     maxTotalTokens: number;
     maxTotalActiveMs: number;
@@ -173,6 +209,41 @@ export interface HarnessConfig {
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;
+  /** Optional fast/lightweight model alias discovered from `/.well-known/nexus-provider.json` (`profiles.fast`). */
+  fastModel?: string;
+  /** Optional provider manifest URL (`/.well-known/nexus-provider.json`) for background capability refresh. */
+  manifestUrl?: string;
+  /** Optional explicit TOFU SHA-256 TLS leaf certificate fingerprint pin for the configured endpoint. */
+  tlsPinnedFingerprint256?: string;
+  /** Provider-advertised durability hints from `/.well-known/nexus-provider.json`. */
+  durabilityHints?: {
+    firstTokenTimeoutMs?: number;
+    streamIdleTimeoutMs?: number;
+    supportsIdempotencyKey?: boolean;
+  };
+  /** Provider-advertised context/output capacity from `/.well-known/nexus-provider.json`. */
+  manifestCapabilities?: {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    tokenize?: boolean;
+    /** The fast model's own limits; what it does not give is as for the default model. */
+    fast?: { model: string; contextWindow?: number; maxOutputTokens?: number };
+  };
+}
+
+export type ModelRoutingRole = "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review";
+
+/** A validated route to an operator-registered provider. apiKey is process-local and must never be serialized. */
+export interface ModelRoute {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  /** Non-secret identity of the endpoint/model binding, persisted with request evidence. */
+  revision?: string;
+  apiKey?: string;
+  credentialOrigin?: string;
+  /** Set up for the gateway's fast model, not by the operator: it follows the gateway's manifest. */
+  fromManifest?: true;
 }
 
 export interface ExecutionResult {
@@ -198,19 +269,19 @@ export interface ExecutionResult {
 /**
  * Bounds for automatically continued work. The total-step limit is cumulative across every invocation that continues
  * the same durable objective; the wall-clock limit bounds one active invocation. Progress detection remains a separate
- * early-stop mechanism, not a substitute for these hard ceilings.
+ * early-stop mechanism even when no ceilings are set.
  */
 export interface ContinuationBudget {
   /** Maximum steps for one objective across runs and resumes (STEP_BUDGET_EXHAUSTED). */
-  maxTotalSteps: number;
+  maxTotalSteps?: number;
   /** Maximum tool dispatches for one objective across turns and resumes. */
   maxToolInvocations?: number;
   /** Maximum inference requests for one objective across turns and resumes. */
   maxInferenceSubmissions?: number;
   /** Maximum cumulative execution time for one durable objective across turns and resumes. */
-  maxTaskMinutes: number;
+  maxTaskMinutes?: number;
   /** Maximum wall-clock minutes for one invocation (TIME_BUDGET_EXHAUSTED). */
-  maxTurnMinutes: number;
+  maxTurnMinutes?: number;
   /**
    * Consecutive steps without observed progress before the turn stops (STAGNATION_DETECTED). A repeated-state
    * threshold, not a task length: any progressing step resets it (core/execution_tracking.ts defines progress).
@@ -230,18 +301,15 @@ export interface ContinuationBudget {
 /** Hard upper bounds keep an operator override finite even when a config or direct API caller bypasses CLI parsing. */
 export const MAX_CONTINUATION_STEPS = 5_000;
 export const MAX_CONTINUATION_MINUTES = 4_320;
-export const DEFAULT_MAX_TOOL_INVOCATIONS = 1_000;
 export const MAX_TOOL_INVOCATIONS = 10_000;
-export const DEFAULT_MAX_INFERENCE_SUBMISSIONS = 1_000;
 export const MAX_INFERENCE_SUBMISSIONS = 10_000;
-export const DEFAULT_MAX_TASK_MINUTES = 4_320;
 
 export function assertValidContinuationBudget(budget: ContinuationBudget | undefined): void {
   if (!budget) return;
-  if (!Number.isSafeInteger(budget.maxTotalSteps) || budget.maxTotalSteps < 1 || budget.maxTotalSteps > MAX_CONTINUATION_STEPS) {
+  if (budget.maxTotalSteps !== undefined && (!Number.isSafeInteger(budget.maxTotalSteps) || budget.maxTotalSteps < 1 || budget.maxTotalSteps > MAX_CONTINUATION_STEPS)) {
     throw new Error(`Invalid continuation step budget: expected an integer from 1 to ${MAX_CONTINUATION_STEPS}.`);
   }
-  if (!Number.isFinite(budget.maxTurnMinutes) || budget.maxTurnMinutes < 1 / 60 || budget.maxTurnMinutes > MAX_CONTINUATION_MINUTES) {
+  if (budget.maxTurnMinutes !== undefined && (!Number.isFinite(budget.maxTurnMinutes) || budget.maxTurnMinutes < 1 / 60 || budget.maxTurnMinutes > MAX_CONTINUATION_MINUTES)) {
     throw new Error(`Invalid continuation time budget: expected a finite value from 1 second to ${MAX_CONTINUATION_MINUTES} minutes.`);
   }
   if (budget.maxToolInvocations !== undefined && (!Number.isSafeInteger(budget.maxToolInvocations) || budget.maxToolInvocations < 1 || budget.maxToolInvocations > MAX_TOOL_INVOCATIONS)) {
@@ -250,7 +318,7 @@ export function assertValidContinuationBudget(budget: ContinuationBudget | undef
   if (budget.maxInferenceSubmissions !== undefined && (!Number.isSafeInteger(budget.maxInferenceSubmissions) || budget.maxInferenceSubmissions < 1 || budget.maxInferenceSubmissions > MAX_INFERENCE_SUBMISSIONS)) {
     throw new Error(`Invalid inference submission budget: expected an integer from 1 to ${MAX_INFERENCE_SUBMISSIONS}.`);
   }
-  if (!Number.isSafeInteger(budget.maxTaskMinutes) || budget.maxTaskMinutes < 1 || budget.maxTaskMinutes > MAX_CONTINUATION_MINUTES) {
+  if (budget.maxTaskMinutes !== undefined && (!Number.isSafeInteger(budget.maxTaskMinutes) || budget.maxTaskMinutes < 1 || budget.maxTaskMinutes > MAX_CONTINUATION_MINUTES)) {
     throw new Error(`Invalid task time budget: expected an integer from 1 to ${MAX_CONTINUATION_MINUTES} minutes.`);
   }
 }
@@ -259,11 +327,6 @@ export function assertValidContinuationBudget(budget: ContinuationBudget | undef
 export const DEFAULT_CONVERGENCE_ATTEMPTS = 3;
 
 export const DEFAULT_CONTINUATION: ContinuationBudget = {
-  maxTotalSteps: 500,
-  maxToolInvocations: DEFAULT_MAX_TOOL_INVOCATIONS,
-  maxInferenceSubmissions: DEFAULT_MAX_INFERENCE_SUBMISSIONS,
-  maxTaskMinutes: DEFAULT_MAX_TASK_MINUTES,
-  maxTurnMinutes: 480,
   stagnationSteps: 12,
   maxRecoveries: 2,
   maxCompletionNudges: 2,

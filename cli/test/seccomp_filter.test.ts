@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawnSync as spawnCompiler } from "node:child_process";
 import { wrapSandboxedCommand } from "../src/sandbox.js";
 import { ValidationCommandManager } from "../src/core/validation_commands.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 function evaluateFilter(program: Buffer, arch: number, syscall: number, arg0 = 0): number {
   let accumulator = 0;
@@ -176,10 +177,9 @@ test("detached validation supervisor does not retain the parent's seccomp filter
   fs.mkdirSync(workspace);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const filterFds = () => fs.readdirSync("/proc/self/fd").flatMap((entry) => {
-    try {
-      const target = fs.readlinkSync(`/proc/self/fd/${entry}`);
+
+      const target = onlyCodes(["ENOENT"], () => fs.readlinkSync(`/proc/self/fd/${entry}`), "");
       return target.includes("nexus-seccomp-") ? [target] : [];
-    } catch { return []; }
   });
   const before = filterFds();
   const manager = new ValidationCommandManager({ baseDir: path.join(root, "validation") });

@@ -1,4 +1,4 @@
-/** Bounded loop lifecycle over the existing durable task store and convergence scheduler. */
+/** Progress-aware loop lifecycle over the existing durable task store and convergence scheduler. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -7,16 +7,15 @@ import { AgentWorkUnitExecutor, OperationLockedError, OperationStore, driveOpera
 import type { DurableOperationState, OperationEvent } from "./core/operation.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState } from "./core/state.js";
 import type { DurableLoopCondition, DurableLoopIteration, DurableLoopState, DurableLoopStatus } from "./core/state_schema.js";
+import { trustedGitArgs } from "./git.js";
 import { TeamOrchestrator } from "./team.js";
 import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig } from "./types.js";
 import { STALE_PAUSE_PREFIX } from "./core/driver_identity.js";
 
 export const LOOP_ID_PREFIX = "loop-";
-export const DEFAULT_LOOP_MAX_ITERATIONS = 3;
-export const DEFAULT_LOOP_MAX_DURATION_MS = 60 * 60 * 1000;
-const MAX_LOOP_ITERATIONS = 100;
-const MAX_LOOP_DURATION_MS = 24 * 60 * 60 * 1000;
+const MAX_LOOP_ITERATIONS = 5_000;
+const MAX_LOOP_DURATION_MS = 72 * 60 * 60 * 1000;
 const FINGERPRINT_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface LoopResult {
@@ -64,10 +63,11 @@ function sha256(value: string | Buffer): string {
 /** Fingerprints objective workspace changes without storing their contents in the loop receipt. */
 export function workspaceFingerprint(workspace: string): string | undefined {
   try {
-    const root = execFileSync("git", ["-C", workspace, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5_000 }).trim();
-    const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 5_000 }).trim();
-    const status = execFileSync("git", ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
-    const diff = execFileSync("git", ["-C", root, "diff", "--binary", "HEAD", "--"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
+    const pin = trustedGitArgs(workspace); // earlier iterations ran in this workspace
+    const root = execFileSync("git", [...pin, "-C", workspace, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5_000 }).trim();
+    const head = execFileSync("git", [...pin, "-C", root, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 5_000 }).trim();
+    const status = execFileSync("git", [...pin, "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
+    const diff = execFileSync("git", [...pin, "-C", root, "diff", "--binary", "HEAD", "--"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
     const digest = createHash("sha256").update(head).update(status).update(diff);
     const entries = status.toString("utf8").split("\0");
     for (const entry of entries) {
@@ -146,7 +146,7 @@ function iterationPrompt(state: DurableLoopState, number: number): string {
     : "Completion condition: the configured tester must run tests and the independent reviewer must accept the verified candidate.";
   return [
     `Original operator objective (immutable): ${state.originalObjective}`,
-    `Loop iteration ${number} of at most ${state.maxIterations}.`,
+    `Loop iteration ${number} / ${state.maxIterations ?? "unlimited"}.`,
     boundedEvidence,
     condition,
     "Make one bounded engineering attempt, preserve existing verification and authority rules, and leave evidence for the independent reviewer.",
@@ -194,7 +194,7 @@ export class LoopOrchestrator {
 
   constructor(private readonly config: HarnessConfig, private readonly options: LoopRunnerOptions = {}) {
     this.store = options.store ?? new OperationStore(config.workspace);
-    const executor = options.executor ?? new AgentWorkUnitExecutor({ baseConfig: { ...config, maxSteps: Math.min(config.maxSteps, 15) } });
+    const executor = options.executor ?? new AgentWorkUnitExecutor({ baseConfig: config });
     // ConvergenceScheduler currently returns a cancelled unit to RUNNABLE. Preserve unknown-effect semantics here
     // so a cancelled loop child cannot be retried in a tight scheduler cycle.
     this.executor = {
@@ -217,6 +217,7 @@ export class LoopOrchestrator {
       const task = this.store.manager.loadTaskState(id, this.config.workspace);
       if (!isLoopTask(task) || !task.loop) throw new Error(`'${id}' is not a loop`);
       mutate(task.loop, task);
+      task.loop.schemaVersion = 2;
       task.loop.updatedAt = timestamp(this.now);
       task.status = taskStatus(task.loop);
       this.store.manager.saveTaskState(task);
@@ -256,23 +257,23 @@ export class LoopOrchestrator {
   async start(objective: string, options: { condition?: DurableLoopCondition; maxIterations?: number; maxDurationMs?: number } = {}): Promise<LoopResult> {
     const text = objective.trim();
     if (!text || text.length > 24_000) throw new Error("loop objective must contain 1..24,000 characters");
-    const maxIterations = options.maxIterations ?? DEFAULT_LOOP_MAX_ITERATIONS;
-    const maxDurationMs = options.maxDurationMs ?? DEFAULT_LOOP_MAX_DURATION_MS;
-    if (!Number.isSafeInteger(maxIterations) || maxIterations < 1 || maxIterations > MAX_LOOP_ITERATIONS) throw new Error(`max iterations must be in 1..${MAX_LOOP_ITERATIONS}`);
-    if (!validDuration(maxDurationMs)) throw new Error(`max duration must be between 1 second and 24 hours`);
+    const maxIterations = options.maxIterations ?? this.config.continuation?.maxTotalSteps;
+    const maxDurationMs = options.maxDurationMs ?? this.config.operationPolicy?.maxTotalActiveMs;
+    if (maxIterations !== undefined && (!Number.isSafeInteger(maxIterations) || maxIterations < 1 || maxIterations > MAX_LOOP_ITERATIONS)) throw new Error(`max iterations must be in 1..${MAX_LOOP_ITERATIONS}`);
+    if (maxDurationMs !== undefined && !validDuration(maxDurationMs)) throw new Error(`max duration must be between 1 second and 72 hours`);
     const alreadyActive = this.list().filter((loop) => ["RUNNING", "PAUSE_REQUESTED", "STOP_REQUESTED", "PAUSED", "BLOCKED", "UNKNOWN_EFFECT"].includes(loop.status));
     if (alreadyActive.length) throw new Error(`a loop is already active in this workspace (${alreadyActive.map((loop) => loop.id).join(", ")})`);
     const id = `${LOOP_ID_PREFIX}${randomUUID()}`;
     const now = this.now();
     const state: DurableLoopState = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       id,
       originalObjective: text,
       ...(options.condition ? { condition: options.condition } : {}),
       maxIterations,
       maxDurationMs,
       startedAt: new Date(now).toISOString(),
-      deadlineAt: new Date(now + maxDurationMs).toISOString(),
+      deadlineAt: maxDurationMs === undefined ? undefined : new Date(now + maxDurationMs).toISOString(),
       updatedAt: new Date(now).toISOString(),
       status: "RUNNING",
       iterations: [],
@@ -340,6 +341,11 @@ export class LoopOrchestrator {
       }
     }
     const state = this.saveLoop(selected.id, (loop) => {
+      // Resume starts a fresh interval at the last durable remaining allowance.
+      if (loop.deadlineAt !== undefined && ["PAUSED", "BLOCKED", "RUNNING"].includes(loop.status)) {
+        const remaining = Math.max(0, Date.parse(loop.deadlineAt) - Date.parse(loop.updatedAt));
+        loop.deadlineAt = new Date(this.now() + remaining).toISOString();
+      }
       if (loop.status === "PAUSED" || loop.status === "BLOCKED") {
         loop.status = "RUNNING";
         delete loop.pauseRequestedAt;
@@ -383,11 +389,11 @@ export class LoopOrchestrator {
         if (!paused.currentOperationId) return { id, status: paused.status, state: paused };
       }
       const now = this.now();
-      if (!state.currentOperationId && now >= Date.parse(state.deadlineAt)) {
+      if (!state.currentOperationId && state.deadlineAt !== undefined && now >= Date.parse(state.deadlineAt)) {
         state = this.saveLoop(id, (loop) => { loop.status = "EXHAUSTED"; loop.reason = "Maximum loop duration reached; the budget limit is not a success condition."; });
         return { id, status: state.status, state };
       }
-      if (!state.currentOperationId && state.iterations.length >= state.maxIterations) {
+      if (!state.currentOperationId && state.maxIterations !== undefined && state.iterations.length >= state.maxIterations) {
         state = this.saveLoop(id, (loop) => { loop.status = "EXHAUSTED"; loop.reason = "Maximum iteration count reached; the budget limit is not a success condition."; });
         return { id, status: state.status, state };
       }
@@ -510,8 +516,15 @@ export class LoopOrchestrator {
         mergeUsage(loop, subtractUsage(usage, previouslyAccountedUsage));
         if (progress === "UNCHANGED" && !conditionSatisfied(this.config.workspace, operation, loop.condition)) loop.noProgressStreak++;
         else if (progress === "CHANGED") loop.noProgressStreak = 0;
-        const previous = loop.iterations[number - 2]?.verifier;
-        loop.repeatedFailureStreak = receipt && receipt.status !== "PASSED" && progress === "UNCHANGED" && previous?.status === receipt.status && previous.command === receipt.command
+        const prior = loop.iterations[number - 2];
+        const previous = prior?.verifier;
+        const repeatedUnknown = progress === "UNKNOWN" && prior?.progress === "UNKNOWN"
+          && prior.status === updatedIteration.status && prior.summary === updatedIteration.summary
+          && prior.reviewer?.verdict === reviewer?.verdict && previous?.status === receipt?.status;
+        const oscillating = progress === "CHANGED" && afterFingerprint !== undefined
+          && afterFingerprint === loop.iterations[number - 3]?.afterFingerprint
+          && previous?.status === receipt?.status;
+        loop.repeatedFailureStreak = receipt && receipt.status !== "PASSED" && progress !== "CHANGED" && previous?.status === receipt.status && previous.command === receipt.command
           ? loop.repeatedFailureStreak + 1
           : 0;
         if (terminalStatus === "UNKNOWN_EFFECT") {
@@ -521,7 +534,7 @@ export class LoopOrchestrator {
           loop.status = "BLOCKED";
           loop.reason = `Iteration ${number} is blocked in operation ${operationId}.`;
         } else if (operation.status !== "COMPLETE") {
-          if (this.now() >= Date.parse(loop.deadlineAt)) {
+          if (loop.deadlineAt !== undefined && this.now() >= Date.parse(loop.deadlineAt)) {
             loop.status = "EXHAUSTED";
             loop.reason = "Maximum loop duration elapsed while its child operation remained unsettled; it was not reported as success.";
           } else if (loop.stopRequestedAt) {
@@ -533,16 +546,18 @@ export class LoopOrchestrator {
           loop.status = "CANCELLED";
           loop.reason = "Stop request acknowledged after the current operation settled; its result did not complete the stopped loop.";
         } else if (conditionSatisfied(this.config.workspace, operation, loop.condition)) {
-          if (this.now() >= Date.parse(loop.deadlineAt)) {
+          if (loop.deadlineAt !== undefined && this.now() >= Date.parse(loop.deadlineAt)) {
             loop.status = "EXHAUSTED";
             loop.reason = "Maximum loop duration elapsed before completion could be accepted.";
           } else {
             loop.status = "COMPLETE";
             loop.reason = `The configured deterministic verifier and independent review passed on iteration ${number}.`;
           }
-        } else if (loop.noProgressStreak >= 2 || loop.repeatedFailureStreak >= 2) {
+        } else if (oscillating || repeatedUnknown || loop.noProgressStreak >= 2 || loop.repeatedFailureStreak >= 1) {
           loop.status = "BLOCKED";
-          loop.reason = `Loop stagnated after ${loop.noProgressStreak} unchanged iterations; repeated verifier failures require intervention.`;
+          loop.reason = oscillating ? "Loop returned to a previously rejected workspace fingerprint."
+            : repeatedUnknown ? "Loop repeated the same result without a measurable workspace change."
+            : `Loop stagnated after ${loop.noProgressStreak} unchanged iterations; repeated verifier failures require intervention.`;
         } else if (loop.pauseRequestedAt) {
           loop.status = "PAUSED";
         } else {

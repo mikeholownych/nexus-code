@@ -169,7 +169,7 @@ test("a job record round-trips, and the reader refuses what a hand edit could ad
   const job = record({ policy: "worktree-write", verifier: "npm test", deliverables: ["src/add.js"], provider: { endpoint: "http://127.0.0.1:1/v1", model: "m" }, origin: { kind: "schedule", scheduleId: "nightly-lint", dueAt: "2026-11-24T03:00:00.000Z" } });
   assert.equal(job.state, "QUEUED");
   assert.equal(job.unattended, true);
-  assert.equal(job.deadlineAt, "2026-11-24T12:00:00.000Z", "createdAt + timeoutMinutes");
+  assert.equal(job.deadlineAt, undefined, "jobs have no implicit deadline");
   assert.equal(job.operationId, `bg-${job.id.slice(4)}`);
   writeJob(paths, job);
   assert.deepEqual(readJob(paths, job.id), job);
@@ -182,7 +182,7 @@ test("a job record round-trips, and the reader refuses what a hand edit could ad
   };
   assert.equal(edit((r) => { r.approval = "auto"; }), "job record: unknown key 'approval'.");
   assert.equal(edit((r) => { r.alwaysApprove = true; }), "job record: unknown key 'alwaysApprove'.");
-  assert.equal(edit((r) => { r.version = 2; }), "job record: unsupported version 2 (this build reads version 1).");
+  assert.equal(edit((r) => { r.version = JOB_RECORD_VERSION + 1; }), `job record: unsupported version ${JOB_RECORD_VERSION + 1} (this build reads version ${JOB_RECORD_VERSION}).`);
   assert.equal(edit((r) => { delete r.version; }), "job record: 'version' is missing.");
   assert.equal(edit((r) => { r.format = "nexus-schedule"; }), "job record: format must be nexus-job.");
   assert.equal(edit((r) => { r.policy = "full-access"; }), "job record.policy must be one of read-only, worktree-write.");
@@ -234,10 +234,10 @@ test("the state machine: terminal states end, BLOCKED requeues only, and an unkn
   const terminal = JOB_STATES.filter(isTerminal);
   assert.deepEqual(terminal, ["COMPLETE", "BLOCKED", "FAILED", "CANCELLED", "TIMED_OUT"]);
   for (const from of terminal) for (const to of JOB_STATES) assert.equal(canTransition(from, to), from === "BLOCKED" && to === "QUEUED", `${from} -> ${to}`);
-  for (const [from, to] of [["QUEUED", "STARTING"], ["STARTING", "RUNNING"], ["RUNNING", "STARTING"], ["RUNNING", "STOPPING"], ["STOPPING", "CANCELLED"], ["RUNNING", "COMPLETE"], ["RUNNING", "BLOCKED"], ["RUNNING", "FAILED"], ["RUNNING", "TIMED_OUT"], ["QUEUED", "TIMED_OUT"]] as const) {
+  for (const [from, to] of [["QUEUED", "STARTING"], ["STARTING", "RUNNING"], ["RUNNING", "STARTING"], ["RUNNING", "STOPPING"], ["STOPPING", "CANCELLED"], ["STOPPING", "QUEUED"], ["RUNNING", "QUEUED"], ["RUNNING", "COMPLETE"], ["RUNNING", "BLOCKED"], ["RUNNING", "FAILED"], ["RUNNING", "TIMED_OUT"], ["QUEUED", "TIMED_OUT"]] as const) {
     assert.equal(canTransition(from, to), true, `${from} -> ${to}`);
   }
-  for (const [from, to] of [["QUEUED", "RUNNING"], ["QUEUED", "COMPLETE"], ["STOPPING", "RUNNING"], ["STOPPING", "QUEUED"], ["RUNNING", "QUEUED"]] as const) {
+  for (const [from, to] of [["QUEUED", "RUNNING"], ["QUEUED", "COMPLETE"], ["STOPPING", "RUNNING"]] as const) {
     assert.equal(canTransition(from, to), false, `${from} -> ${to}`);
   }
   const later = new Date(NOW.getTime() + 1000);
@@ -275,7 +275,7 @@ test("the checked-in job schema equals a fresh generation, its ledger records it
   for (const sample of [record(), full]) assert.deepEqual(validate(JSON.parse(JSON.stringify(sample)), schema, schema), []);
   assert.ok(validate({ ...record(), unattended: false }, schema, schema).length > 0);
   assert.ok(validate({ ...record(), policy: "full-access" }, schema, schema).length > 0);
-  assert.ok(validate({ ...record(), version: 2 }, schema, schema).length > 0);
+  assert.ok(validate({ ...record(), version: JOB_RECORD_VERSION + 1 }, schema, schema).length > 0);
 });
 
 test("the runner's other files: the checked-in schema, its ledger, and readers that refuse what they do not know", () => {
@@ -307,9 +307,9 @@ test("the runner's other files: the checked-in schema, its ledger, and readers t
     assert.deepEqual(validate(document, schema, schema), [], JSON.stringify(document));
     assert.deepEqual(parse(JSON.parse(JSON.stringify(document))), document);
     assert.match(refusal(() => parse({ ...(document as object), extra: 1 })), /unknown key 'extra'/);
-    assert.match(refusal(() => parse({ ...(document as object), version: 2 })), /unsupported version 2 \(this build reads version 1\)/);
+    assert.match(refusal(() => parse({ ...(document as object), version: 3 })), /unsupported version 3 \(this build reads version 2\)/);
     assert.match(refusal(() => parse({ ...(document as object), format: "nexus-job" })), /format must be /);
-    assert.ok(validate({ ...(document as object), version: 2 }, schema, schema).length > 0);
+    assert.ok(validate({ ...(document as object), version: 3 }, schema, schema).length > 0);
   }
   const start = documents[0][0] as any;
   assert.equal(refusal(() => parseRunnerRequest({ ...start, kind: "approve" })), "request.kind must be one of start, stop, resume.");
@@ -326,4 +326,17 @@ test("the runner's other files: the checked-in schema, its ledger, and readers t
     assert.equal(file(job.id), `/state/runner/jobs/${job.id}/${name}`);
     assert.match(refusal(() => file("../x")), /is not a job id/);
   }
+});
+
+
+test("records reject inconsistent outcomes, attempt numbering and excessive crash resumes", async () => {
+  const { assertJobRecordCapacity } = await import("../src/core/runner_store.js");
+  const j = record();
+  assert.doesNotThrow(() => assertJobRecordCapacity(j));
+  assert.throws(() => parseJobRecord({ ...j, state: "COMPLETE", outcome: { status: "BLOCKED", receipt: "receipt.json" } }), /inconsistent/);
+  assert.throws(() => parseJobRecord({ ...j, autoResumes: 4 }), /exceeds/);
+  const attempt = { n: 3, startedAt: NOW.toISOString(), pid: 12, startTicks: "1", bootId: "boot" };
+  assert.throws(() => parseJobRecord({ ...j, state: "STARTING", attempts: [attempt] }), /history/);
+  assert.throws(() => parseJobRecord({ ...j, outcome: { status: "BLOCKED", receipt: "receipt.json" } }), /inconsistent/);
+  assert.throws(() => assertJobRecordCapacity({ ...j, workspace: "/" + "雪".repeat(22000) }), /space/);
 });

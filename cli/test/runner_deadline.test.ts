@@ -74,3 +74,23 @@ test("a worker that ignores SIGTERM is killed after the grace, with the process 
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+
+test("repeated stop preserves the first deadline decision and grace", async () => {
+  const repo = makeRepo(), b = bench(repo);
+  let now = Date.now();
+  try {
+    const runner = b.runner({ now: () => new Date(now) });
+    runner.start();
+    const id = b.submit({ budgets: { ...DEFAULT_JOB_BUDGETS, timeoutMinutes: 1 } }, new Date(now));
+    runner.tick(); now += 60_000; runner.tick();
+    const stop = b.job(id).stop;
+    assert.equal(stop?.reason, "deadline");
+    const { submitRequest } = await import("../src/core/job_runner.js");
+    submitRequest(b.paths, { kind: "stop", jobId: id });
+    runner.tick();
+    assert.deepEqual(b.job(id).stop, stop);
+    await b.drive(runner, () => b.job(id).state === "TIMED_OUT");
+    assert.equal(readReceipt(b.paths, id)!.reason, "DEADLINE");
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

@@ -48,19 +48,29 @@ import { acceptanceCriteriaProblem, MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedA
 import { specialistInputsProblem } from "./specialist_profiles.js";
 import { qualityReviewerRoleName } from "./roles.js";
 import { parseBoundaryRules } from "./boundary_rules.js";
+import { validateRemoteExecutionRecords } from "./remote_execution_store.js";
 import { MAX_TOOL_INVOCATIONS } from "../types.js";
 import {
   MAX_INTEGRATION_CHECKS, matchingVerificationWaiver, operationVerificationDefinitionDigest, parseOperationVerificationChecks, verificationApprovalStateProblem,
 } from "./operation_verification.js";
 import {
-  DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
   MAX_OPERATION_ACTIVE_MS,
   MAX_OPERATION_INFERENCE_SUBMISSIONS,
 } from "./operation_budget_constants.js";
-export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
+export { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 25;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 27;
+/** Opt-in records require a newer reader. Ordinary local operations remain v27. */
+export const REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION = 28;
+
+/** The caps earlier versions applied by default and v26 no longer does. */
+const LEGACY_DEFAULT_POLICY_CAPS = {
+  maxWaitMs: 12 * 60 * 60_000,
+  maxRunsPerUnit: 25,
+  maxTotalActiveMs: 4_320 * 60_000,
+  maxInferenceCalls: 1_000,
+} as const;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -270,11 +280,19 @@ const DECISION_ACTION_KINDS = new Set([
 export const MAX_CONCURRENT_UNITS = 64;
 /** A record written by a build newer than this one. Never quarantined; never interpreted. */
 export class UnsupportedOperationSchemaError extends Error {
-  constructor(readonly recordVersion: unknown, readonly supportedVersion = CURRENT_OPERATION_SCHEMA_VERSION) {
+  constructor(readonly recordVersion: unknown, readonly supportedVersion = REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
     super(
       `operation record schema ${String(recordVersion)} is newer than this build supports (${supportedVersion}); upgrade Nexus to open it`,
     );
     this.name = "UnsupportedOperationSchemaError";
+  }
+}
+
+/** Schema 28 is recognized only with its mandatory remote-execution marker. */
+export function assertRecognizedRemoteSchema(record: { schemaVersion?: unknown; nxeRemoteExecutions?: unknown }): void {
+  if (record.schemaVersion === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION &&
+      !Object.hasOwn(record, "nxeRemoteExecutions")) {
+    throw new UnsupportedOperationSchemaError(record.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
   }
 }
 
@@ -299,6 +317,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
   }
   const record = raw as Partial<DurableOperationState> & { schemaVersion?: unknown };
   const version = record.schemaVersion;
+  assertRecognizedRemoteSchema(record);
   if (version === undefined) {
     // A very old record predates the field; it has the v1 shape.
     const migrated = { ...(record as object), schemaVersion: LEGACY_OPERATION_SCHEMA_VERSION };
@@ -307,20 +326,25 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
   if (typeof version !== "number" || !Number.isInteger(version) || version < 0) {
     throw new InvalidOperationStateError(`operation record has an invalid schemaVersion (${JSON.stringify(version)})`);
   }
-  if (version > CURRENT_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(version);
+  if (version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(version);
   if (version < LEGACY_OPERATION_SCHEMA_VERSION) {
     throw new InvalidOperationStateError(`operation record schema ${version} is not a version this build ever wrote`);
   }
-  const migrated = version === CURRENT_OPERATION_SCHEMA_VERSION
+  const migrated = version >= CURRENT_OPERATION_SCHEMA_VERSION
     ? (record as DurableOperationState)
     : ({ ...record, schemaVersion: CURRENT_OPERATION_SCHEMA_VERSION } as DurableOperationState);
   if (version < CURRENT_OPERATION_SCHEMA_VERSION) {
     const policy = (record as DurableOperationState).policy ?? ({} as OperationPolicy);
-    migrated.policy = { ...policy, maxTotalActiveMs: policy.maxTotalActiveMs ?? MAX_OPERATION_ACTIVE_MS };
-    migrated.policy.maxInferenceCalls ??= DEFAULT_OPERATION_INFERENCE_SUBMISSIONS;
+    migrated.policy = { ...policy };
+    // Before v26 these were applied as defaults, so a stored value equal to one is indistinguishable from "unset" and
+    // would cap a resumed operation at a limit nobody chose. A value that differs was set by an operator and stays.
+    if (version < 26) {
+      for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
+        const stored = migrated.policy as unknown as Record<string, unknown>;
+        if (stored[key] === legacyDefault) delete stored[key];
+      }
+    }
     migrated.activeElapsedMs ??= 0;
-    // Older operation records do not say how much active time preceded this schema. Their age is used as a
-    // conservative lower bound at resume; it may include time parked while the owner was away.
     migrated.activeElapsedHistoryComplete ??= false;
     migrated.inferenceCalls ??= 0;
     migrated.inferenceOutcomeUnknowns ??= 0;
@@ -345,7 +369,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
 
 /** True when the document on disk is older than this build: the store must keep a pre-migration copy before writing. */
 export function needsMigrationBackup(operationSchemaVersion: unknown): boolean {
-  return operationSchemaVersion !== CURRENT_OPERATION_SCHEMA_VERSION;
+  return operationSchemaVersion !== CURRENT_OPERATION_SCHEMA_VERSION && operationSchemaVersion !== REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION;
 }
 
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
@@ -796,6 +820,8 @@ export function parallelResourceBudgetProblem(
  * confusing crash mid-run from a hand-edited or truncated file.
  */
 export function validateOperationState(state: DurableOperationState): void {
+  try { validateRemoteExecutionRecords(state); }
+  catch { throw new InvalidOperationStateError(`operation ${state.id}: invalid remote execution records`); }
   if (!OPERATION_STATUSES.has(state.status)) {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid status (${String(state.status)})`);
   }
@@ -805,6 +831,23 @@ export function validateOperationState(state: DurableOperationState): void {
   }
   for (const field of ["resources", "conditions", "events", "qualityChanges"] as const) {
     if (!Array.isArray(state[field])) throw new InvalidOperationStateError(`operation ${state.id}: ${field} is not an array`);
+  }
+  try {
+    validateResourceSlots(state.resources);
+  } catch (error) {
+    throw new InvalidOperationStateError(`operation ${state.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  for (const resource of state.resources) {
+    for (const field of ["configuredAttributes", "discoveredAttributes"] as const) {
+      const attributes = resource[field];
+      if (attributes === undefined) continue;
+      if (!qualityObject(attributes) || !Array.isArray(attributes.capabilities)
+          || attributes.capabilities.some((capability) => typeof capability !== "string" || !capability.trim() || capability.length > 100)
+          || (attributes.contextLength !== undefined && (!Number.isSafeInteger(attributes.contextLength) || Number(attributes.contextLength) < 1))
+          || (attributes.pool !== undefined && (typeof attributes.pool !== "string" || !attributes.pool.trim() || attributes.pool.length > 256))) {
+        throw new InvalidOperationStateError(`operation ${state.id}: resource '${resource.id}' has invalid ${field}`);
+      }
+    }
   }
   validateQualityChanges(state);
   if (!state.policy || typeof state.policy !== "object" || Array.isArray(state.policy)) {
@@ -949,6 +992,9 @@ export function validateOperationState(state: DurableOperationState): void {
   if (state.activeHost !== undefined && typeof state.activeHost !== "string") {
     throw new InvalidOperationStateError(`operation ${state.id}: activeHost must be a string`);
   }
+  if (state.discoverCatalog !== undefined && typeof state.discoverCatalog !== "boolean") {
+    throw new InvalidOperationStateError(`operation ${state.id}: discoverCatalog must be a boolean`);
+  }
   if (state.pauseReason !== undefined && typeof state.pauseReason !== "string") {
     throw new InvalidOperationStateError(`operation ${state.id}: pauseReason must be a string`);
   }
@@ -967,14 +1013,17 @@ export function validateOperationState(state: DurableOperationState): void {
   if (state.policy.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(state.policy.maxToolInvocationsPerUnit) || state.policy.maxToolInvocationsPerUnit < 1 || state.policy.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxToolInvocationsPerUnit must be a safe integer from 1 to ${MAX_TOOL_INVOCATIONS} (got ${String(state.policy.maxToolInvocationsPerUnit)})`);
   }
-  if (!Number.isSafeInteger(state.policy.maxTotalActiveMs) || state.policy.maxTotalActiveMs < 1 || state.policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS) {
+  if (state.policy.maxAgentRuns !== undefined && (!Number.isSafeInteger(state.policy.maxAgentRuns) || state.policy.maxAgentRuns < 1)) {
+    throw new InvalidOperationStateError("policy.maxAgentRuns must be a positive integer");
+  }
+  if (state.policy.maxTotalActiveMs !== undefined && (!Number.isSafeInteger(state.policy.maxTotalActiveMs) || state.policy.maxTotalActiveMs < 1 || state.policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxTotalActiveMs must be a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS} (got ${String(state.policy.maxTotalActiveMs)})`);
   }
-  if (!Number.isSafeInteger(state.policy.maxInferenceCalls) || state.policy.maxInferenceCalls < 1 || state.policy.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+  if (state.policy.maxInferenceCalls !== undefined && (!Number.isSafeInteger(state.policy.maxInferenceCalls) || state.policy.maxInferenceCalls < 1 || state.policy.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxInferenceCalls must be a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS} (got ${String(state.policy.maxInferenceCalls)})`);
   }
-  if (!Number.isSafeInteger(state.inferenceCalls) || state.inferenceCalls < 0 || state.inferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
-    throw new InvalidOperationStateError(`operation ${state.id}: inferenceCalls must be a safe integer from 0 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS} (got ${String(state.inferenceCalls)})`);
+  if (!Number.isSafeInteger(state.inferenceCalls) || state.inferenceCalls < 0) {
+    throw new InvalidOperationStateError(`operation ${state.id}: inferenceCalls must be a non-negative safe integer (got ${String(state.inferenceCalls)})`);
   }
   if (!Number.isSafeInteger(state.inferenceOutcomeUnknowns) || state.inferenceOutcomeUnknowns < 0 || state.inferenceOutcomeUnknowns > state.inferenceCalls) {
     throw new InvalidOperationStateError(`operation ${state.id}: inferenceOutcomeUnknowns must be a safe integer from 0 to inferenceCalls (got ${String(state.inferenceOutcomeUnknowns)})`);
@@ -1076,6 +1125,9 @@ export function validateOperationState(state: DurableOperationState): void {
   const acceptedPlan = state.git?.acceptedPlanDigest;
   if (acceptedPlan !== undefined && (typeof acceptedPlan !== "string" || !/^[a-f0-9]{64}$/.test(acceptedPlan) || state.git?.isolate !== true)) {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid git.acceptedPlanDigest`);
+  }
+  if (state.git?.admissionPending !== undefined && (state.git.admissionPending !== true || acceptedPlan === undefined)) {
+    throw new InvalidOperationStateError(`operation ${state.id}: invalid git.admissionPending`);
   }
   const definitions = state.git?.verificationChecks;
   if (definitions !== undefined) {
@@ -1212,7 +1264,15 @@ export function clampUnisolatedConcurrency(state: Pick<DurableOperationState, "p
  * discovering it at load would make an operation that was accepted once permanently unreadable.
  */
 export function validateResourceSlots(resources: Array<{ id?: string; maxConcurrentUnits?: unknown }>): void {
+  const ids = new Set<string>();
   for (const resource of resources) {
+    if (resource.id !== undefined) {
+      if (typeof resource.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(resource.id)) {
+        throw new InvalidOperationStateError(`(new): resource id '${String(resource.id)}' must be a non-empty identifier`);
+      }
+      if (ids.has(resource.id)) throw new InvalidOperationStateError(`(new): duplicate resource id '${resource.id}'`);
+      ids.add(resource.id);
+    }
     validateConcurrency("(new)", `resource '${resource.id ?? "?"}'.maxConcurrentUnits`, resource.maxConcurrentUnits);
   }
 }

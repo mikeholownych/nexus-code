@@ -18,22 +18,27 @@ export interface TestRunResult {
   exitCode?: number;
   /** The executor itself failed (it returned failure, threw, or gave no exit status): the command may never have run. */
   executorFailed?: boolean;
+  /** The executor returned a malformed envelope, so its partial output cannot classify the candidate. */
+  evidenceMissing?: boolean;
+  /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
+  cancelled?: boolean;
+  /** Digest and completeness of the whole output, when the executor captured it. `rawOutput` may be shortened. */
+  streams?: OutputStreams;
   rawOutput: string;
   failures: string[];
   diagnostics: Diagnostic[];
 }
 
-export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 export const DEFAULT_VERIFIER_TIMEOUT_SECS = 300;
 
+const VERIFIER_CLEANUP_MS = 5_000;
+const MAX_VERIFIER_MS = 2_147_483_647 - VERIFIER_CLEANUP_MS;
+
 export function verifierTimeoutSecs(configured?: number): number {
-  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
-    return Math.floor(configured);
-  }
-  const envVal = Number(process.env.NEXUS_VERIFIER_TIMEOUT_SECS);
-  if (Number.isFinite(envVal) && envVal > 0) {
-    return Math.floor(envVal);
+  for (const value of [configured, Number(process.env.NEXUS_VERIFIER_TIMEOUT_SECS)]) {
+    if (value !== undefined && Number.isSafeInteger(value) && value > 0 && value * 1000 <= MAX_VERIFIER_MS) return value;
   }
   return DEFAULT_VERIFIER_TIMEOUT_SECS;
 }
@@ -66,6 +71,41 @@ function unittestLayout(root: string): DiscoveredVerifier | null {
   if (testFiles("test").length) return { command: "python3 -m unittest discover -s test", evidence: `test/${testFiles("test")[0]}` };
   if (testFiles(".").length) return { command: "python3 -m unittest discover", evidence: testFiles(".")[0] };
   return null;
+}
+
+function selectPytestConfig(root: string): string | null | undefined {
+  const present = (file: string): boolean => {
+    try {
+      fs.lstatSync(path.join(root, file));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hasSection = (file: string, matcher: RegExp): boolean => {
+    try {
+      return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some((line) => matcher.test(line.trim()));
+    } catch {
+      return false;
+    }
+  };
+  for (const [file, matcher] of [
+    ["pytest.ini", null],
+    [".pytest.ini", null],
+    ["pyproject.toml", /^\[tool\.pytest(?:\.ini_options)?\](?:\s*#.*)?$/],
+    ["tox.ini", /^\[pytest\](?:\s*#.*)?$/],
+    ["setup.cfg", /^\[tool:pytest\](?:\s*#.*)?$/],
+  ] as const) {
+    if (!present(file)) continue;
+    if (!isSafeWorkspaceFile(root, file)) return null;
+    if (matcher === null || hasSection(file, matcher)) return file;
+  }
+  for (const fallback of ["pyproject.toml", "setup.py"]) {
+    if (!present(fallback)) continue;
+    if (!isSafeWorkspaceFile(root, fallback)) return null;
+    return fallback;
+  }
+  return undefined;
 }
 
 export interface DiscoveredVerifier {
@@ -108,32 +148,35 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
     };
   }
 
-  const npmTest = (pkgRel: string): boolean => {
+  for (const pkgRel of ["package.json", "cli/package.json"]) {
+    if (!has(pkgRel)) continue;
+    let script: unknown;
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"));
-      const script = pkg?.scripts?.test;
-      return typeof script === "string" && script.trim().length > 0 && !/no test specified/i.test(script);
+      script = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"))?.scripts?.test;
     } catch {
-      return false;
+      continue;
     }
-  };
-  if (has("package.json") && npmTest("package.json")) {
-    return {
-      command: filter ? `npm test -- -t "${filter}"` : "npm test",
-      evidence: "package.json:scripts.test",
-    };
-  }
-  if (has("cli/package.json") && npmTest("cli/package.json")) {
-    return {
-      command: filter ? `npm --prefix cli test -- -t "${filter}"` : "npm --prefix cli test",
-      evidence: "cli/package.json:scripts.test",
-    };
+    if (typeof script !== "string" || !script.trim() || /no test specified/i.test(script)) continue;
+    const command = pkgRel === "package.json" ? "npm test" : "npm --prefix cli test";
+    const evidence = pkgRel + ":scripts.test";
+    if (!filter) return { command, evidence };
+    // npm appends arguments. A Node flag after a positional path would be
+    // interpreted as another file, and a compound script may target a different runner.
+    if (/^node\s+--test(?:\s+--(?:test-reporter|test-concurrency|import|require)(?:=|\s+)[\w./-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- --test-name-pattern="' + filter + '"', evidence };
+    }
+    if (/^(?:jest|vitest)(?:\s+[\w./=-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- -t "' + filter + '"', evidence };
+    }
+    throw new Error("Test filtering is unavailable for " + evidence + ". Run the full suite without a filter.");
   }
 
-  if (has("pyproject.toml") || has("setup.py")) {
+  const pytestConfig = selectPytestConfig(root);
+  if (pytestConfig === null) return null;
+  if (pytestConfig) {
     return {
-      command: filter ? `python3 -m pytest -k "${filter}"` : "python3 -m pytest",
-      evidence: has("pyproject.toml") ? "pyproject.toml" : "setup.py",
+      command: filter ? 'python3 -m pytest -k "' + filter + '"' : "python3 -m pytest",
+      evidence: pytestConfig,
     };
   }
   if (has("go.mod")) {
@@ -434,9 +477,11 @@ export interface TypecheckRun {
   introducedCount?: number;
   /** Every located error, as `file<NL>message` signatures; what a baseline stores. */
   signatures?: string[];
+  /** The run was cancelled: its partial output was not classified against the candidate. */
+  cancelled?: boolean;
 }
 
-export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 /** A located error's identity across runs: the file relative to the workspace and the message, never the line (edits move it). */
 export function typecheckSignatures(check: Pick<DiscoveredTypecheck, "configPath">, output: string, workspace: string): string[] {
@@ -517,6 +562,9 @@ export async function runTypecheck(
   }
   const base = { exitCode: run.exitCode ?? null, version, output: run.rawOutput };
   if (run.timedOut) return { ...base, status: "TIMED_OUT" };
+  // An interrupted run's partial output says nothing about the candidate: stop before diagnostics or baseline capture.
+  if (run.cancelled) return { ...base, status: "ENVIRONMENT", cancelled: true };
+  if (run.evidenceMissing) return { ...base, status: "ENVIRONMENT" };
   if (run.succeeded) return { ...base, status: "PASSED" };
   if (run.exitCode === undefined || run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) return { ...base, status: "ENVIRONMENT" };
   const { status, diagnostics, introducedCount, signatures } = classifyTypecheck(check, run.rawOutput, workspace, modified, baseline);
@@ -589,14 +637,13 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
       }
     } catch {}
   } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
-    for (const p of ["pytest.ini", "pyproject.toml", "setup.cfg"]) {
-      if (has(p)) {
-        try {
-          script = fs.readFileSync(path.join(root, p), "utf-8");
-          if (evidence === "configured") evidence = p;
-          break;
-        } catch {}
-      }
+    const p = selectPytestConfig(root);
+    if (p === null) return null;
+    if (p) {
+      try {
+        script = fs.readFileSync(path.join(root, p), "utf-8");
+        if (evidence === "configured") evidence = p;
+      } catch {}
     }
   }
 
@@ -698,48 +745,73 @@ export function runCancellableVerifierShell(
  * background children cannot outlive the verifier. Output goes to a file and the LAST bytes are kept.
  */
 export function runVerifierShell(command: string, cwd: string, timeoutMs: number, seccompFd?: number): VerifierShellResult {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_VERIFIER_MS) {
+    throw new RangeError(`Verifier timeout must be an integer from 1 to ${MAX_VERIFIER_MS} ms`);
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verifier-"));
   const file = path.join(dir, "out");
   const fd = fs.openSync(file, "w+");
   try {
-    const started = Date.now();
-    const supervisor = `
+    // Keep the detached leader alive while reporting bash's exit. The
+    // supervisor can then signal that group without racing reuse of its ID.
+    const leader = `
       const { spawn } = require("node:child_process");
       const command = process.argv[1];
-      const cwd = process.argv[2];
-      const timeoutMs = Number(process.argv[3]);
-      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: process.argv[4] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit" });
-      let timedOut = false;
+      const stdio = process.argv[2] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit";
       let interrupted = false;
-      let settled = false;
-      const killGroup = () => {
-        if (!child.pid) return;
-        try { process.kill(-child.pid, "SIGKILL"); }
-        catch { try { child.kill("SIGKILL"); } catch {} }
-      };
-      const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+      // The verifier's parent is this leader, not nexus. An interrupt of the
+      // parent has to reach the supervisor, which forwards it to nexus.
       process.once("SIGINT", () => {
         interrupted = true;
         try { process.kill(process.ppid, "SIGINT"); } catch {}
-        killGroup();
+        try { process.send(130); } catch {}
       });
-      child.once("error", () => {
+      process.on("disconnect", () => {
+        try { process.kill(-process.pid, "SIGKILL"); } catch { process.exit(1); }
+      });
+      const shell = spawn("bash", ["-c", command], { stdio });
+      shell.once("error", () => { if (!interrupted) process.send(127); });
+      shell.once("exit", (code, signal) => {
+        if (interrupted) return;
+        process.send(code ?? (signal ? 128 : 1));
+      });
+    `;
+    const supervisor = `
+      const { spawn } = require("node:child_process");
+      const stdio = ["inherit", "inherit", "inherit", process.argv[4] === "1" ? 3 : "ignore", "ipc"];
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(leader)}, "--", process.argv[1], process.argv[4]], {
+        cwd: process.argv[2], detached: true, stdio,
+      });
+      let settled = false;
+      const finish = (code, timedOut) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        process.exitCode = 127;
+        process.exitCode = code;
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          try { process.kill(-child.pid, "SIGKILL"); }
+          catch { child.kill("SIGKILL"); }
+        }
+        // Descriptor 4 belongs exclusively to the supervisor. Neither the
+        // command output nor its exit code can manufacture this decision.
+        if (timedOut) require("node:fs").writeSync(4, "T");
+      };
+      const timer = setTimeout(() => finish(137, true), Number(process.argv[3]));
+      process.once("SIGINT", () => {
+        finish(130, false);
+        try { process.kill(process.ppid, "SIGINT"); } catch {}
       });
-      child.once("close", (code, signal) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        process.exitCode = interrupted ? 130 : timedOut ? 137 : code ?? (signal ? 128 : 1);
-      });
+      child.once("message", code => finish(code, false));
+      child.once("error", () => finish(127, false));
+      child.once("close", () => finish(1, false));
     `;
     const ran = spawnSync(
       process.execPath,
-      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1)), ...(seccompFd === undefined ? [] : ["1"])],
-      { cwd, env: buildVerifierEnvironment(), stdio: seccompFd === undefined ? ["ignore", fd, fd] : ["ignore", fd, fd, seccompFd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
+      ["-e", supervisor, "--", command, cwd, String(timeoutMs), seccompFd === undefined ? "0" : "1"],
+      {
+        cwd, env: buildVerifierEnvironment(), stdio: ["ignore", fd, fd, seccompFd ?? "ignore", "pipe"],
+        timeout: timeoutMs + VERIFIER_CLEANUP_MS, killSignal: "SIGKILL",
+      },
     );
     const size = fs.fstatSync(fd).size;
     const length = Math.min(size, VERIFIER_OUTPUT_TAIL_BYTES);
@@ -748,7 +820,7 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
     const truncated = size > length;
     const timedOut =
       (ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
-      (ran.status === 137 && Date.now() - started >= timeoutMs - 50);
+      ran.output?.[4]?.toString() === "T";
     const spawnFailure = ran.error && !timedOut ? `${ran.error.message}\n` : "";
     const exitCode = ran.error ? null : ran.status;
     return {
@@ -777,39 +849,83 @@ export function runTestSuite(workspace: string, filterPattern?: string): TestRun
 
   const ran = runVerifierShell(command, root, verifierTimeoutSecs() * 1000);
   const rawOutput = ran.exitCode === 127 ? `${ran.output}\n${environmentHint()}` : ran.output;
-  const success = ran.success;
-
-  return summarizeTestRun(command, success, rawOutput);
+  const summary = summarizeTestRun(command, ran.success && !ran.timedOut, rawOutput);
+  return {
+    ...summary,
+    ...(typeof ran.exitCode === "number" ? { exitCode: ran.exitCode } : {}),
+    ...(ran.timedOut ? { timedOut: true } : {}),
+    // No exit status and no deadline: the shell never produced an outcome (spawn failure), not a product failure.
+    ...(ran.exitCode === null && !ran.timedOut ? { executorFailed: true } : {}),
+  };
 }
 
 export interface ParsedExecution {
   succeeded: boolean;
   timedOut: boolean;
+  /** The run was cancelled; carried separately from timedOut and never a success. */
+  cancelled?: boolean;
+  /** The executor returned no usable execution evidence (malformed output, or an exit-less result that was neither a timeout nor a cancellation). */
+  evidenceMissing?: boolean;
+  /** Present when the executor hashed the whole output itself; `complete` is false when it could not read all of it. */
+  streams?: OutputStreams;
   /** Undefined when the runner returned no execution envelope (the command's exit status is then unknown). */
   exitCode?: number | null;
   rawOutput: string;
 }
 
-/** Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. */
-export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean }): ParsedExecution {
+/** Digest of both output streams as the process wrote them, whatever was cut for display. */
+export interface OutputStreams { sha256: string; complete: boolean }
+
+function outputStreams(streams: unknown): OutputStreams | undefined {
+  if (typeof streams !== "object" || streams === null) return undefined;
+  const parts = ["stdout", "stderr"].map((name) => (streams as Record<string, { sha256?: unknown; end?: unknown; capture_truncated?: unknown } | undefined>)[name]);
+  if (!parts.every((part) => typeof part?.sha256 === "string")) return undefined;
+  return {
+    sha256: createHash("sha256").update(JSON.stringify(parts.map((part) => part?.sha256))).digest("hex"),
+    complete: parts.every((part) => part?.end === "eof" && part.capture_truncated === false),
+  };
+}
+
+/**
+ * Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. A timeout or cancellation reported
+ * by either layer (the transport result or the envelope) is kept: a zero exit in the other layer cannot turn it into success.
+ */
+export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }): ParsedExecution {
   let succeeded = false;
   let timedOut = result.timedOut === true;
+  let cancelled = result.cancelled === true;
+  let evidenceMissing = false;
+  let streams: OutputStreams | undefined;
   let exitCode: number | null | undefined;
   let rawOutput = [result.output, result.error].filter(Boolean).join("\n");
   if (result.success) {
+    evidenceMissing = true;
     try {
       const execution = JSON.parse(result.output);
-      if (execution && typeof execution === "object" && "exit_code" in execution) {
-        timedOut = execution.timed_out === true;
-        exitCode = typeof execution.exit_code === "number" ? execution.exit_code : null;
-        succeeded = exitCode === 0 && !timedOut;
+      if (execution && typeof execution === "object" && ("exit_code" in execution || "timed_out" in execution || "cancelled" in execution)) {
+        // Interruption signals are kept whatever else the envelope says. A flag that is present but not a boolean, or an
+        // exit that is not an integer (or null), is malformed evidence: it can never be success.
+        const flagValid = (v: unknown) => v === undefined || typeof v === "boolean";
+        const exitValid = execution.exit_code === null || Number.isSafeInteger(execution.exit_code);
+        const valid = flagValid(execution.timed_out) && flagValid(execution.cancelled) && exitValid;
+        timedOut = timedOut || execution.timed_out === true;
+        cancelled = cancelled || execution.cancelled === true;
+        exitCode = Number.isSafeInteger(execution.exit_code) ? execution.exit_code : execution.exit_code === null || timedOut || cancelled ? null : undefined;
+        succeeded = valid && exitCode === 0 && !timedOut && !cancelled;
+        evidenceMissing = !timedOut && !cancelled && (!valid || exitCode === null || exitCode === undefined);
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
+        streams = outputStreams(execution.streams);
       }
     } catch {
       // Unknown executor output is not proof that the command exited successfully.
     }
   }
-  return { succeeded, timedOut, exitCode, rawOutput };
+  return {
+    succeeded, timedOut, exitCode, rawOutput,
+    ...(cancelled ? { cancelled } : {}),
+    ...(evidenceMissing ? { evidenceMissing } : {}),
+    ...(streams ? { streams } : {}),
+  };
 }
 
 /** Execute test discovery or an explicit verifier through the caller's mutation boundary. */
@@ -822,13 +938,17 @@ export async function runTestSuiteWithExecutor(
   if (command === "none") return summarizeTestRun("none", false, "no verifier: no verification command is configured or discovered in this workspace.");
   try {
     const result = await execute(command);
-    const { succeeded: commandSucceeded, timedOut, exitCode: parsedExit, rawOutput } = parseExecution(result);
-    const exitCode = typeof parsedExit === "number" ? parsedExit : undefined;
+    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, streams, exitCode: parsedExit, rawOutput } = parseExecution(result);
+    // A cancelled run's exit status describes the interrupted process, not the candidate: it is not carried.
+    const exitCode = typeof parsedExit === "number" && !cancelled ? parsedExit : undefined;
     const summary = summarizeTestRun(command, commandSucceeded, rawOutput);
     const withExit = {
       ...summary,
       ...(exitCode === undefined ? {} : { exitCode }),
-      ...(!result.success ? { executorFailed: true } : {}),
+      ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+      ...(evidenceMissing ? { evidenceMissing: true } : {}),
+      ...(streams ? { streams } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {
@@ -864,6 +984,89 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
   };
 }
 
+// Parse only direct runner arguments we can attribute to a file. Unknown flags
+// and shell expressions must never become evidence of a full run. A `*` or `?`
+// path is a filtered selection of the files it names, not every test in the tree.
+type TestSelection = { files: string[]; filtered: boolean; runner: "node" | "pytest" };
+/** One path segment of a `*` / `?` glob. `*` does not cross `/`. No RegExp is built from the pattern. */
+function segmentGlobMatches(filename: string, pattern: string): boolean {
+  let fi = 0;
+  let pi = 0;
+  let starFi = -1;
+  let starPi = -1;
+  while (fi < filename.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === filename[fi])) {
+      fi++;
+      pi++;
+      continue;
+    }
+    if (pi < pattern.length && pattern[pi] === "*") {
+      starPi = pi++;
+      starFi = fi;
+      continue;
+    }
+    if (starPi !== -1) {
+      pi = starPi + 1;
+      fi = ++starFi;
+      continue;
+    }
+    return false;
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
+
+function pathGlobMatches(pattern: string, file: string, allowDirPrefix = false): boolean {
+  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
+  const left = normalize(pattern).replace(/\/+$/, "");
+  const right = normalize(file);
+  if (!left || !right || left.length > 256 || right.length > 512 || left.includes("..")) return false;
+  if (allowDirPrefix && !/[?*]/.test(left) && right.startsWith(`${left}/`)) return true;
+  const pat = left.split("/");
+  const parts = right.split("/");
+  if (pat.length !== parts.length) return false;
+  return pat.every((segment, index) => segmentGlobMatches(parts[index], segment));
+}
+function selectedTests(command: string): TestSelection | undefined {
+  const node = /(?:^|[\s/])node(?:\.exe)?\s+(.*?)--test(?=\s|$)/.exec(command);
+  const pytest = /(?:^|[\s/])pytest(?=\s|$)/.exec(command);
+  const match = node ?? pytest;
+  if (!match) return undefined;
+  const runner = node ? "node" : "pytest";
+  const files: string[] = [];
+  const args = command.slice(match.index + match[0].length).trim().split(/\s+/).filter(Boolean);
+  let filtered = false;
+  const unknown: TestSelection = { runner, filtered: true, files: [] };
+  if (/[;&|`$]/.test(command)) return unknown;
+  if (node && !/^(?:--(?:import|require|test-reporter)(?:=|\s+)\S+\s+)*$/.test(node[1])) return unknown;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i].replace(/^(['"])(.*)\1$/, "$2");
+    if (node && /^--(?:test-reporter|test-concurrency|test-timeout|import|require|test-name-pattern|test-skip-pattern)(?:=|$)/.test(token)) {
+      if (/^--test-(?:name|skip)-pattern/.test(token)) filtered = true;
+      if (!token.includes("=") && !args[++i]) return unknown;
+      continue;
+    }
+    if (node && token === "--experimental-test-coverage") continue;
+    if (!node && /^-(?:q+|v+|s|x)$/.test(token)) continue;
+    if (token.startsWith("-") || !/^[\w./?*\-]+$/.test(token)) return unknown;
+    files.push(token);
+  }
+  // A name-only reporter does not identify which of several files supplied a match.
+  if (filtered && (files.length !== 1 || /[?*]/.test(files[0]))) return unknown;
+  return { runner, files, filtered: files.length > 0 };
+}
+
+// A file with no matching cases can itself contribute a pass to Node's
+// summary. Exclude these wrappers from the count and from file attribution.
+function nodeFileWrappers(output: string): string[] {
+  const wrappers: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]sx?)(?: \([\d.]+ms\))?$/.exec(line);
+    if (match) wrappers.push(match[1]);
+  }
+  return wrappers;
+}
+
 /**
  * Whether a verifier command runs only part of the suite: a name filter (`-t`, `-k`, `--test-name-pattern`, `--grep`,
  * `-run`, `FILTER=`), a pytest node id (`file.py::test`), or a positional test name for `cargo test`. A filtered run
@@ -871,6 +1074,7 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
  */
 export function isFilteredVerifierCommand(command: string): boolean {
   if (!command) return false;
+  if (selectedTests(command)?.filtered) return true;
   if (/(?:^|\s)(?:-t|-k|--grep|-g)(?:\s|=)\S/.test(command)) return true;
   if (/(?:^|\s)(?:--test-name-pattern|--testNamePattern|-run|--run)(?:\s|=)\S/.test(command)) return true;
   if (/(?:^|\s)FILTER=\S/.test(command)) return true;
@@ -878,8 +1082,9 @@ export function isFilteredVerifierCommand(command: string): boolean {
   if (/(?:^|\s)--(?:$|\s+[^-]\S*)/.test(command)) return true;
   const cargo = command.match(/\bcargo\s+test\b(.*)$/);
   if (cargo) {
+    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
     const tokens = cargo[1].trim().split(/\s+/).filter(Boolean);
-    const takesValue = new Set(["--manifest-path", "-p", "--package", "--features", "-F", "--target", "--profile", "-j", "--jobs", "--bin", "--test", "--example", "--bench", "--exclude", "--target-dir", "--color", "--message-format"]);
+    const takesValue = new Set(["--manifest-path", "--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
       if (token === "--") return tokens.slice(i + 1).some((t) => !t.startsWith("-"));
@@ -912,32 +1117,33 @@ export function hasExecutedTests(rawOutput: string): boolean {
     const pass = [...rawOutput.matchAll(/ℹ\s+pass\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const fail = [...rawOutput.matchAll(/ℹ\s+fail\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const hasPassOrFail = /ℹ\s+(?:pass|fail)\s+\d+/.test(rawOutput);
-    if (hasPassOrFail) return pass + fail > 0;
+    if (hasPassOrFail && pass + fail > nodeFileWrappers(rawOutput).length) return true;
     const skipped = [...rawOutput.matchAll(/ℹ\s+skipped\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const todo = [...rawOutput.matchAll(/ℹ\s+todo\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-    return totalTests - skipped - todo > 0;
+    if (!hasPassOrFail && totalTests - skipped - todo > 0) return true;
   }
 
   // Node 20's default node:test reporter uses TAP summary lines; Node 22+ may emit the spec summary above.
-  const nodeTap = rawOutput.match(
-    /(?:^|\n)# tests (\d+)\r?\n# suites \d+\r?\n# pass (\d+)\r?\n# fail (\d+)\r?\n# cancelled (\d+)\r?\n# skipped (\d+)\r?\n# todo (\d+)(?:\r?\n# duration_ms [\d.]+)?(?=\r?\n|$)/
+  const nodeTap = rawOutput.matchAll(
+    /(?:^|\n)# tests (\d+)\r?\n# suites \d+\r?\n# pass (\d+)\r?\n# fail (\d+)\r?\n# cancelled (\d+)\r?\n# skipped (\d+)\r?\n# todo (\d+)(?:\r?\n# duration_ms [\d.]+)?(?=\r?\n|$)/g
   );
-  if (nodeTap) {
-    const passed = Number(nodeTap[2]);
-    const failed = Number(nodeTap[3]);
-    return passed + failed > 0;
+  let start = 0;
+  for (const summary of nodeTap) {
+    const report = rawOutput.slice(start, summary.index);
+    if (Number(summary[2]) + Number(summary[3]) > nodeFileWrappers(report).length) return true;
+    start = summary.index + summary[0].length;
   }
 
   // 2. Cargo (Rust)
   const cargo = [...rawOutput.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
-  if (cargo.length) return cargo.some((m) => Number(m[1]) + Number(m[2]) > 0);
+  if (cargo.some((m) => Number(m[1]) + Number(m[2]) > 0)) return true;
 
   // 3. Jest
   const jest = rawOutput.match(/Tests:\s+(?:(\d+)\s+failed,?\s*)?(?:(\d+)\s+passed,?\s*)?(?:(\d+)\s+skipped,?\s*)?(\d+)\s+total/);
   if (jest) {
     const failed = Number(jest[1] || 0);
     const passed = Number(jest[2] || 0);
-    return passed + failed > 0;
+    if (passed + failed > 0) return true;
   }
 
   // 4. Vitest
@@ -946,30 +1152,22 @@ export function hasExecutedTests(rawOutput: string): boolean {
   if (vitestPassed || vitestFailed) {
     const passed = Number(vitestPassed ? vitestPassed[1] : 0);
     const failed = Number(vitestFailed ? vitestFailed[1] : 0);
-    return passed + failed > 0;
-  }
-  if (/\bTests\s+\d+\s+skipped\b/.test(rawOutput) && !/\bTests\s+\d+\s+passed\b/.test(rawOutput)) {
-    return false;
+    if (passed + failed > 0) return true;
   }
 
-  // 5. Pytest
-  if (/collected 0 items|no tests ran/i.test(rawOutput)) return false;
-  const pytestPassed = rawOutput.match(/=+\s+.*?(\d+)\s+passed/);
-  const pytestFailed = rawOutput.match(/=+\s+.*?(\d+)\s+failed/);
-  if (pytestPassed || pytestFailed) {
-    const passed = Number(pytestPassed ? pytestPassed[1] : 0);
-    const failed = Number(pytestFailed ? pytestFailed[1] : 0);
-    return passed + failed > 0;
+  // 5. Pytest. Quiet and decorated reporters share the same counts and
+  // elapsed time. Match the complete line so prose cannot supply a pass.
+  const pytest = /^(?:=+ )?(\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?)(?:, \d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?))*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?$/gm;
+  for (const summary of rawOutput.matchAll(pytest)) {
+    if (/\b[1-9]\d* (?:passed|failed)\b/.test(summary[1])) return true;
   }
-  if (/=+\s+\d+\s+skipped.*?=+/i.test(rawOutput)) return false;
 
-  // 6. Python unittest: "Ran 3 tests in 0.001s" (it also prints "Ran 0 tests" when discovery finds nothing)
-  const unittest = [...rawOutput.matchAll(/^Ran (\d+) tests? in /gm)];
-  if (unittest.length) {
-    const totalRan = unittest.reduce((sum, m) => sum + Number(m[1]), 0);
-    const skippedMatch = rawOutput.match(/OK\s*\((?:.*?,\s*)?skipped=(\d+)\)/);
-    const skipped = skippedMatch ? Number(skippedMatch[1]) : 0;
-    return totalRan - skipped > 0;
+  // 6. Pair each unittest run with its own outcome, including any skipped
+  // count. A trailing "Ran" line alone does not establish execution.
+  const unittest = /^Ran (\d+) tests? in [\d.]+s\r?\n(?:\r?\n)*(?:OK|FAILED)(?: \(([^)\r\n]*)\))?$/gm;
+  for (const run of rawOutput.matchAll(unittest)) {
+    const skipped = Number(run[2]?.match(/\bskipped=(\d+)/)?.[1] ?? 0);
+    if (Number(run[1]) > skipped) return true;
   }
 
   // 7. Mocha
@@ -2180,11 +2378,24 @@ export function isVerifierDeliverableBound(
   if (changedTargets.some((file) => !declaredScopeSet.has(file) || !isSafeWorkspaceFile(root, file))) return false;
   const tokens = extractPathTokens(root, `${verifierCommand}\n${testOutput}`);
   const isFiltered = isFilteredVerifierCommand(verifierCommand);
+  const selection = selectedTests(verifierCommand);
+  const wrappers = new Set(nodeFileWrappers(testOutput).map(rel));
   const baselineHasPytestPlugins = [...baselineTests].some(([testFile, content]) =>
     testFile.endsWith(".py") && /\bpytest_plugins\b/.test(stripPythonStringsAndComments(content)),
   );
 
+  const nodeAdmitsJsx = /(?:^|\s)--(?:import|require)(?:=|\s+)\S/.test(verifierCommand);
   const testFileExecuted = (testFileRel: string) => {
+    if (wrappers.has(testFileRel)) return false;
+    if (selection?.filtered) {
+      // Neither output text nor a filter value can select an extra file.
+      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel, true))) return false;
+      if (selection.runner === "pytest") {
+        return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
+      }
+      return nodeAdmitsJsx ? /\.[cm]?[jt]sx?$/.test(testFileRel) : /\.[cm]?[jt]s$/.test(testFileRel);
+    }
+    if (selection?.runner === "node" && !/\.[cm]?[jt]s$/.test(testFileRel)) return false;
     // An unfiltered verifier run that executed tests ran the repository test suite
     if (!isFiltered) {
       if (testFileRel.endsWith(".py")) {
@@ -2255,10 +2466,11 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     }
     return candidates;
   };
-  const collectEntries = (value: unknown, entries: Set<string>) => {
-    if (typeof value === "string" && value.startsWith(".")) entries.add(value);
-    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries));
-    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries));
+  // Only `exports` targets must start with "./"; npm resolves the other fields from the package root either way.
+  const collectEntries = (value: unknown, entries: Set<string>, requireDotPrefix = false) => {
+    if (typeof value === "string" && value && (!requireDotPrefix || value.startsWith("."))) entries.add(value);
+    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries, requireDotPrefix));
+    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries, requireDotPrefix));
   };
   const pending: string[] = [];
   for (const manifest of manifests) {
@@ -2266,15 +2478,16 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     try { pkg = JSON.parse(fs.readFileSync(manifest, "utf8")); } catch { continue; }
     const packageRoot = path.dirname(manifest);
     const entries = new Set<string>();
-    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg[key], entries);
+    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg?.[key], entries, key === "exports");
+    // Without `main` or `exports`, Node loads the package's index.js.
+    if (pkg && pkg.main === undefined && pkg.exports === undefined) entries.add("index.js");
     for (const key of ["start", "serve", "dev"]) {
-      const script = pkg.scripts?.[key];
+      const script = pkg?.scripts?.[key];
       if (typeof script === "string") {
         for (const match of script.matchAll(/(?:node|tsx|ts-node)\s+([^\s;&|]+)/g)) entries.add(match[1]);
       }
     }
     for (const entry of entries) {
-      if (!entry.startsWith(".")) continue;
       for (const candidate of mapBuiltEntryToSource(packageRoot, entry)) {
         const resolved = resolveModule(path.resolve(packageRoot, candidate));
         if (resolved) pending.push(resolved);

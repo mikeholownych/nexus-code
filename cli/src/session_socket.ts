@@ -51,6 +51,8 @@ export interface SocketSession {
    * client may then not start or steer work, because nothing would ask a person before it ran.
    */
   socketMayDriveTurns(): boolean;
+  /** The current `session.state` with its goal, rules and memory, sent once a client has negotiated. */
+  negotiatedStateLine?(): string | undefined;
 }
 
 export interface SessionSocketOptions {
@@ -76,6 +78,7 @@ export interface SocketInfo {
  */
 const CONTROLLER_COMMANDS: ReadonlySet<SidecarCommand["type"]> = new Set([
   "prompt.submit", "steer", "cancel", "approve", "deny", "receipt", "tool.detail",
+  "child.subscribe", "child.unsubscribe",
 ]);
 /** Commands that put work in motion: refused while the session approves everything. */
 const WORK_COMMANDS: ReadonlySet<SidecarCommand["type"]> = new Set(["prompt.submit", "steer"]);
@@ -144,11 +147,15 @@ export class SessionSocketServer {
     return { socket: socketPath, descriptor: descriptorPath };
   }
 
-  /** Sends one already-formatted protocol line to every attached client. */
-  broadcast(line: string): void {
+  /** Sends one already-formatted protocol line to every attached client, or `negotiatedLine` to those that negotiated. */
+  broadcast(line: string, controllerOnly = false, negotiatedLine = line): void {
     for (const connection of this.connections) {
-      if (connection.role) this.write(connection, line);
+      if (connection.role && (!controllerOnly || connection.role === "control")) this.write(connection, connection.initialized ? negotiatedLine : line);
     }
+  }
+
+  hasNegotiatedClient(): boolean {
+    return [...this.connections].some((connection) => connection.initialized);
   }
 
   /** Stops listening, drops every client and removes the socket and descriptor. Safe to call more than once and from an exit hook. */
@@ -320,5 +327,7 @@ export class SessionSocketServer {
     }
     connection.initialized = true;
     this.write(connection, encodeEvent({ type: "initialized", id: command.id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] }));
+    const state = this.session.negotiatedStateLine?.();
+    if (state) this.write(connection, state);
   }
 }

@@ -9,13 +9,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SlashHost, SlashReply } from "../src/slash/catalog.js";
 import { routeSlash } from "../src/slash/router.js";
 import { receiptSections } from "../src/evidence.js";
 import { CheckpointManager } from "../src/checkpoint.js";
+import { isAlive, signalIfAlive } from "./helpers/expected_errors.js";
 
 function makeRepo(): string {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-bounds-"));
@@ -25,12 +28,7 @@ function makeRepo(): string {
 }
 
 function isPidRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return isAlive(pid);
 }
 
 async function until(check: () => boolean, ms: number): Promise<boolean> {
@@ -98,6 +96,11 @@ describe("process bounds, read caps, and background services", { skip: resolveCo
     try {
       const result = await bridge.executeTool("run_command", { command: "echo 'bounded'", timeout_secs: 5000 });
       assert.equal(result.success, true);
+      const parsed = JSON.parse(result.output);
+      assert.equal(parsed.exit_code, 0);
+      assert.equal(parsed.timed_out, false);
+      assert.match(parsed.timeout_notice, /timeout_secs clamped/);
+      assert.equal(JSON.stringify(parsed).split("Notice: timeout_secs clamped").length - 1, 1);
       assert.ok(
         result.output.includes("[Notice: timeout_secs clamped from 5000 to 1800 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"),
         `Expected clamp notice in output, got: ${result.output}`
@@ -183,10 +186,67 @@ describe("process bounds, read caps, and background services", { skip: resolveCo
       assert.ok(await until(() => !isPidRunning(servicePgid!), 5000), "Service should be killed on app shutdown");
     } finally {
       if (servicePgid && isPidRunning(servicePgid)) {
-        try { process.kill(-servicePgid, "SIGKILL"); } catch {}
+        signalIfAlive(-servicePgid, "SIGKILL");
       }
       app.shutdown();
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+});
+
+test("persistent worker reaps background children and rejects cancellation after startup", {
+  skip: process.platform === "win32" || !resolveCoreBinary(),
+  timeout: 30_000,
+}, async () => {
+  const repo = makeRepo();
+  const worker = spawn(resolveCoreBinary()!, ["-w", repo, "rpc"], { stdio: ["pipe", "pipe", "inherit"] });
+  const closed = once(worker, "close");
+  const replies = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
+  const send = (id: number, method: string, params: object) =>
+    worker.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+  async function receive() {
+    const line = await replies.next();
+    assert.ok(!line.done, "worker exited before replying");
+    const reply = JSON.parse(line.value);
+    assert.equal(reply.error, undefined);
+    return reply;
+  }
+  try {
+    const pids: number[] = [];
+    for (let id = 1; id <= 4; id++) {
+      send(id, "run_command", {
+        command: `echo $$ > child-${id} && exec sleep 0.6`,
+        background: true,
+        service_name: `finite-${id}`,
+      });
+      const { result } = await receive();
+      assert.equal(result.exit_code, 0);
+      const pid = Number(fs.readFileSync(path.join(repo, `child-${id}`), "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      pids.push(pid);
+    }
+    send(5, "cancel", { request_id: 4 });
+    assert.equal((await receive()).result.cancelled, false);
+    // Signal zero still succeeds for a zombie. Check this before list_services can prune the registry.
+    assert.ok(await until(() => pids.every((pid) => !isPidRunning(pid)), 5000));
+    send(6, "list_services", {});
+    assert.deepEqual((await receive()).result, []);
+  } finally {
+    worker.stdin.end();
+    const [code] = await closed;
+    fs.rmSync(repo, { recursive: true, force: true });
+    assert.equal(code, 0);
+  }
+});
+
+test("background requests reject blank names and PTY before execution", async () => {
+  const repo = makeRepo();
+  const bridge = new RustCoreBridge(repo);
+  try {
+    for (const options of [{}, { service_name: " " }, { service_name: "named", pty: true }]) {
+      const result = await bridge.executeTool("run_command", { command: "touch marker", background: true, ...options });
+      assert.equal(result.success, false);
+      assert.equal(fs.existsSync(path.join(repo, "marker")), false);
+    }
+  } finally { bridge.shutdown(); fs.rmSync(repo, { recursive: true, force: true }); }
 });

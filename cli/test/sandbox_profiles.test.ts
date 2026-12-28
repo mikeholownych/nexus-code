@@ -8,6 +8,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { containerControlSockets, hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, linkedWorktreeMetadata, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
 import { once } from "node:events";
 import { WorktreeManager } from "../src/worktree.js";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
@@ -42,6 +43,7 @@ import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { ValidationCommandManager, cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 // Profile construction may create state even in pure command-builder tests.
 const previousEnvironment = { HOME: process.env.HOME, NEXUS_STATE_DIR: process.env.NEXUS_STATE_DIR };
@@ -162,6 +164,7 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.equal(argv[0], "/usr/bin/sandbox-exec");
   assert.equal(argv[1], "-p");
   assert.match(argv[2], /\(deny file-write\*\)/);
+  assert.deepEqual(argv[2].match(/.*signal.*/g), ["(allow signal (target same-sandbox))"], "a worker can end its own commands and nothing else");
   assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
   assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
   assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");
@@ -182,6 +185,25 @@ test("Seatbelt does not grant access to shared host temporary directories", () =
   for (const sharedTemp of ["/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
     assert.equal(profile.includes(`(allow file-read* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not readable`);
     assert.equal(profile.includes(`(allow file-write* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not writable`);
+  }
+});
+
+test("Seatbelt denies a linked worktree's Git directory after every grant that could hold it", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-linked-")));
+  try {
+    const [repo, linked] = [path.join(root, "repo"), path.join(root, "linked")];
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { stdio: "ignore" });
+    fs.mkdirSync(repo);
+    git("init", "-q");
+    git("commit", "-qm", "init", "--allow-empty");
+    git("worktree", "add", "-q", linked);
+    const rules = seatbeltCommand("true", linked, { network: false })[2].split("\n");
+    const deny = rules.indexOf(`(deny file-read-data (require-all (subpath "${path.join(repo, ".git")}") (require-not (subpath "${linked}"))))`);
+    assert.ok(deny > rules.indexOf('(allow file-read* (subpath "/usr/local"))'));
+    assert.equal(rules.slice(deny).some((rule) => rule.startsWith("(allow file-read")), false, "the last matching rule decides");
+    assert.doesNotMatch(seatbeltCommand("true", repo, { network: false })[2], /file-read-data/, "a main checkout reads its own settings");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -649,7 +671,8 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       path.join(home, ".cargo", "credentials.toml"),
     ]) {
       const pathCandidates = [hiddenPath];
-      try { pathCandidates.push(fs.realpathSync(hiddenPath)); } catch { /* absent protected paths remain lexical masks */ }
+      // Absent protected paths remain lexical masks.
+      pathCandidates.push(onlyCodes(["ENOENT", "ENOTDIR"], () => fs.realpathSync(hiddenPath), hiddenPath));
       const profilePath = pathCandidates.find((candidate) => profile.includes(`(deny file-read* (subpath "${candidate}"))`));
       assert.ok(profilePath, `${hiddenPath} is unreadable`);
       assert.ok(profile.includes(`(deny file-write* (subpath "${profilePath}"))`), `${profilePath} is unwritable`);
@@ -936,7 +959,10 @@ test("durable recovery retries pending cleanup when an exit receipt has been rec
   const exitReceiptPath = path.join(checkDir, "exit.json");
   const logRef = path.join(checkDir, "output.log");
   fs.writeFileSync(config, "{}");
-  fs.writeFileSync(exitReceiptPath, JSON.stringify({ exitCode: 1, durationMs: 10, endedAt: new Date().toISOString() }));
+  fs.writeFileSync(exitReceiptPath, JSON.stringify({
+    version: 1, checkId: "check", exitCode: 1, signal: null, timedOut: false, cancelled: false,
+    durationMs: 10, endedAt: new Date().toISOString(), outputSha256: "a".repeat(64),
+  }));
   const manager = new ValidationCommandManager({ baseDir: path.join(root, "checks") });
   const reader = t.mock.method(fs, "readFileSync");
   syncBuiltinESMExports();
@@ -1027,6 +1053,22 @@ test("Seatbelt read-only command stays bound to the opened workspace after its p
     assert.doesNotMatch(command, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   } finally {
     fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a control socket reached through a symlinked directory is masked once, by its real path", { skip: process.platform === "win32" }, async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nx-sock-")));
+  const server = net.createServer();
+  try {
+    fs.mkdirSync(path.join(root, "run"));
+    fs.symlinkSync(path.join(root, "run"), path.join(root, "var-run"));
+    const socket = path.join(root, "run", "docker.sock");
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    fs.writeFileSync(path.join(root, "plain"), "");
+    assert.deepEqual(containerControlSockets([socket, path.join(root, "var-run", "docker.sock"), path.join(root, "plain"), path.join(root, "absent")]), [socket]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1175,7 +1217,7 @@ describe("named profile network enforcement", () => {
       );
       assert.equal(sandboxNetworkEnabled(), false, "the earlier :network must not outlive the refused build");
       buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network", sandboxNetwork: true }, mergePolicies());
-      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()));
+      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()), /--sandbox "nonsense:profile" is not a sandbox setting\. Valid values/);
       assert.equal(sandboxNetworkEnabled(), false, "a refused profile expansion resets the state too");
     } finally {
       setSandboxNetworkProfile(undefined);
@@ -1431,16 +1473,16 @@ describe("the posture describer", () => {
     const all = (name: SandboxProfileName) => PROFILE_SPECS[name].residual.join("\n");
     const allProfiles = SANDBOX_PROFILE_NAMES.map(all).join("\n");
     assert.doesNotMatch(allProfiles, /engine auto with no engine available.*worker runs unconfined/i);
-    assert.match(allProfiles, /Bubblewrap uses namespaces without an additional Nexus seccomp filter/i);
+    assert.match(allProfiles, /Bubblewrap uses namespaces and the Nexus seccomp filter/i);
     assert.match(allProfiles, /macOS uses Seatbelt policy/i);
     assert.match(all(":workspace"), /broad host reads/);
     assert.match(all(":workspace"), /node_modules/);
     assert.match(all(":workspace"), /operator's user/);
-    assert.match(all(":network"), /unrestricted egress/);
+    assert.match(all(":network"), /host allowlist proxy/);
     assert.match(all(":network"), /broad host reads/);
     assert.match(all(":read-only"), /operator's user/);
     assert.doesNotMatch(all(":read-only"), /broad host reads/);
-    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /without an additional Nexus seccomp filter/);
+    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /Nexus seccomp filter/);
   });
 });
 
@@ -1542,4 +1584,36 @@ test("Bubblewrap releases the seccomp fd without deleting the network proxy dire
     wrapped.cleanup!();
     assert.equal(fs.existsSync(wrapped.networkProxyDirectory!), false);
   } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test("linked metadata refuses symlinks and special files without blocking", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-linked-metadata-"));
+  try {
+    const root = path.join(dir, "checkout");
+    const common = path.join(dir, "repo", ".git");
+    const gitDir = path.join(common, "worktrees", "checkout");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.writeFileSync(path.join(root, ".git"), `gitdir: ${gitDir}\n`);
+    fs.writeFileSync(path.join(gitDir, "commondir"), "../..\n");
+    fs.writeFileSync(path.join(gitDir, "gitdir"), path.join(root, ".git") + "\n");
+    assert.ok(linkedWorktreeMetadata(root));
+    fs.renameSync(path.join(gitDir, "commondir"), path.join(dir, "saved"));
+    fs.symlinkSync(path.join(dir, "saved"), path.join(gitDir, "commondir"));
+    assert.equal(linkedWorktreeMetadata(root), undefined);
+    fs.unlinkSync(path.join(gitDir, "commondir"));
+    if (process.platform !== "win32") {
+      execFileSync("mkfifo", [path.join(gitDir, "commondir")]);
+      assert.equal(linkedWorktreeMetadata(root), undefined);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("rejected bypass configuration clears prior network permission", () => {
+  try {
+    buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network" }, mergePolicies());
+    assert.equal(sandboxNetworkEnabled(), true);
+    assert.throws(() => buildConfigWithPolicy({ readOnly: true }, mergePolicies(), { dangerousBypass: true }), /^Error: Dangerous bypass cannot be combined with read-only/);
+    assert.equal(sandboxNetworkEnabled(), false);
+  } finally { setSandboxNetworkProfile(undefined); setSandboxNetworkFlag(false); }
 });

@@ -111,7 +111,7 @@ test("examples/embed: a model-declared verifier is denied while the configured v
   const messages = run.requests.flatMap((request: any) => request.messages ?? []);
   const attempted = messages.flatMap((message: any) => message.tool_calls ?? []).find((call: any) => {
     if (call.function?.name !== "verifier") return false;
-    try { return JSON.parse(call.function.arguments).command.includes(marker); } catch { return false; }
+    return JSON.parse(call.function.arguments).command.includes(marker);
   });
   assert.ok(attempted, "the model-declared verifier request reached the sidecar");
   const result = messages.find((message: any) => message.role === "tool" && message.tool_call_id === attempted.id);

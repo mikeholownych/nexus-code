@@ -86,3 +86,30 @@ test("a stale zh-CN README status line, install pin or action pin fails; a curre
   assert.match(bad.stderr, /README\.zh-CN\.md install pin NEXUS_VERSION=v1\.1\.3/);
   assert.match(bad.stderr, /README\.zh-CN\.md action pin @v1\.1\.3/);
 });
+
+test("stable LATEST cannot precede its same-core release candidate", () => {
+  for (const [pkg, expected] of [["1.1.4", 0], ["1.1.4-rc.1", 1], ["1.1.5-rc.1", 0], ["1.1.3", 1]] as const) {
+    assert.equal(run(tree({ pkg })).status, expected, pkg);
+  }
+});
+
+test("whole status labels, quoted pins, action entry points and published headings are checked", () => {
+  for (const status of ["latest stable release is v1.1.4-rc.2.", "latest stable release is [v1.1.4-rc.2](x)."]) {
+    assert.equal(run(tree({ readme: status })).status, 1);
+  }
+  assert.equal(run(tree({ zh: "最新稳定版本为 [v1.1.4-rc.2](x)。" })).status, 1);
+  for (const over of [
+    { quickstart: 'NEXUS_VERSION="v1.1.3" sh' },
+    { zh: "最新稳定版本为 v1.1.4。 uses: owner/repo/action/verify@v1.1.3" },
+    { changelog: "# Changelog" },
+    { changelog: "## [v1.1.4] - Unreleased" },
+    { changelog: "## [v1.1.4] - 2026-11-14\n## [v1.1.4] - 2026-11-14" },
+    { changelog: "## [v1.1.4] - " },
+  ]) assert.equal(run(tree(over)).status, 1, JSON.stringify(over));
+});
+
+
+test("published heading dates cannot appear on the next line", () => {
+  assert.equal(run(tree({ changelog: "## [v1.1.4] - 2026-11-14\n" })).status, 0);
+  assert.equal(run(tree({ changelog: "## [v1.1.4] -\n2026-11-14\n" })).status, 1);
+});

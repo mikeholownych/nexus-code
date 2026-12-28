@@ -22,7 +22,7 @@ async function startBlockedGateway(): Promise<{ url: string; requests: unknown[]
     req.on("data", (chunk) => { raw += chunk; });
     req.on("end", () => {
       if (req.url?.endsWith("/chat/completions")) {
-        try { requests.push(JSON.parse(raw)); } catch { requests.push(raw); }
+        requests.push(raw ? JSON.parse(raw) : raw);
         // Keep the request unresolved until the worker's cancellation signal aborts its HTTP call.
         return;
       }
@@ -102,4 +102,28 @@ test("a runner crash after persisting STOPPING completes cancellation without re
     await gateway.close();
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+
+test("a persisted log-limit stop remains a log-limit failure after restart", async () => {
+  const { bench } = await import("./helpers/runner_fixture.js");
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const { writeJob, transition } = await import("../src/core/runner_store.js");
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    const first = b.runner(); first.start();
+    const id = b.submit(); first.tick();
+    const job = b.job(id);
+    const now = new Date();
+    writeJob(b.paths, { ...transition(job, "STOPPING", now), stop: { reason: "log_limit", at: now.toISOString() } });
+    first.abandon();
+    const worker = b.workers[0]!;
+    const closed = new Promise(resolve => worker.child.once("close", resolve));
+    worker.child.kill("SIGKILL"); await closed;
+    const second = b.runner(); second.start(); second.tick();
+    assert.equal(b.job(id).state, "FAILED");
+    const { readReceipt } = await import("../src/core/job_runner.js");
+    assert.equal(readReceipt(b.paths, id)!.reason, "LOG_LIMIT");
+    assert.equal(b.workers.length, 1);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
 });

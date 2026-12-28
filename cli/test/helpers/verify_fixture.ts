@@ -8,14 +8,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { verifyChange, type VerifyDependencies, type VerifyOperatorContext, type VerifyRequest } from "../../src/core/verify.js";
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, verifyExitNameFor, verifyVerdictFor, type VerifyJsonResult } from "../../src/verify_contract.js";
 import { verifyResultSchemaFile } from "../../scripts/gen_verify_result_schema.mjs";
-import { makeHome, makeRepo } from "./fixtures.js";
+import { CLI_DIR, cliEntry, makeHome, makeRepo } from "./fixtures.js";
 import { validate, type Schema } from "./json_schema.js";
 
-export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+export { CLI_DIR };
 export const VERIFY_SCHEMA_TEXT = fs.readFileSync(verifyResultSchemaFile(VERIFY_RESULT_SCHEMA_VERSION), "utf8");
 export const VERIFY_SCHEMA: Schema = JSON.parse(VERIFY_SCHEMA_TEXT);
 
@@ -103,7 +102,7 @@ export function assertVerifyResult(doc: any): void {
 export interface CliRun { code: number | null; stdout: string; stderr: string; leftovers: string[] }
 
 /**
- * Runs `nexus verify <args>` (the source entry) with a throwaway HOME, its own temp directory and no operator
+ * Runs `nexus verify <args>` (see `cliEntry`) with a throwaway HOME, its own temp directory and no operator
  * environment. `leftovers`: what verify left in that temp directory (its scratch trees and verifier output files).
  */
 export function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<CliRun> {
@@ -112,7 +111,7 @@ export function runCli(args: string[], extraEnv: Record<string, string> = {}): P
   const home = makeHome();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-test-tmp-"));
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "src/index.ts", "verify", ...args], {
+    const child = spawn(process.execPath, [...cliEntry(), "verify", ...args], {
       cwd: CLI_DIR,
       env: { ...env, HOME: home, TMPDIR: tmp, XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state"), XDG_CACHE_HOME: path.join(home, ".cache"), ...extraEnv },
       stdio: ["ignore", "pipe", "pipe"],

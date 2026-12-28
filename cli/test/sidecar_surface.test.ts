@@ -88,10 +88,10 @@ describe("continuation and resume", () => {
         model: "m",
         messages: [
           { role: "system", content: "system prompt" },
-          { role: "user", content: "Explain the plan\n\n[Git Status: main (3 uncommitted dirty files)]\n[Active Plan: 1. [in_progress] cache]" },
+          { role: "user", content: "Explain the plan\n\n[Git Status: main (3 uncommitted dirty files)]\n[Active Plan: 1. [in_progress] cache]", nexusReplay: { origin: "user", contextSuffix: "\n\n[Git Status: main (3 uncommitted dirty files)]\n[Active Plan: 1. [in_progress] cache]" } },
           { role: "assistant", content: "## Plan\n\n- first" },
-          { role: "user", content: "[Nexus continuation 1/2] The operator's acceptance requirements are still open." },
-          { role: "user", content: "[Operator steering g1]: prefer an LRU policy" },
+          { role: "user", content: "[Nexus continuation 1/2] The operator's acceptance requirements are still open.", harness: "note" },
+          { role: "user", content: "[Operator steering g1]: prefer an LRU policy", nexusReplay: { origin: "steering" } },
           { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"src/cache.ts"}' } }] } as any,
           { role: "tool", content: "file body", tool_call_id: "c1" } as any,
           { role: "assistant", content: "Done with key sk-test-0123456789abcdefghij0123" },

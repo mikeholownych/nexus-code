@@ -45,3 +45,13 @@ test("session archive publication fails closed while another process owns the st
   manager.appendArchivedHistory("session-two", [{ role: "user", content: "archive revision" }], "compaction-two");
   assert.equal(manager.readArchivedHistory("session-two").messages.length, 1);
 }));
+
+test("session aliases resolve to one physical record and reserved index writes preserve the cache", () => fixture((manager, workspace) => {
+  manager.saveSession({ id: "physical-task", taskId: "physical-task", sessionId: "logical-session", workspace,
+    messages: [{ role: "user", content: "alias" }] } as any);
+  assert.equal(manager.resolveResumeId("logical-session"), "physical-task");
+  const before = fs.readFileSync(manager.getIndexPath());
+  assert.throws(() => manager.saveSession({ id: "index", workspace, messages: [] }), /reserved/i);
+  assert.deepEqual(fs.readFileSync(manager.getIndexPath()), before);
+  assert.equal(manager.loadSession("physical-task")?.sessionId, "logical-session");
+}));

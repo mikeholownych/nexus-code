@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { readJournal } from "./upgrade_journal.js";
+import { acquireReclaimGuard, isSameRealPath, readJournal, releaseReclaimGuard } from "./upgrade_journal.js";
 
 type ManifestFile = { relativePath: string; sha256: string };
 type UninstallLock = { path: string; fd: number; ino: number; token: string };
@@ -105,6 +105,7 @@ function verifyInstall(root: string, prefix: string): string {
     const parts = file.split("/");
     for (let i = 1; i < parts.length; i++) expectedDirectories.add(parts.slice(0, i).join("/"));
   }
+  const realRoot = fs.realpathSync(root);
   for (const relativePath of actual.symlinks) {
     if (expected.has(relativePath)) {
       throw new Error(`Install contains a symbolic link (${relativePath}); nothing was removed.`);
@@ -113,10 +114,10 @@ function verifyInstall(root: string, prefix: string): string {
     let resolved: string;
     try { resolved = fs.realpathSync(full); }
     catch { throw new Error(`Install contains an unresolved symbolic link (${relativePath}); nothing was removed.`); }
-    if (!resolved.startsWith(`${root}${path.sep}`)) {
+    if (!resolved.startsWith(`${realRoot}${path.sep}`)) {
       throw new Error(`Install contains a symbolic link outside the package (${relativePath}); nothing was removed.`);
     }
-    const targetPath = path.relative(root, resolved).split(path.sep).join("/");
+    const targetPath = path.relative(realRoot, resolved).split(path.sep).join("/");
     if (!expected.has(targetPath) && !expectedDirectories.has(targetPath)) {
       throw new Error(`Install contains a symbolic link to an unlisted package path (${relativePath}); nothing was removed.`);
     }
@@ -183,10 +184,12 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
   const prefix = path.dirname(path.dirname(path.dirname(installRoot)));
   const libNexus = path.join(prefix, "lib", "nexus");
   const libNexusStat = fs.lstatSync(libNexus);
-  if (!libNexusStat.isDirectory() || libNexusStat.isSymbolicLink() || fs.realpathSync(libNexus) !== libNexus) {
+  if (!libNexusStat.isDirectory() || libNexusStat.isSymbolicLink() || !isSameRealPath(libNexus, prefix)) {
     throw new Error("Install directory is redirected or not a real directory; nothing was removed.");
   }
   const lock = acquireUninstallLock(libNexus);
+  let guard: ReturnType<typeof acquireReclaimGuard> = null;
+  let retainedGuard: fs.Stats | undefined;
   let result: { removedLauncher: boolean; purgedState: string[] };
   try {
     const packages: string[] = [];
@@ -215,6 +218,16 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
       }
       const stat = fs.lstatSync(candidate);
       if (stat.isSymbolicLink()) throw new Error(`Install tree contains a symbolic link (${name}); nothing was removed.`);
+      if (name === ".upgrade.lock.guard") {
+        if (!stat.isFile() || stat.size !== 0) throw new Error("Invalid reclaim guard; nothing was removed.");
+        guard = acquireReclaimGuard(candidate);
+        if (!guard) throw new Error("The reclaim guard is active; nothing was removed.");
+        retainedGuard = fs.fstatSync(guard.fd);
+        if (retainedGuard.ino !== stat.ino || retainedGuard.dev !== stat.dev || retainedGuard.size !== 0) {
+          throw new Error("Reclaim guard changed during uninstall; nothing was removed.");
+        }
+        continue;
+      }
       if (stat.isDirectory() && (/^v\d+\.\d+\.\d+(?:-[-0-9A-Za-z.]+)?$/.test(name) || /^\.(?:rollback|failed)-[A-Za-z0-9._-]+$/.test(name))) {
         verifyInstall(candidate, prefix);
         packages.push(candidate);
@@ -235,7 +248,7 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     const launcher = path.join(prefix, "bin", "nexus");
     const binDir = path.dirname(launcher);
     const binStat = fs.lstatSync(binDir);
-    if (!binStat.isDirectory() || binStat.isSymbolicLink() || fs.realpathSync(binDir) !== binDir) {
+    if (!binStat.isDirectory() || binStat.isSymbolicLink() || !isSameRealPath(binDir, prefix)) {
       throw new Error("Launcher directory is redirected or not a real directory; nothing was removed.");
     }
     let removeLauncher = false;
@@ -255,15 +268,17 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
 
     // Validate every potentially destructive target before the first mutation.
     const purgeTargets = options.purge ? [path.join(home, ".nexus"), path.join(home, ".config", "nexus")] : [];
-    if (options.purge && fs.realpathSync(home) !== home) throw new Error("Operator home is redirected; state purge was refused.");
-    const configParent = path.join(home, ".config");
-    try {
-      const configStat = fs.lstatSync(configParent);
-      if (!configStat.isDirectory() || configStat.isSymbolicLink() || fs.realpathSync(configParent) !== configParent) {
-        throw new Error("Operator config directory is redirected; state purge was refused.");
+    if (options.purge && (fs.lstatSync(home).isSymbolicLink() || !isSameRealPath(home, path.dirname(home)))) throw new Error("Operator home is redirected; state purge was refused.");
+    if (options.purge) {
+      const configParent = path.join(home, ".config");
+      try {
+        const configStat = fs.lstatSync(configParent);
+        if (!configStat.isDirectory() || configStat.isSymbolicLink() || !isSameRealPath(configParent, home)) {
+          throw new Error("Operator config directory is redirected; state purge was refused.");
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
-    } catch (error: any) {
-      if (error?.code !== "ENOENT") throw error;
     }
     for (const target of purgeTargets) {
       try { fs.lstatSync(target); } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
@@ -278,11 +293,22 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     const purgedState = options.purge ? removeUserState(home) : [];
     result = { removedLauncher: removeLauncher, purgedState };
   } finally {
-    releaseUninstallLock(lock);
+    try { releaseReclaimGuard(guard); }
+    finally { releaseUninstallLock(lock); }
   }
   try { fs.rmdirSync(libNexus); }
   catch (error: any) {
     if (error?.code !== "ENOTEMPTY" && error?.code !== "EEXIST") throw error;
+    // The permanent guard inode must survive for future reclaimers.
+    if (retainedGuard) {
+      const entries = fs.readdirSync(libNexus);
+      if (entries.length === 1 && entries[0] === ".upgrade.lock.guard") {
+        const current = fs.lstatSync(path.join(libNexus, entries[0]));
+        if (current.dev === retainedGuard.dev && current.ino === retainedGuard.ino) {
+          return { removedInstall: installRoot, ...result };
+        }
+      }
+    }
     throw new Error("The install directory changed during uninstall; verified packages and launcher were removed, but the directory now contains a concurrent upgrade. Inspect it before retrying.");
   }
   return { removedInstall: installRoot, ...result };

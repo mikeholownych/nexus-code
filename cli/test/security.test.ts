@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { SecurityManager } from "../src/security.js";
 import { RustCoreBridge } from "../src/tools.js";
+import { executeMemoryCommand } from "../src/memory_command.js";
 
 async function withWorkspace(run: (ws: string) => Promise<void>): Promise<void> {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-security-test-"));
@@ -126,6 +127,103 @@ describe("ACC-TRUST-09: protected paths matching covers .env* and canonical, cas
         bridge.shutdown();
       }
     });
+  });
+});
+
+describe("memory stores are protected from model file tools", () => {
+  test("SecurityManager protects project and operator memory roots, including inside the workspace", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-security-home-"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      await withWorkspace(async (ws) => {
+        const sm = new SecurityManager(ws);
+        for (const target of [
+          ".nexus/memory/facts.jsonl",
+          path.join(ws, ".nexus", "memory", "working_state.json"),
+          path.join(ws, ".nexus", "memory", "sessions", "session.json"),
+          path.join(ws, ".nexus", "memory", "delete_state.json"),
+          path.join(ws, ".nexus", "memory", "archive", "evicted.jsonl"),
+          path.join(ws, ".nexus", "memory", "transaction.json"),
+          path.join(home, ".nexus", "memory", "user_facts.jsonl"),
+          path.join(home, ".nexus", "memory", "delete_state.json"),
+        ]) {
+          assert.equal(sm.isPathProtected(target).protected, true, target);
+        }
+        assert.equal(sm.isPathProtected("src/index.ts").protected, false);
+        const homeWorkspace = new SecurityManager(home);
+        assert.equal(homeWorkspace.isPathProtected(".nexus/memory/user_facts.jsonl").protected, true);
+        assert.equal(homeWorkspace.isPathProtected(path.join(home, ".nexus", "memory", "facts.jsonl")).protected, true);
+        assert.equal(homeWorkspace.isPathProtected("notes.txt").protected, false);
+      });
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("RustCoreBridge refuses memory writes while normal edits and authorized memory commands work", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-security-home-"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      await withWorkspace(async (ws) => {
+        const options = { workspace: ws, homeDir: home, trusted: true, now: new Date("2026-12-20T12:00:00.000Z") };
+        const preview = JSON.parse(executeMemoryCommand('add invariant "Authorized project memory fact" --json', options).output);
+        const confirmed = executeMemoryCommand(`add invariant "Authorized project memory fact" --json --confirm ${preview.revision}`, options);
+        assert.equal(confirmed.success, true, confirmed.output);
+        const factsPath = path.join(ws, ".nexus", "memory", "facts.jsonl");
+        const factsBefore = fs.readFileSync(factsPath);
+        const bridge = new RustCoreBridge(ws);
+        try {
+          const normalWrite = await bridge.executeTool("write_file", { path: "normal.txt", content: "hello\n" });
+          assert.equal(normalWrite.success, true, JSON.stringify(normalWrite));
+          const normalEdit = await bridge.executeTool("edit_file", { path: "normal.txt", old_content: "hello", new_content: "world" });
+          assert.equal(normalEdit.success, true, JSON.stringify(normalEdit));
+          assert.equal(fs.readFileSync(path.join(ws, "normal.txt"), "utf8"), "world\n");
+          const memoryPaths = [
+            ".nexus/memory/facts.jsonl",
+            ".nexus/memory/working_state.json",
+            ".nexus/memory/sessions/session-1.json",
+            ".nexus/memory/delete_state.json",
+            ".nexus/memory/archive/evicted.jsonl",
+          ];
+          for (const target of memoryPaths) {
+            const write = await bridge.executeTool("write_file", { path: target, content: '{"schemaVersion":1}\n' });
+            assert.equal(write.success, false, `${target} write must be refused`);
+            assert.match(write.error ?? "", /Security Policy Violation/i);
+          }
+          const edit = await bridge.executeTool("edit_file", { path: ".nexus/memory/facts.jsonl", old_content: "Authorized", new_content: "Tampered" });
+          assert.equal(edit.success, false);
+          const remove = await bridge.executeTool("delete_file", { path: ".nexus/memory/facts.jsonl" });
+          assert.equal(remove.success, false);
+          assert.deepEqual(fs.readFileSync(factsPath), factsBefore, "authorized memory content is unchanged by refused model writes");
+          assert.equal(fs.existsSync(path.join(ws, ".nexus", "memory", "working_state.json")), false);
+          assert.equal(fs.existsSync(path.join(ws, ".nexus", "memory", "delete_state.json")), false);
+        } finally {
+          bridge.shutdown();
+        }
+
+        const homeOptions = { workspace: home, homeDir: home, trusted: true, now: new Date("2026-12-20T12:00:00.000Z") };
+        const globalPreview = JSON.parse(executeMemoryCommand('add invariant "Authorized operator memory fact" --global --json', homeOptions).output);
+        const globalConfirmed = executeMemoryCommand(`add invariant "Authorized operator memory fact" --global --json --confirm ${globalPreview.revision}`, homeOptions);
+        assert.equal(globalConfirmed.success, true, globalConfirmed.output);
+        const homeBridge = new RustCoreBridge(home);
+        try {
+          const userFacts = path.join(home, ".nexus", "memory", "user_facts.jsonl");
+          const before = fs.readFileSync(userFacts);
+          const refused = await homeBridge.executeTool("write_file", { path: ".nexus/memory/user_facts.jsonl", content: '{"schemaVersion":1}\n' });
+          assert.equal(refused.success, false);
+          assert.match(refused.error ?? "", /Security Policy Violation/i);
+          assert.deepEqual(fs.readFileSync(userFacts), before);
+        } finally {
+          homeBridge.shutdown();
+        }
+      });
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

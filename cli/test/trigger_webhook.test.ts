@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { allowedHostNames, ReplayCache, webhookSignature, webhookSigningInput, WebhookListener, type WebhookDelivery, type WebhookOptions } from "../src/core/trigger_webhook.js";
 import { post, signed } from "./helpers/trigger_fixture.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const SECRET = Buffer.from("0123456789abcdef0123456789abcdef");
 const KEY = "0123456789ab";
@@ -103,7 +104,7 @@ test("a body over the cap is refused with 413 before it is buffered whole, decla
       });
       let text = "";
       socket.on("data", (c) => (text += c));
-      socket.on("error", () => resolve(text));
+      socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); resolve(text); });
       socket.on("close", () => resolve(text));
       setTimeout(() => socket.destroy(), 3_000).unref();
     });
@@ -120,7 +121,7 @@ test("a slow body and slow headers (slow-loris) are cut off by the timeouts", as
       await new Promise<void>((resolve) => {
         const socket = net.connect(port, "127.0.0.1", () => socket.write(head));
         socket.resume();
-        socket.on("error", () => resolve());
+        socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); resolve(); });
         socket.on("close", () => resolve());
         setTimeout(() => { socket.destroy(); resolve(); }, 8_000).unref();
       });
@@ -143,7 +144,7 @@ test("a Host header that is not a loopback name (DNS rebinding) is refused, even
       let text = "";
       socket.on("data", (c) => (text += c));
       socket.on("close", () => resolve(text));
-      socket.on("error", () => resolve(text));
+      socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); resolve(text); });
     });
     assert.match(noHost, /^HTTP\/1\.[01] 401/, "a request with no Host header at all is refused too");
     assert.equal(deliveries.length, 0);
@@ -184,7 +185,7 @@ test("oversized headers and a global connection cap are enforced", async () => {
     const closed: boolean[] = [];
     for (let i = 0; i < 4; i++) {
       const s = net.connect(port, "127.0.0.1");
-      s.on("error", () => undefined);
+      s.on("error", (error) => expectCode(error, "ECONNRESET", "EPIPE"));
       s.on("close", () => closed.push(true));
       sockets.push(s);
       await new Promise((r) => setTimeout(r, 60));
@@ -297,7 +298,7 @@ test("one address cannot hold every connection slot: a per-address cap closes th
     const closed: number[] = [];
     for (let i = 0; i < 5; i++) {
       const s = net.connect(port, "127.0.0.1");
-      s.on("error", () => undefined);
+      s.on("error", (error) => expectCode(error, "ECONNRESET", "EPIPE"));
       s.on("close", () => closed.push(i));
       sockets.push(s);
       await new Promise((r) => setTimeout(r, 50));

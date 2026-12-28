@@ -1,3 +1,5 @@
+import { isGoalOperation } from "./goal_operation_identity.js";
+import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
@@ -55,11 +57,16 @@ export type { AgentExecutorOptions } from "./operation_runner_execution.js";
 
 
 export interface UnitRunContext {
+  /** Process local display events for this unit. */
+  onDelegateDetail?(kind: import("../protocol.js").ChildKind, text: string): void;
   preparedInputs?: Record<string,string>;
   signal?: AbortSignal;
   objective: string;
   /** The durable operation this unit belongs to. */
   operationId?: string;
+  memoryBatch?: object;
+  memoryWorkspace?: string;
+  memoryEvidenceRefs?: readonly string[];
   /** Persisted operator cap; applies to this unit before any inference or tool dispatch. */
   maxToolInvocations?: number;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
@@ -119,11 +126,14 @@ export interface WorkUnitExecutor {
   probe?(resource: ResourceDescriptor, signal?: AbortSignal): Promise<{ available: boolean; failure?: InferenceFailure }>;
   /** Re-reads provider catalogs, if enabled. */
   refresh?(registry: ResourceRegistry, signal?: AbortSignal): Promise<void>;
+  /** Whether a persisted unit task still holds an unresolved operation requiring operator authorization. */
+  taskHasUnresolvedOperation?(taskId: string): boolean;
+  taskUnresolvedOperationDetails?(taskId: string): { toolName?: string; completedAt?: string } | undefined;
 }
 
 export interface OperationRunnerOptions {
   /** A process-local presentation observer. No raw inputs or inferred permission crosses this boundary. */
-  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string}): void;
+  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string; detail?: {kind: import("../protocol.js").ChildKind; text: string}}): void;
   executor: WorkUnitExecutor;
   clock?: RecoveryClock;
   persist(state: DurableOperationState): void;
@@ -220,8 +230,7 @@ const QUALITY_REVIEWER_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "secu
 const QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX = "Paused before dispatch by operation inference admission: ";
 
 function latestQualityReview(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun | undefined {
-  return record.reviewRuns.filter((run) => run.role === role)
-    .reduce<QualityReviewRun | undefined>((latest, run) => !latest || Date.parse(run.startedAt) >= Date.parse(latest.startedAt) ? run : latest, undefined);
+  return record.reviewRuns.filter((run) => run.role === role).at(-1);
 }
 
 export class OperationRunner {
@@ -277,13 +286,13 @@ export class OperationRunner {
       return this.state;
     }
     const combinedSignal = signal ? AbortSignal.any([signal, budgetController.signal]) : budgetController.signal;
-    const timer = setTimeout(() => {
+    const timer = Number.isFinite(remainingMs) ? setTimeout(() => {
       this.activeBudgetExpired = true;
       budgetController.abort(new Error("operation active-time budget exhausted"));
-    }, remainingMs);
+    }, remainingMs) : undefined;
     // The budget timer must not keep a process alive after an operation runner is abandoned.
     // Active work (inference, subprocesses, waits) owns its own handles; the timer only bounds it.
-    timer.unref();
+    timer?.unref();
     const onAbort = () => {
       if (this.activeBudgetExpired) return;
       clearTimeout(timer);
@@ -306,9 +315,19 @@ export class OperationRunner {
     }
   }
 
+  /** Cancels an operation that is already at a durable safe boundary, without starting its scheduler. */
+  cancelAtSafeBoundary(): DurableOperationState {
+    if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED") return this.state;
+    if (this.state.units.some((unit) => unit.status === "RUNNING")) {
+      throw new Error(`operation ${this.state.id} has an unsettled work unit; reconcile it before cancellation`);
+    }
+    return this.cancelled();
+  }
+
   /** Starts or conservatively recovers the operation's active wall-time interval. */
   private beginActiveElapsedBudget(): number | undefined {
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return Infinity;
     const now = this.clock.now();
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(cap) || cap < 1) {
       this.pauseForUnmeasuredActiveBudget();
@@ -319,19 +338,11 @@ export class OperationRunner {
       this.pauseForUnmeasuredActiveBudget();
       return undefined;
     }
-    if (!this.state.activeElapsedHistoryComplete) {
-      const createdAt = Date.parse(this.state.createdAt);
-      // Legacy records lack interval checkpoints. Charge their full age rather than silently starting at zero.
-      elapsed = Math.max(elapsed, Number.isFinite(createdAt) && createdAt <= now ? now - createdAt : cap);
-    } else if (this.state.activeSinceMs !== undefined) {
-      if (!Number.isSafeInteger(this.state.activeSinceMs) || now < this.state.activeSinceMs) elapsed = cap;
-      else elapsed += now - this.state.activeSinceMs;
-    }
-    if (!Number.isSafeInteger(elapsed) || elapsed < 0) elapsed = cap;
-    this.state.activeElapsedMs = Math.min(MAX_OPERATION_ACTIVE_MS, elapsed);
+    // Resume only recorded intervals. An open marker spans an unknown amount of downtime.
+    if (this.state.activeSinceMs !== undefined) this.state.activeElapsedHistoryComplete = false;
     delete this.state.activeSinceMs;
     if (elapsed >= cap) {
-      this.pauseForActiveBudget(cap, this.state.activeElapsedHistoryComplete ? undefined : "conservative elapsed-time history estimate");
+      this.pauseForActiveBudget(cap, this.state.activeElapsedHistoryComplete ? undefined : "recorded active intervals only");
       return undefined;
     }
     this.activeElapsedSinceMs = now;
@@ -344,6 +355,7 @@ export class OperationRunner {
   private checkpointActiveElapsed(now: number): void {
     if (this.activeElapsedSinceMs === undefined) return;
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return;
     let elapsed = this.state.activeElapsedMs;
     if (!Number.isSafeInteger(now) || now < this.activeElapsedSinceMs) elapsed = cap;
     else elapsed += now - this.activeElapsedSinceMs;
@@ -357,7 +369,7 @@ export class OperationRunner {
     }
   }
 
-  /** Closes the active interval on every normal return; a persisted open interval is charged on crash recovery. */
+  /** Closes the active interval on every normal return; recovery discards any uncheckpointed tail. */
   private finishActiveElapsedBudget(): void {
     if (this.activeElapsedSinceMs === undefined) return;
     this.checkpointActiveElapsed(this.clock.now());
@@ -377,11 +389,13 @@ export class OperationRunner {
 
   private pauseForUnmeasuredActiveBudget(): void {
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return;
     this.state.activeElapsedMs = cap;
     this.pauseForActiveBudget(cap, "cannot establish a trustworthy elapsed-time history");
   }
 
-  private pauseForActiveBudget(cap: number, detail?: string): boolean {
+  private pauseForActiveBudget(cap: number | undefined, detail?: string): boolean {
+    if (cap === undefined) return false;
     if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED" || this.state.status === "PAUSED") return false;
     const elapsed = Math.min(cap, this.state.activeElapsedMs);
     const reason = `Paused: operation active-time budget exhausted (${elapsed} of ${cap} ms${detail ? `; ${detail}` : ""}). Raise the cap with 'nexus operation budget ${this.state.id} --max-total-active-minutes <n>', then resume, or cancel the operation.`;
@@ -517,14 +531,25 @@ export class OperationRunner {
     await this.recoverPendingIntegrations(signal);
     if (this.preservePendingProviderRequestOnPause || this.operationBudgetAdmissionPaused) return this.state;
     this.reconcileIntegrated();
-    this.scheduler.reconcileInterruptedRuns();
+    this.scheduler.reconcileInterruptedRuns((unit) => {
+      if (!unit.agentTaskId) return false;
+      if (unit.pendingDecision && (unit.pendingDecision.restart || /^continue after inspection$/i.test(unit.pendingDecision.label))) return false;
+      try {
+        const unresolved = this.opts.executor.taskHasUnresolvedOperation?.(unit.agentTaskId) === true
+          || this.opts.executor.taskUnresolvedOperationDetails?.(unit.agentTaskId) !== undefined;
+        if (!unresolved) return false;
+        return this.opts.executor.taskUnresolvedOperationDetails?.(unit.agentTaskId) ?? true;
+      } catch {
+        return false;
+      }
+    });
     // Persist every interrupted-run accounting transition before the first revalidation await.
     this.save();
-    if (!this.state.historyKnown) {
+    if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
       this.pauseForUnknownInferenceHistory();
       return this.state;
     }
-    if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+    if (this.state.policy.maxInferenceCalls !== undefined && this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
       this.pauseForInferenceSubmissionBudget();
       return this.state;
     }
@@ -532,7 +557,7 @@ export class OperationRunner {
       await this.revalidator.revalidate(signal);
     } else await this.revalidator.refresh(signal);
     this.save();
-    const maxIterations = this.opts.maxIterations ?? 10_000;
+    const maxIterations = this.opts.maxIterations ?? Infinity;
     for (let i = 0; i < maxIterations; i++) {
       if (signal?.aborted) return this.stopForAbort();
       let d: Decision;
@@ -556,15 +581,25 @@ export class OperationRunner {
         return this.state;
       }
       if (d.kind === "run") {
+        const limit = this.state.policy.maxAgentRuns;
+        const used = this.state.units.reduce((total, unit) => total + unit.runs, 0);
+        if (limit !== undefined && used >= limit) {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Operator turn limit reached (${used}/${limit} work unit starts).`;
+          this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, { detail: { reason: "turn_limit", used, limit } });
+          this.save();
+          return this.state;
+        }
+        const assignments = limit === undefined ? d.assignments : d.assignments.slice(0, limit - used);
         // Prepare every assignment before starting any: a unit whose isolated worktree vanished, or whose resource
         // needs revalidation, is handled here without leaving its batch-mates half-started.
-        if (!this.prepareBatch(d.assignments)) {
+        if (!this.prepareBatch(assignments)) {
           this.scheduler.finish({kind:"blocked", decisions: this.state.units.flatMap(u => u.blocked ? [u.blocked.decision] : [])});
           this.save();
           return this.state;
         }
         const ready: Assignment[] = [];
-        for (const assignment of d.assignments) {
+        for (const assignment of assignments) {
           const unit = assignment.unit;
           if (this.git) {
             // An authorized restart recreates the worktree; only a unit without that authorization fails closed here.
@@ -724,6 +759,18 @@ export class OperationRunner {
           return this.state;
         }
         const requiredUnits = new Set(this.state.units.filter((unit) => !unit.dropped && unit.required !== false).map((unit) => unit.id));
+        const finalFailure = await this.git?.verifyFinalChecks(this.state.integrations ?? [], requiredUnits, signal);
+        if (signal?.aborted) return this.stopForAbort();
+        if (finalFailure) {
+          const { reason, unitId, checks, binding } = finalFailure;
+          if (unitId && binding) {
+            this.scheduler.emit("INTEGRATION_REJECTED", `The integrated tree was not accepted: ${reason.split("\n")[0]}`, {
+              unitId, detail: { unitId, conflictWith: [], checks, verificationBinding: binding },
+            });
+          }
+          this.blockOnGit(reason, "Correct the cause, then resume to run the final checks again.");
+          return this.state;
+        }
         const verificationProblem = this.git?.completionVerificationProblem(this.state.integrations ?? [], requiredUnits);
         if (verificationProblem) {
           this.blockOnGit(verificationProblem);
@@ -780,6 +827,8 @@ export class OperationRunner {
     providerLeases: Map<string, ResourceSlotLease>,
     signal?: AbortSignal,
   ): Promise<void> {
+    const memoryBatch = {};
+    const completedMemoryUnits = new Set<string>();
     await Promise.all(assignments.map(async (assignment) => {
       if (signal?.aborted) {
         // Aborted after this unit was started but before its executor ran. A budget expiry is a durable pause, so the
@@ -803,6 +852,7 @@ export class OperationRunner {
           owed.get(assignment.unit.id),
           signal,
           () => providerLeases.get(assignment.unit.id)?.release(),
+          memoryBatch,
         );
       } catch (error: any) {
         const reason = error?.message ?? String(error);
@@ -832,9 +882,13 @@ export class OperationRunner {
       if (this.preservePendingProviderRequestOnPause) return;
       if (this.operationBudgetAdmissionPaused && this.state.git?.units[assignment.unit.id]?.pendingIntegration) return;
       this.scheduler.apply(assignment.unit.id, result);
-      if (result.kind === "completed") this.publishCompletion(assignment.unit);
+      if (result.kind === "completed") {
+        completedMemoryUnits.add(assignment.unit.id);
+        this.publishCompletion(assignment.unit);
+      }
       this.save();
     }));
+    if (!signal?.aborted && this.state.status !== "CANCELLED") flushChildFindings(memoryBatch, completedMemoryUnits);
   }
 
   private async execute(
@@ -842,6 +896,7 @@ export class OperationRunner {
     messages?: OperationMessage[],
     signal?: AbortSignal,
     releaseProviderLease?: () => void,
+    memoryBatch?: object,
   ): Promise<UnitRunResult> {
     const { unit, resource } = d;
     let workspace: string | undefined;
@@ -891,7 +946,19 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
+      // Left out when nobody follows the units: collecting the details starts a gate inspection after every tool call.
+      ...(this.opts.onDelegate ? { onDelegateDetail: (kind, text) => {
+        if (!unit.role) return;
+        try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
+        catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
+      } } : {}),
       operationId: this.state.id,
+      memoryBatch,
+      memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,
+      memoryEvidenceRefs: unit.dependsOn.flatMap(id => {
+        const index = this.state.units.findIndex(u => u.id === id && u.status === "COMPLETE");
+        return index < 0 ? [] : [`operation/${this.state.id}/unit/${index}`];
+      }),
       ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
         ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
         : {}),
@@ -1009,7 +1076,7 @@ export class OperationRunner {
             objective: this.state.objective,
             unit,
             repositoryRoot: this.state.git!.repoRoot,
-            candidate: frozenCandidate,
+            candidate: this.git.reviewCandidate(frozenCandidate),
             checkConfiguration: {
               verificationChecks: this.state.git!.verificationChecks ?? [],
               integrationVerifiers: this.state.git!.integrationVerifiers ?? [],
@@ -1230,7 +1297,7 @@ export class OperationRunner {
   }
 
   private reserveInferenceSubmission(estimatedInputTokens?: number, requestedOutputTokens?: number): number | undefined {
-    if (!this.state.historyKnown) {
+    if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
       try {
         this.pauseForUnknownInferenceHistory();
       } catch (error: any) {
@@ -1239,7 +1306,7 @@ export class OperationRunner {
       throw new OperationInferenceAdmissionError("history_unknown", this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.");
     }
     const cap = this.state.policy.maxInferenceCalls;
-    if (this.state.status === "PAUSED" || this.state.inferenceCalls >= cap) {
+    if (this.state.status === "PAUSED" || (cap !== undefined && this.state.inferenceCalls >= cap)) {
       try {
         this.pauseForInferenceSubmissionBudget();
       } catch (error: any) {
@@ -1543,14 +1610,13 @@ export class OperationRunner {
       candidate.binding.sourceUnitId === unit.id && candidate.binding.candidateRevision === frozenCandidate.candidateRevision);
     if (!record) return this.qualityReviewFailure(unit, "the frozen candidate has no durable quality record");
     const definitions = this.state.git?.verificationChecks ?? [];
-    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? []);
+    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? [], unit.id);
     if (!checks.length) return this.qualityReviewFailure(unit, "no mandatory trusted typed verification checks are configured");
 
     for (const required of checks) {
       const definition = definitions.find((candidate) => candidate.id === required.checkId);
       if (!definition) return this.qualityReviewFailure(unit, `trusted verification definition '${required.checkId}' is missing`);
-      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId)
-        .reduce<QualityCheckRun | undefined>((current, run) => !current || Date.parse(run.startedAt) >= Date.parse(current.startedAt) ? run : current, undefined);
+      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId).at(-1);
       if (latest) {
         if (latest.outcome === "PENDING") {
           try {
@@ -1627,7 +1693,7 @@ export class OperationRunner {
     let diff: ReturnType<OperationGit["qualityReviewDiff"]>;
     let baseInstructions: ReturnType<typeof materializeQualityBaseInstructions>;
     try {
-      diff = this.git!.qualityReviewDiff(unit.id, frozenCandidate);
+      diff = this.git!.qualityReviewDiff(unit.id, this.git!.reviewCandidate(frozenCandidate));
       baseInstructions = materializeQualityBaseInstructions(this.state.git!.repoRoot, binding);
     } catch (error: any) {
       return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
@@ -1715,13 +1781,13 @@ export class OperationRunner {
         }
       }
 
-      if (!this.state.historyKnown) {
+      if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
         lease?.release();
         this.pauseForUnknownInferenceHistory();
         this.operationBudgetAdmissionPaused = true;
         return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.", failure: "history_unknown" };
       }
-      if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+      if (this.state.policy.maxInferenceCalls !== undefined && this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
         lease?.release();
         this.pauseForInferenceSubmissionBudget();
         return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference submission budget exhausted; no provider request was sent.", failure: "budget_exhausted" };
@@ -1974,7 +2040,7 @@ export class OperationRunner {
     const previouslyUsedInvocationIds = new Set(this.state.qualityChanges
       .filter((candidate) => candidate.binding.changeId !== binding.changeId)
       .flatMap((candidate) => candidate.reviewRuns.map((run) => run.invocationId)));
-    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? []);
+    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? [], unit.id);
     const expectedCheckConfigDigest = qualityCheckConfigurationSha256({
       verificationChecks: this.state.git?.verificationChecks ?? [],
       integrationVerifiers: this.state.git?.integrationVerifiers ?? [],
@@ -2012,7 +2078,20 @@ export class OperationRunner {
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
-    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateRequired()) {
+    let covered: FrozenOperationCandidate | undefined;
+    if (this.qualityGateRequired()) {
+      try {
+        covered = this.git!.reviewCandidate(frozenCandidate);
+      } catch (error: unknown) {
+        return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    if (covered && covered.changedPaths.length > 0) {
+      const record = this.state.qualityChanges.find((change) =>
+        change.binding.sourceUnitId === unit.id && change.binding.candidateRevision === frozenCandidate.candidateRevision);
+      if (record && record.binding.baseRevision !== covered.baseRevision) {
+        return this.qualityReviewFailure(unit, "the recorded quality evidence covers only part of the unit's commits and cannot accept it");
+      }
       const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
       if (checkFailure) return checkFailure;
       const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, signal);
@@ -2177,7 +2256,17 @@ export class OperationRunner {
     const receipts = this.state.integrations ?? [];
     for (const receipt of receipts) {
       const unit = this.state.units.find((candidate) => candidate.id === receipt.unitId);
-      if (!unit || unit.status !== "RUNNING") continue;
+      if (!unit || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE")) continue;
+      const frozen = this.state.git?.units[unit.id]?.frozenCandidate;
+      if (frozen && frozen.candidateRevision !== receipt.commit) {
+        this.scheduler.block(unit, {
+          cause: "INTEGRATION_FAILED",
+          reason: "a durable integration receipt does not match this unit's frozen candidate",
+          question: `${unit.title} has a receipt for a different candidate. Inspect the operation history before retrying or stopping.`,
+          options: [{ label: "stop the operation", action: { kind: "cancel_operation" } }],
+        });
+        continue;
+      }
       unit.status = "COMPLETE";
       if (this.git?.unitState(unit.id)) delete this.git.unitState(unit.id)!.pendingIntegration;
       unit.result = {
@@ -2185,6 +2274,7 @@ export class OperationRunner {
         completedAt: receipt.mergedAt,
         resourceId: unit.assignment?.resourceId ?? "unknown",
         outcome: receipt.outcome,
+        ...(receipt.tests ? { verification: { ...receipt.tests } } : {}),
       };
       this.git?.disposeUnit(unit.id);
       this.scheduler.emit("WORK_COMPLETED", `${unit.id} completed before the restart and is already integrated.`, {
@@ -2201,7 +2291,7 @@ export class OperationRunner {
     for (const unit of this.state.units) {
       const gitUnit = this.state.git.units[unit.id];
       const pending = gitUnit?.pendingIntegration;
-      if (!pending || !gitUnit.frozenCandidate || unit.status !== "RUNNING" || unit.pendingDecision || unit.dropped) continue;
+      if (!pending || !gitUnit.frozenCandidate || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE") || unit.pendingDecision || unit.dropped) continue;
       const result: Extract<UnitRunResult, { kind: "completed" }> = {
         kind: "completed",
         summary: pending.summary,
@@ -2225,20 +2315,20 @@ export class OperationRunner {
     for (const entry of this.git?.preservedWorktrees(unitIds) ?? []) {
       this.scheduler.emit(
         "WORKTREE_RETAINED",
-        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.reason === "dirty" ? "uncommitted changes" : "ignored files only"}).`,
+        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.detail ?? (entry.reason === "dirty" ? "uncommitted changes" : "ignored files only")}).`,
         { unitId: entry.unitId, detail: { worktree: entry.worktree, reason: entry.reason } },
       );
     }
   }
 
-  private blockOnGit(reason: string): void {
+  private blockOnGit(reason: string, remedy = "Restore the integration branch/worktree, then resume."): void {
     this.scheduler.finish({
       kind: "blocked",
       decisions: [{
         id: "operation#git",
         unitId: "*",
         cause: "INTEGRATION_FAILED",
-        question: `${reason} Restore the integration branch/worktree, then resume.`,
+        question: `${reason} ${remedy}`,
         options: [{ id: "1", label: "resume after fixing the integration state", action: { kind: "keep_waiting" } }],
       }],
     });
@@ -2248,7 +2338,10 @@ export class OperationRunner {
   private cancelled(): DurableOperationState {
     this.scheduler.cancel();
     this.reportPreservedWorktrees();
-    this.git?.disposeAllUnits();
+    const pending = Object.entries(this.state.git?.units ?? {})
+      .filter(([, unit]) => Boolean(unit.pendingIntegration && unit.frozenCandidate))
+      .map(([unitId]) => unitId);
+    this.git?.disposeAllUnits(pending);
     this.save();
     return this.state;
   }
@@ -2282,7 +2375,11 @@ export class OperationExistsError extends Error {
 
 export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
   store: OperationStore;
+  /** Internal offline qualification seam. No CLI or provider routing enables it. */
+  offlineRemoteJournal?: true;
   signal?: AbortSignal;
+  /** Set by the goal lifecycle driver after goal-specific validation. */
+  goalDriver?: boolean;
   /**
    * How the passed `state` relates to the stored record, decided under the driver lock. Omitted: the
    * caller manages the record itself (library callers that hold an authoritative in-memory state).
@@ -2301,6 +2398,23 @@ export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
 export function currentBootId(): string | undefined {
   try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; }
   catch { return undefined; }
+}
+
+/** Runs the entry's preparation. An accepted plan that is refused before its admission stays paused with the reason. */
+function prepareOrHold(state: DurableOperationState, store: OperationStore, prepare?: (state: DurableOperationState) => void): void {
+  try {
+    prepare?.(state);
+    if (state.git?.admissionPending) throw new Error(`The approved plan of ${state.id} was never admitted. Resume it with: /batch resume ${state.id}`);
+  } catch (error) {
+    // Nothing was dispatched. Saying RUNNING here would let a later resume skip the refused checks.
+    if (state.git?.admissionPending) {
+      state.status = "PAUSED";
+      state.pauseReason = `Not started: ${error instanceof Error ? error.message : String(error)}`;
+      state.updatedAt = new Date().toISOString();
+      store.save(state);
+    }
+    throw error;
+  }
 }
 
 /** Persists the stale-driver verdict (pause with its reason and an event) when the recorded driver is not provably alive. */
@@ -2428,8 +2542,9 @@ function reconcileExistingDriver(
   resumeAfterDecision: boolean | undefined,
   runnerOpts: Omit<DriveOptions, "store" | "signal" | "entry" | "prepare" | "resumeAfterDecision">,
 ): DurableOperationState | undefined {
-  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   refuseLiveForeignDriver(state);
+  if (state.blocked?.decisions?.some((decision) => decision.unitId === "*") && resumeAfterDecision !== true) return state;
+  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   pauseForStaleDriver(state);
   if (hasStaleDriverPause(state)) {
     const reviewFailure = settleStaleQualityReviews(state, store);
@@ -2462,6 +2577,9 @@ function verifyPersistedOperationPolicy(
   id: string,
 ): void {
   const mismatches: string[] = [];
+  if (persisted.maxAgentRuns !== expected.maxAgentRuns) {
+    mismatches.push(`maxAgentRuns expected ${expected.maxAgentRuns ?? "unlimited"}, read ${persisted.maxAgentRuns ?? "unlimited"}`);
+  }
   if (persisted.maxInferenceCalls !== expected.maxInferenceCalls) {
     mismatches.push(`maxInferenceCalls expected ${expected.maxInferenceCalls}, read ${persisted.maxInferenceCalls}`);
   }
@@ -2479,12 +2597,18 @@ function verifyPersistedOperationPolicy(
   }
 }
 
+function assertGoalDriver(state: DurableOperationState, goalDriver?: boolean): void {
+  if (!goalDriver && isGoalOperation(state))
+    throw new Error("Goal operations must be resumed through the goal lifecycle");
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
-  const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
+  const { store, signal, entry, prepare, resumeAfterDecision, goalDriver, offlineRemoteJournal, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
     if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
     if (entry === "existing") state = store.load(state.id);
+    assertGoalDriver(state, goalDriver);
     const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
     if (reconciled) return reconciled;
     // Admission is a durability barrier: persist the complete objective and effective policy before `prepare` can
@@ -2495,17 +2619,18 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       const readBack = store.load(state.id);
       verifyPersistedOperationPolicy(state.policy, readBack.policy, state.id);
     }
-    prepare?.(state);
+    prepareOrHold(state, store, prepare);
     if (hasStaleDriverPause(state)) {
       store.save(state);
       return state;
     }
     if (state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
     else clearDriver(state);
-    const result = await new OperationRunner(state, { ...runnerOpts, store, persist: (s) => store.save(s) }).run(signal);
-    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED") {
+    const persist = (s: DurableOperationState) => offlineRemoteJournal ? store.saveDriverProgress(s) : store.save(s);
+    const result = await new OperationRunner(state, { ...runnerOpts, store, persist }).run(signal);
+    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED" || result.status === "WAITING") {
       clearDriver(result);
-      store.save(result);
+      persist(result);
     }
     return result;
   } finally {

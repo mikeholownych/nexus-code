@@ -15,6 +15,10 @@ const hasExplicitTimeout = configuredTimeoutSecs > 0;
 const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
 const report = (message) => fs.writeSync(3, `${JSON.stringify(message)}\n`);
 
+// Nested fixture runners may deliberately fail. Only the outer driver owns
+// the job's failure records. Its test processes inherit this marker.
+const outerDriver = !process.env.NEXUS_TEST_DRIVER_ACTIVE;
+process.env.NEXUS_TEST_DRIVER_ACTIVE = "1";
 const stream = run({ files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"] });
 let timer;
 let tail = [];
@@ -52,7 +56,13 @@ stream.on("test:dequeue", (e) => {
 stream.on("test:stdout", (e) => lastLines(e.message));
 stream.on("test:stderr", (e) => lastLines(e.message));
 stream.on("test:pass", (e) => lastLines(`ok ${e.name}`));
-stream.on("test:fail", (e) => lastLines(`not ok ${e.name}`));
+stream.on("test:fail", (e) => {
+  lastLines(`not ok ${e.name}`);
+  if (!outerDriver || e.details?.error?.failureType === "subtestsFailed") return;
+  // One write per event keeps workers independent of spec summary ordering.
+  const worker = Number(process.env.NEXUS_TEST_SHARD) || 1;
+  process.stdout.write(`\n[nexus-test-failure-v1] ${JSON.stringify({ worker, name: e.name })}\n`);
+});
 let counts = { tests: 0, failed: 0 };
 stream.on("test:summary", (e) => { if (!e.file) counts = e.counts; });
 const output = stream.compose(new spec());

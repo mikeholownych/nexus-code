@@ -263,6 +263,8 @@ export class KnowledgeSuggestions {
     scope: string;
     evidence: ReadonlyMap<string, KnowledgeEvidence>;
     inference?: KnowledgeInferenceProvenance;
+    revalidate?: () => void;
+    deduplicate?: boolean;
   }): KnowledgeSuggestion {
     const proposal = normalizeProposal(input);
     checkProtectedContent(proposal);
@@ -272,6 +274,7 @@ export class KnowledgeSuggestions {
       checkProtectedContent(inference);
     }
     return this.update((records, now) => {
+      binding?.revalidate?.();
       checkPathScopes(this.workspace, proposal.paths ?? []);
       const scope = inspectScope(this.workspace);
       if (binding && binding.scope !== sha256(scope)) throw new Error("Workspace changed while generating the knowledge suggestion");
@@ -286,6 +289,13 @@ export class KnowledgeSuggestions {
         }
         return { ref, source: resolved.source, revision: resolved.revision };
       });
+      if (binding?.deduplicate) {
+        // A record from another candidate or other evidence is a different claim: reusing it would drop the new evidence.
+        const duplicate = records.find(entry => sha256(entry.scope) === sha256(scope) && !entry.invalidation &&
+          sha256(entry.evidence ?? []) === sha256(evidence) && entry.proposal?.category === proposal.category &&
+          entry.proposal.value === proposal.value && JSON.stringify(entry.proposal.paths ?? []) === JSON.stringify(proposal.paths ?? []));
+        if (duplicate) return this.present(duplicate, scope, now);
+      }
       const contentDigest = sha256(proposal);
       const id = suggestionId(contentDigest, scope, evidence);
       const prior = records.find((entry) => entry.id === id);

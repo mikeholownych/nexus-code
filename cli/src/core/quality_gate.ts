@@ -108,12 +108,18 @@ export interface QualityGatePolicy {
   previouslyUsedInvocationIds?: ReadonlySet<string>;
 }
 
-/** Derive mandatory candidate checks only from the persisted, operator-authorized typed manifest. */
+/**
+ * Derive one unit's mandatory candidate checks only from the persisted, operator-authorized typed manifest. Another
+ * unit's checks do not apply to it. Final checks need the whole tree; they apply only when nothing else covers the unit.
+ */
 export function requiredQualityChecks(
   definitions: readonly OperationVerificationCheck[],
   changedPaths: readonly string[],
+  unitId: string,
 ): RequiredQualityCheck[] {
-  return definitions.filter((check) => check.requirement !== "advisory").map((check) => ({
+  const mandatory = definitions.filter((check) => check.requirement !== "advisory" && (!check.unitId || check.unitId === unitId));
+  const own = mandatory.filter((check) => !check.finalOnly);
+  return (own.length ? own : mandatory).map((check) => ({
     checkId: check.id,
     expectedConfigurationSha256: operationVerificationDefinitionDigest(check),
     allowNotApplicable: check.requirement === "conditional" && !operationVerificationApplies(check, changedPaths),
@@ -162,17 +168,12 @@ export interface QualityGateResult {
 const REQUIRED_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "security", "code"];
 
 function newest<T extends { startedAt?: string }>(values: readonly T[]): T | undefined {
-  return values.reduce<T | undefined>((best, value) => {
-    if (!best) return value;
-    return Date.parse(value.startedAt ?? "") >= Date.parse(best.startedAt ?? "") ? value : best;
-  }, undefined);
+  // Arrays are append-only durable histories. Wall-clock timestamps can move backwards and are display metadata.
+  return values.at(-1);
 }
 
 function newestDisposition(values: readonly QualityFindingDisposition[]): QualityFindingDisposition | undefined {
-  return values.reduce<QualityFindingDisposition | undefined>((best, value) => {
-    if (!best || Date.parse(value.at) >= Date.parse(best.at)) return value;
-    return best;
-  }, undefined);
+  return values.at(-1);
 }
 
 function submittedReviewsFor(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun[] {

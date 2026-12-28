@@ -21,7 +21,8 @@ if find "$TMP/nexus" -type l -print -quit | grep -q .; then
 fi
 NEXUS="$TMP/nexus/bin/nexus"
 VERSION=$(cat "$TMP/nexus/VERSION")
-"$NEXUS" --version | grep -F "${VERSION#v}" >/dev/null
+REPORTED_VERSION=$("$NEXUS" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "${VERSION#v}" ]
 "$NEXUS" --help >/dev/null
 set +e
 mkdir -p "$TMP/doctor-home"
@@ -49,8 +50,8 @@ fi
 
 # ACC-PKG-01: PTY launch of the installed nexus asserts the TUI header and idle hint
 python3 "$(dirname "$0")/package-smoke-pty.py" "$NEXUS" > "$TMP/pty.out"
-grep -F "NEXUS" "$TMP/pty.out" >/dev/null || { cat "$TMP/pty.out" >&2; echo "PTY launch missing TUI header" >&2; exit 1; }
-grep -E "(ask Nexus|commands|enter send)" "$TMP/pty.out" >/dev/null || { cat "$TMP/pty.out" >&2; echo "PTY launch missing idle hint" >&2; exit 1; }
+grep -E "(NEXUS|\[Inspector \^B\])" "$TMP/pty.out" >/dev/null || { cat "$TMP/pty.out" >&2; echo "PTY launch missing TUI header" >&2; exit 1; }
+grep -E "(ask Nexus|commands|enter send|Enter send)" "$TMP/pty.out" >/dev/null || { cat "$TMP/pty.out" >&2; echo "PTY launch missing idle hint" >&2; exit 1; }
 
 # ACC-PKG-01: nexus repl gives the REPL prompt
 printf '/exit\n' | "$NEXUS" repl > "$TMP/repl.out" 2>&1

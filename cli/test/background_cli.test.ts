@@ -109,3 +109,66 @@ test("install-unit refuses a symlinked systemd directory", async () => {
     await world.cleanup();
   }
 });
+
+
+test("following logs decodes UTF-8 across read boundaries", async () => {
+  const { bench } = await import("./helpers/runner_fixture.js");
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const { registerBackgroundCommands } = await import("../src/background_cli.js");
+  const { Command } = await import("commander");
+  const { transition, writePrivateJson } = await import("../src/core/runner_store.js");
+  const repo = makeRepo(), b = bench(repo);
+  const old = process.env.NEXUS_STATE_DIR;
+  const log = console.log;
+  const lines: string[] = [];
+  try {
+    const runner = b.runner(); runner.start(); const id = b.submit(); runner.tick();
+    const job = b.job(id);
+    const { writeJob } = await import("../src/core/runner_store.js");
+    writeJob(b.paths, { ...transition(job, "CANCELLED", new Date()), outcome: { status: "CANCELLED", receipt: "receipt.json" } });
+    process.env.NEXUS_STATE_DIR = path.dirname(b.paths.root);
+    console.log = (...args: unknown[]) => { lines.push(args.join(" ")); };
+    for (const character of ["é", "雪", "😀"]) {
+      for (let split = 1; split < Buffer.byteLength(character); split++) {
+        const prefix = '{"type":"EVENT","message":"';
+        const message = "x".repeat(65536 - split - Buffer.byteLength(prefix)) + character;
+        const document = prefix + message + '"}';
+        fs.writeFileSync(b.paths.events(id), document, { mode: 0o600 });
+        lines.length = 0;
+        const program = new Command(); registerBackgroundCommands(program);
+        await program.parseAsync(["node", "nexus", "job", "logs", id, "--follow"]);
+        assert.ok(lines.some(line => line.includes(message)), "the split character survives decoding, including a final partial line");
+        let output = "";
+        const write = process.stdout.write;
+        try {
+          process.stdout.write = ((chunk: string | Uint8Array) => { output += chunk.toString(); return true; }) as typeof write;
+          const reader = new Command(); registerBackgroundCommands(reader);
+          await reader.parseAsync(["node", "nexus", "job", "logs", id]);
+        } finally { process.stdout.write = write; }
+        assert.equal(JSON.parse(output).message, message, "both readers preserve the same event");
+      }
+    }
+    runner.abandon();
+  } finally { console.log = log; if (old === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = old;
+    await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("event logs reserve bytes for one truncation notice across worker restarts", async () => {
+  const { createJobEventLog, EVENT_LOG_LIMIT } = await import("../src/core/job_worker.js");
+  const { bench } = await import("./helpers/runner_fixture.js");
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    const runner = b.runner(); runner.start(); const id = b.submit(); runner.tick();
+    const file = b.paths.events(id);
+    fs.writeFileSync(file, "x".repeat(EVENT_LOG_LIMIT - 6500), { mode: 0o600 });
+    const append = createJobEventLog(b.paths, id);
+    for (let i = 0; i < 4; i++) append({ type: "NOTICE", message: "雪".repeat(2000) });
+    const size = fs.statSync(file).size;
+    assert.ok(size <= EVENT_LOG_LIMIT);
+    const tail = fs.readFileSync(file).subarray(-4096).toString("utf8");
+    assert.equal((tail.match(/"type":"LOG_TRUNCATED"/g) ?? []).length, 1);
+    createJobEventLog(b.paths, id)({ type: "NOTICE", message: "again" });
+    assert.equal(fs.statSync(file).size, size);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

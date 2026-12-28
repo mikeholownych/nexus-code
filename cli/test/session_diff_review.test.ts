@@ -1,14 +1,18 @@
+import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
+import { Interface } from "node:readline/promises";
+import { routeSlash } from "../src/slash/router.js";
+import type { SlashHost } from "../src/slash/catalog.js";
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionDiffTracker, formatSessionDiffText } from "../src/core/session_diff.js";
-import { describeChange, snapshot } from "../src/file_diff.js";
+import { describeChange, snapshot, MAX_SNAPSHOT_BYTES, unifiedDiff } from "../src/file_diff.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer, readOnlySlashAllowed } from "../src/sidecar.js";
-import { replReadOnlyAllowed } from "../src/repl.js";
+import { InteractiveRepl, replReadOnlyAllowed } from "../src/repl.js";
 import { buildConfig } from "../src/config.js";
 import type { SidecarEvent } from "../src/protocol.js";
 
@@ -57,7 +61,171 @@ function applyEdit(
   });
 }
 
+for (const [name, before, after] of [
+  ["literal deletion header", "original\n", "++ /dev/null\n"],
+  ["literal creation header", "-- /dev/null\n", "replacement\n"],
+  ["multiple hunks", "first\n" + "context\n".repeat(12) + "last\n", "++ /dev/null\n" + "context\n".repeat(12) + "++ changed\n"],
+  ["trailing spaces", "original\n", "after   \n"],
+  ["trailing tab", "original\n", "after\t\n"],
+  ["all spaces", "before\n", "    \n"],
+  ["context ends in spaces", "before\nunchanged   \n", "after\nunchanged   \n"],
+  ["empty final context", "before\n\n", "after\n\n"],
+  ["newline marker", "before\n", "after "],
+  ["whitespace-only change", "text \n", "text  \n"],
+]) {
+  test("DR27 preserve exact Git hunk payload for " + name, t => {
+    const repo = makeTempDir("review-hunk-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    initGitRepo(repo);
+    const file = path.join(repo, "example");
+    fs.writeFileSync(file, before);
+    commitAll(repo, "base");
+    const tracker = new SessionDiffTracker(repo, "hunks", path.join(repo, ".nexus"));
+    fs.writeFileSync(file, after);
+    const expected = execSync("git diff --no-color HEAD -- example", { cwd: repo, encoding: "utf8" });
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.deepEqual(review.errors, []);
+      assert.equal(review.summary.fileCount, 1);
+      const [entry] = review.files;
+      assert.equal(entry.path, "example");
+      assert.equal(entry.status, "modified");
+      assert.equal(entry.hunks, name === "multiple hunks" ? 2 : 1);
+      assert.equal(entry.diff + "\n", expected);
+      assert.ok(formatSessionDiffText(review).endsWith(entry.diff));
+    }
+  });
+}
+
+for (const quoted of [true, false]) {
+  test(`DR26 both Git reviews retain exact names, ownership and metadata with core.quotePath=${quoted}`, { skip: process.platform === "win32" }, t => {
+    const repo = makeTempDir("git-review-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    initGitRepo(repo);
+    const workspace = path.join(repo, "nested");
+    fs.mkdirSync(workspace);
+    const write = (name: string, content: string) => fs.writeFileSync(path.join(workspace, name), content);
+    const git = (args: string) => execSync("git " + args, { cwd: workspace, encoding: "utf8" });
+    git("config core.quotePath " + quoted);
+    git("config core.filemode true");
+    write("café", "before\n");
+    write("image", "a\0b");
+    write("mode", "script\n");
+    write("old", "rename me\n");
+    write("deleted", "gone\n");
+    commitAll(repo, "base");
+    const tracker = new SessionDiffTracker(workspace, "review", path.join(repo, "sessions"));
+    applyEdit(tracker, workspace, "café", "edited\n", "t", "1");
+    applyEdit(tracker, workspace, "añ", "untracked\n", "t", "2");
+    write("image", "a\0c");
+    fs.chmodSync(path.join(workspace, "mode"), 0o755);
+    git("mv old renamed");
+    git("rm -q deleted");
+    write("staged", "added\n");
+    git("add staged");
+    const unusual = ['"quoted"', "tab\tname", "trailing ", "line\nbreak"];
+    for (const name of unusual) write(name, "payload\n");
+    fs.writeFileSync(path.join(repo, "outside"), "outside");
+    const tracked = git("diff --relative --name-status -z -M HEAD").split("\0");
+    assert.ok(tracked.includes("R100"));
+    assert.ok(tracked.includes("image") && tracked.includes("mode"));
+    const untracked = git("ls-files --others --exclude-standard -z").split("\0").filter(Boolean);
+    const names = ["café", "image", "mode", "renamed", "deleted", "staged", ...untracked].sort();
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.deepEqual(review.errors, []);
+      assert.deepEqual(review.files.map(f => f.path).sort(), names);
+      assert.equal(review.summary.fileCount, names.length);
+      const file = (name: string) => review.files.find(f => f.path === name)!;
+      assert.equal(file("image").binary, true);
+      for (const name of ["image", "mode", "renamed"]) {
+        assert.equal(file(name).added + file(name).removed + file(name).hunks, 0);
+      }
+      assert.match(file("mode").diff, /old mode 100644\nnew mode 100755/);
+      assert.equal(file("renamed").oldPath, "old");
+      assert.equal(file("renamed").status, "renamed");
+      assert.equal(file("deleted").status, "deleted");
+      assert.equal(file("staged").status, "added");
+      for (const name of ["café", "añ"]) {
+        assert.equal(file(name).ownership, "session");
+        assert.equal(file(name).conflict, false);
+        assert.equal(file(name).added, 1);
+      }
+      for (const name of unusual) assert.match(file(name).diff, /\+payload/);
+      const display = formatSessionDiffText(review);
+      assert.match(display, /café/);
+      assert.match(display, /binary file/);
+      assert.doesNotMatch(display, /line\nbreak/);
+    }
+  });
+}
+
+test("DR26 reports unrepresentable raw Git filenames explicitly", { skip: process.platform === "win32" }, t => {
+  const repo = makeTempDir("git-invalid-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "base"), "base");
+  commitAll(repo, "base");
+  const tracker = new SessionDiffTracker(repo, "invalid", path.join(repo, ".nexus"));
+  fs.writeFileSync(Buffer.concat([Buffer.from(repo + "/"), Buffer.from([0x81])]), "invalid");
+  for (const staged of [false, true]) {
+    if (staged) execSync("git add -A", { cwd: repo });
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.match(review.errors.join(" "), /UTF-8/);
+      assert.equal(review.files.some(file => file.path.includes("\ufffd")), false);
+    }
+  }
+});
+
+test("DR26 keeps a tracked file/symlink type change as one review entry", { skip: process.platform === "win32" }, t => {
+  const repo = makeTempDir("git-typechange-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "target"), "target\n");
+  fs.writeFileSync(path.join(repo, "was-file"), "plain\n");
+  fs.symlinkSync("target", path.join(repo, "was-link"));
+  commitAll(repo, "base");
+  const tracker = new SessionDiffTracker(repo, "typechange", path.join(repo, ".nexus"));
+  fs.rmSync(path.join(repo, "was-file"));
+  fs.symlinkSync("target", path.join(repo, "was-file"));
+  fs.rmSync(path.join(repo, "was-link"));
+  fs.writeFileSync(path.join(repo, "was-link"), "now a file\n");
+  for (const scope of ["working", "base"] as const) {
+    const review = tracker.buildReviewSnapshot(scope);
+    assert.deepEqual(review.errors, [], scope);
+    assert.deepEqual(review.files.map(file => file.path).sort(), ["was-file", "was-link"], scope);
+    for (const file of review.files) {
+      assert.equal(file.status, "modified", `${scope} ${file.path}`);
+      assert.equal((file.diff.match(/^diff --git /gm) ?? []).length, 2, `${scope} ${file.path}`);
+    }
+  }
+});
+
 describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
+  test("the same session id in another workspace cannot load or revert the first workspace baseline", () => {
+    const first = makeTempDir("nexus-diff-owner-a-");
+    const second = makeTempDir("nexus-diff-owner-b-");
+    const sessionsDir = makeTempDir("nexus-diff-owner-ledgers-");
+    try {
+      for (const workspace of [first, second]) {
+        initGitRepo(workspace);
+        fs.writeFileSync(path.join(workspace, "app.ts"), "export const value = 'base';\n");
+        commitAll(workspace, "initial");
+      }
+      const owner = new SessionDiffTracker(first, "shared-session-id", sessionsDir);
+      applyEdit(owner, first, "app.ts", "export const value = 'first-workspace-edit';\n", "turn-1", "call-1");
+      const other = new SessionDiffTracker(second, "shared-session-id", sessionsDir);
+      const snapshotInOtherWorkspace = other.buildReviewSnapshot("session");
+      assert.equal(snapshotInOtherWorkspace.summary.fileCount, 0);
+      assert.equal(fs.readFileSync(path.join(second, "app.ts"), "utf8"), "export const value = 'base';\n");
+    } finally {
+      fs.rmSync(first, { recursive: true, force: true });
+      fs.rmSync(second, { recursive: true, force: true });
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  });
+
   test("isolates Nexus session edits from pre-existing user changes and annotates external work in working/base scopes", () => {
     const repo = makeTempDir("nexus-diff-iso-");
     const sessionsDir = makeTempDir("nexus-diff-sessions-");
@@ -513,4 +681,177 @@ describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
       fs.rmSync(sessionsDir, { recursive: true, force: true });
     }
   });
+});
+
+for (const surface of ["slash", "repl"]) {
+  for (const scenario of ["net zero", "review error", "pre-staged", "unstaged", "untracked", "intervening", "clean", "new", "unborn", "deleted", "explicit all"]) {
+    test(`DR09 ${surface} commit checks the first-touch baseline: ${scenario}`, async t => {
+      const repo = makeTempDir("session-commit-");
+      t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+      initGitRepo(repo);
+      const file = path.join(repo, "app.txt");
+      const notes = path.join(repo, "notes");
+      const fresh = scenario === "new" || scenario === "unborn";
+      if (scenario !== "unborn") {
+        fs.writeFileSync(fresh ? path.join(repo, "other") : file, "base\n");
+        commitAll(repo, "base");
+      }
+      fs.writeFileSync(notes, "unrelated\n");
+      const git = (args: string) => execSync("git " + args, { cwd: repo, encoding: "utf8" });
+      const app = new ApplicationCore(buildConfig({ workspace: repo, model: "test-model", endpoint: "http://127.0.0.1:1/v1" }));
+      t.after(() => app.shutdown());
+      const tracker = app.getAgent().getSessionDiffTracker();
+      tracker.rebind("dr09-" + path.basename(repo));
+      if (scenario === "untracked") {
+        git("rm --cached -q app.txt");
+        git("commit -qm untrack");
+      }
+      if (["pre-staged", "unstaged", "explicit all"].includes(scenario)) fs.appendFileSync(file, "user\n");
+      if (scenario === "pre-staged") git("add app.txt");
+      applyEdit(tracker, repo, "app.txt", scenario === "deleted" ? null : (fresh ? "" : fs.readFileSync(file, "utf8")) + "session\n", "t", "1");
+      if (scenario === "net zero") applyEdit(tracker, repo, "app.txt", "base\n", "t", "2");
+      if (scenario === "intervening") fs.appendFileSync(file, "after\n");
+      if (scenario === "review error") {
+        const snapshot = tracker.buildReviewSnapshot("session");
+        t.mock.method(tracker, "buildReviewSnapshot", () => ({ ...snapshot, errors: ["incomplete"] }));
+      }
+      const inventory = () => ({
+        head: git("rev-parse HEAD"), tree: git("ls-tree -r HEAD"), index: git("ls-files --stage"),
+        app: fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null, notes: fs.readFileSync(notes, "utf8"),
+      });
+      const before = scenario === "unborn" ? { app: "session\n", notes: "unrelated\n" } : inventory();
+      const explicit = scenario === "explicit all";
+      const success = explicit || fresh || scenario === "deleted" || scenario === "clean";
+      const message = explicit ? "--all intentional" : "session";
+      if (surface === "slash") {
+        const reply = await routeSlash({ app } as SlashHost, "commit", message, new AbortController().signal);
+        assert.equal(reply.kind, "reply");
+        assert.equal(reply.success, success, reply.output);
+        if (!success) assert.match(reply.output, /refused|nothing to commit/i);
+      } else {
+        const lines: string[] = [];
+        const inputs = ["/commit " + message, "/exit"];
+        t.mock.method(app.getAgent(), "probeStartupEndpoint", async () => undefined);
+        t.mock.method(Interface.prototype, "question", async () => inputs.shift() ?? "/exit");
+        t.mock.method(console, "log", (...args: unknown[]) => lines.push(args.join(" ")));
+        await new InteractiveRepl(app).start();
+        assert.match(lines.join("\n"), success ? /Committed changes/ : /refused|nothing to commit/i);
+      }
+      if (!success) assert.deepEqual(inventory(), before);
+      else {
+        if (scenario === "deleted") {
+          assert.equal(git("ls-tree HEAD app.txt"), "");
+          assert.equal(git("ls-files app.txt"), "");
+          assert.equal(fs.existsSync(file), false);
+        } else {
+          assert.equal(git("show HEAD:app.txt"), before.app);
+          assert.equal(git("show :app.txt"), before.app);
+          assert.equal(fs.readFileSync(file, "utf8"), before.app);
+        }
+        assert.equal(git("ls-tree --name-only HEAD notes"), explicit ? "notes\n" : "");
+        assert.equal(git("ls-files notes"), explicit ? "notes\n" : "");
+        assert.equal(fs.readFileSync(notes, "utf8"), before.notes);
+      }
+    });
+  }
+}
+
+for (const [label, bytes, restorable] of [
+  ["lone continuation", Buffer.from([0x81, 10]), false],
+  ["truncated", Buffer.from([0xe2, 0x82]), false],
+  ["overlong", Buffer.from([0xc0, 0xaf]), false],
+  ["binary", Buffer.from([0, 1, 2]), false],
+  ["replacement character", Buffer.from("\ufffd\n"), true],
+  ["BOM and CRLF", Buffer.from("\ufeffbefore\r\n"), true],
+  ["inline limit", Buffer.alloc(512 * 1024, 65), true],
+  ["above inline limit", Buffer.alloc(512 * 1024 + 1, 65), false],
+  ["above read limit", Buffer.alloc(MAX_SNAPSHOT_BYTES + 1, 65), false],
+] as const) {
+  test(`DR11 restart and revert preserve exact bytes or refuse: ${label}`, t => {
+    const repo = makeTempDir("snapshot-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const file = path.join(repo, "example");
+    fs.writeFileSync(file, bytes);
+    const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+    applyEdit(open(), repo, "example", "after\n", "t", "1");
+    const tracker = open();
+    const baseline = tracker.getRecord("example")!.baseline;
+    if (bytes.length <= MAX_SNAPSHOT_BYTES) {
+      assert.ok("sha256" in baseline);
+      assert.equal(baseline.sha256, createHash("sha256").update(bytes).digest("hex"));
+    }
+    const result = tracker.revertFile("example");
+    assert.equal(result.code, restorable ? "REVERTED" : "MISSING_BASELINE");
+    assert.deepEqual(fs.readFileSync(file), restorable ? bytes : Buffer.from("after\n"));
+    assert.equal(!!open().getRecord("example"), !restorable);
+  });
+}
+
+test("DR11 distinct malformed byte sequences remain distinct in the review and after restart", t => {
+  const repo = makeTempDir("snapshot-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const file = path.join(repo, "example");
+  const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+  fs.writeFileSync(file, Buffer.from([0x81, 10]));
+  const before = snapshot(file);
+  fs.writeFileSync(file, Buffer.from([0x82, 10]));
+  const after = snapshot(file);
+  const change = describeChange("example", before, after);
+  assert.ok(change);
+  assert.equal(change.diff, "");
+  assert.equal(describeChange("example", after, snapshot(file)), undefined);
+  open().recordEdit({ turnId: "t", callId: "1", tool: "write_file", filePath: file, before, after, change });
+  const tracker = open();
+  const review = tracker.buildReviewSnapshot("session");
+  assert.equal(review.files.length, 1);
+  assert.equal(review.files[0].binary, true);
+  assert.equal(review.files[0].conflict, false);
+  fs.writeFileSync(file, Buffer.from([0x83, 10]));
+  assert.equal(tracker.revertFile("example").code, "CONFLICT_USER_EDITS");
+  assert.deepEqual(fs.readFileSync(file), Buffer.from([0x83, 10]));
+});
+
+test("DR13 bounded Myers trace produces an exact replacement in operation and session diffs", t => {
+  const repo = makeTempDir("trace-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const file = path.join(repo, "text");
+  const before = "old\n".repeat(1000);
+  const after = "new\n".repeat(1000);
+  fs.writeFileSync(file, before);
+  const tracker = new SessionDiffTracker(repo, "trace", path.join(repo, "records"));
+  const initial = snapshot(file);
+  fs.writeFileSync(file, after);
+  const final = snapshot(file);
+  const budget = 8 * 1024 * 1024;
+  let bytes = 0;
+  const slice = Int32Array.prototype.slice;
+  t.mock.method(Int32Array.prototype, "slice", function (this: Int32Array) {
+    bytes += this.byteLength;
+    assert.ok(bytes + this.byteLength <= budget, "frontier and retained copies must fit before cloning");
+    return slice.call(this);
+  });
+  const change = describeChange("text", initial, final)!;
+  const verify = (result: { added: number; removed: number; diff: string }) => {
+    assert.ok(bytes > 0);
+    assert.equal(result.added, 1000);
+    assert.equal(result.removed, 1000);
+    const rows = result.diff.split("\n").slice(3);
+    assert.equal(rows.filter(r => r.startsWith("-")).map(r => r.slice(1) + "\n").join(""), before);
+    assert.equal(rows.filter(r => r.startsWith("+")).map(r => r.slice(1) + "\n").join(""), after);
+  };
+  verify(change);
+  tracker.recordEdit({ filePath: file, turnId: "t", callId: "1", tool: "write_file", before: initial, after: final, change });
+  bytes = 0;
+  verify(tracker.buildReviewSnapshot("session").files[0]);
+});
+
+test("DR13 large similar files keep small hunks and distinguish final newlines", () => {
+  const prefix = "context\n".repeat(19_999);
+  const original = prefix + "end\n";
+  assert.equal(unifiedDiff("text", original, original).diff, "");
+  const changed = unifiedDiff("text", original, prefix + "end");
+  assert.equal(changed.added, 1);
+  assert.equal(changed.removed, 1);
+  assert.match(changed.diff, /-end\n\+end\n\\ No newline at end of file$/);
+  assert.ok(changed.diff.length < 200);
 });

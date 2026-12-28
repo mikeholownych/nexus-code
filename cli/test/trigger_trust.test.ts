@@ -6,8 +6,10 @@ import "./helpers/leak_guard.js";
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { inParallel, whileHeldBeforeWriting } from "./helpers/parallel_processes.js";
 import {
   readTriggerTrustStore,
   approveTrigger,
@@ -228,4 +230,86 @@ test("NEXUS_TRUST_WORKSPACE=1 does not make a workspace trusted for triggers; th
   } finally {
     if (previous === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = previous;
   }
+});
+
+test("DR213 read failures block both updates and retry preserves the prior approval", () => {
+  const options = { workspaceTrusted: true, storePath };
+  const lint = entry("lint"), other = entry("other");
+  approveTrigger(lint, options);
+  const previous = fs.readFileSync(storePath);
+  const open = fs.openSync;
+  for (const update of [() => approveTrigger(other, options), () => revokeTrigger(lint, storePath)]) {
+    let injected = false;
+    try {
+      fs.openSync = (file, flags, mode) => {
+        if (file === storePath && !injected) {
+          injected = true;
+          throw Object.assign(new Error("read failed"), { code: "EIO" });
+        }
+        return open(file, flags, mode);
+      };
+      syncBuiltinESMExports();
+      assert.throws(update, /EIO/);
+      assert.equal(injected, true);
+    } finally {
+      fs.openSync = open;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(fs.readFileSync(storePath), previous);
+  }
+  approveTrigger(other, options);
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, other] });
+  assert.equal(revokeTrigger(other, storePath), true);
+  assert.deepEqual(fs.readFileSync(storePath), previous);
+});
+
+test("DR213 counts formatted UTF-8 bytes including the newline before replacing approvals", () => {
+  const options = { workspaceTrusted: true, storePath };
+  const limit = 256 * 1024;
+  const other = { ...entry("other"), summary: "é" };
+  const lint = entry("lint");
+  const encode = () => JSON.stringify({ version: 1, entries: [lint, other] }, null, 2) + "\n";
+  lint.scope += "a".repeat(limit - Buffer.byteLength(encode()));
+  approveTrigger(lint, options);
+  approveTrigger(other, options);
+  const full = fs.readFileSync(storePath);
+  assert.equal(full.length, limit);
+  assert.equal(full.toString(), encode());
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, other] });
+  assert.throws(() => approveTrigger({ ...other, summary: "界" }, options), /256 KiB/);
+  assert.throws(() => approveTrigger(entry("third"), options), /256 KiB/);
+  assert.deepEqual(fs.readFileSync(storePath), full);
+  const smaller = { ...other, summary: "a" };
+  approveTrigger(smaller, options);
+  assert.equal(fs.statSync(storePath).size, limit - 1);
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, smaller] });
+});
+
+const changeApproval = `
+  import { approveTrigger, revokeTrigger } from "./src/core/trigger_trust.ts";
+  const apply = ([entry, approved]) => approved ? approveTrigger(entry, { workspaceTrusted: true }) : revokeTrigger(entry);
+`;
+
+test("approvals withdrawn while other processes approve triggers stay withdrawn, and no approval is lost", async () => {
+  const entries = (prefix: string) => Array.from({ length: 10 }, (_, i) => entry(`${prefix}-${i}`));
+  const withdrawn = entries("old");
+  for (const e of withdrawn) approveTrigger(e, { workspaceTrusted: true });
+  const added = ["a", "b", "c"].map(entries);
+
+  await inParallel(home, changeApproval, [
+    withdrawn.map((e) => [e, false] as const),
+    ...added.map((batch) => batch.map((e) => [e, true] as const)),
+  ]);
+
+  const { entries: kept, problem } = readTriggerTrustStore();
+  assert.equal(problem, undefined);
+  const byKey = (list: TriggerTrustEntry[]) => list.toSorted((a, b) => a.key.localeCompare(b.key));
+  assert.deepEqual(byKey(kept), byKey(added.flat()));
+});
+
+test("an approval withdrawn while another process is writing the store stays withdrawn, and the other's approval is kept", async () => {
+  const [withdrawn, added] = [entry("old"), entry("new")];
+  approveTrigger(withdrawn, { workspaceTrusted: true });
+  await whileHeldBeforeWriting(home, changeApproval, storePath, [added, true], [withdrawn, false]);
+  assert.deepEqual(readTriggerTrustStore(), { entries: [added] });
 });

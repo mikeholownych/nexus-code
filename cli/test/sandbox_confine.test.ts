@@ -7,6 +7,7 @@ import { spawnSync, spawn } from "node:child_process";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { wrapSandboxedCommand, isBwrapAvailable, isDockerAvailable, sandboxHomeMounts, setSandboxNetworkFlag, sandboxNetworkNotice, sandboxWorkspaceOverlays, hideDirectoryFromSandbox, isPathWithin, wrapSandboxedWorker } from "../src/sandbox.js";
 import { defaultTaskStateDir } from "../src/core/state.js";
+import { isAlive } from "./helpers/expected_errors.js";
 
 const SKIP = isBwrapAvailable() ? false : "bwrap is not installed on this host";
 
@@ -74,6 +75,17 @@ describe("write-mode --sandbox confines the host (hardening S2)", { skip: SKIP }
     assert.ok(effective.mounts.some((m) => m.path === path.join(home, ".cargo") && m.source === "default"));
     assert.ok(effective.mounts.some((m) => m.path === path.join(home, "tc") && m.source === "PATH"));
     assert.ok(!effective.mounts.some((m) => m.path.includes(".ssh")), "a credential directory on PATH is never bound");
+  });
+
+  test("a child memory mask hides the workspace knowledge store from shell commands", () => {
+    const { workspace } = throwawayHome();
+    fs.mkdirSync(path.join(workspace, ".nexus"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".nexus", "knowledge.json"), "CHILD-MEMORY-SENTINEL");
+    const result = sandboxRun("cat .nexus/knowledge.json 2>&1; find .nexus -type f -print 2>&1", workspace, {
+      hideDirectories: [path.join(workspace, ".nexus")],
+    });
+    assert.doesNotMatch(result.stdout, /CHILD-MEMORY-SENTINEL/);
+    assert.match(result.stdout, /No such file or directory/);
   });
 
   test("the operator can extend the allowlist, but never into a credential directory", () => {
@@ -159,7 +171,7 @@ PY`;
     let alive = before;
     for (let i = 0; i < 50 && alive.length; i++) {
       await new Promise((r) => setTimeout(r, 100));
-      alive = alive.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+      alive = alive.filter(isAlive);
     }
     assert.deepEqual(alive, [], "the sandboxed background child survived its parent");
   });
@@ -327,6 +339,21 @@ describe("the control socket's directory is hidden from sandboxed commands (PF-3
     assert.ok(masks(wrapSandboxedCommand("true", workspace, { mode: "bwrap" }).argv!, fs.realpathSync(dir)));
     const worker = wrapSandboxedWorker(process.execPath, [], workspace, { engines: ["bwrap"] });
     if (worker.sandboxed) assert.ok(masks(worker.args, fs.realpathSync(dir)), "the worker box hides it too");
+  });
+
+  test("a worker launch masks the directories its caller hides", () => {
+    const { workspace } = throwawayHome();
+    const dir = path.join(workspace, ".nexus");
+    fs.mkdirSync(dir);
+    const worker = wrapSandboxedWorker(process.execPath, [], workspace, { engines: ["bwrap"], hideDirectories: [dir] });
+    if (worker.sandboxed) assert.ok(masks(worker.args, fs.realpathSync(dir)));
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-hide-seatbelt-"));
+    const seatbelt = wrapSandboxedWorker(process.execPath, [], workspace, { engines: ["seatbelt"], hideDirectories: [dir],
+      sandboxDependencies: { seatbeltAvailable: () => true, createSeatbeltTempDirectory: () => temp } });
+    assert.equal(seatbelt.sandboxed, true, seatbelt.warning);
+    assert.ok(seatbelt.args![1].includes(`(deny file-read* (subpath "${fs.realpathSync(dir)}"))`));
+    seatbelt.cleanup?.();
+    fs.rmSync(temp, { recursive: true, force: true });
   });
 
   test("a sandboxed command cannot read the descriptor; the same command can without the mask", { skip: SKIP }, () => {

@@ -17,9 +17,9 @@ import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } fro
 import { ResourceRegistry, type ResourceDescriptor } from "./core/resources.js";
 import { credentialStorageHome } from "./client.js";
 import { mergeOperationPolicy } from "./config.js";
-import { validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
+import { batchIdSuffix, validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
 import { isolatedOperatorVerificationChecks, normalizeResources, type OperationSpec } from "./operation_cli.js";
-import type { BatchPlanAcceptance, BatchPlanStore } from "./batch_plan.js";
+import { BatchPlanStore, type BatchPlanAcceptance } from "./batch_plan.js";
 import { batchPlanExecution } from "./batch_plan_execution.js";
 import { parseOperationVerificationChecks } from "./core/operation_verification.js";
 import { realpathAllowingMissing } from "./core/socket_files.js";
@@ -40,6 +40,8 @@ export interface BatchRunnerOptions {
   executor?: WorkUnitExecutor;
   resources?: ResourceDescriptor[];
   maxInProcessWaitMs?: number;
+  /** Where accepted plans are kept (default: this workspace's plan store). */
+  plans?: BatchPlanStore;
   now?: () => number;
 }
 
@@ -120,9 +122,7 @@ export function readBatchSpecFile(fileName: string, workspace: string): unknown 
 }
 
 function batchId(spec: BatchSpecification): string {
-  const suffix = (spec.id ?? randomUUID().slice(0, 12)).replace(/^batch-/, "");
-  if (!suffix || suffix.length > 154) throw new Error("batch id must leave room for the required 'batch-' prefix (maximum 154 characters)");
-  return `${BATCH_ID_PREFIX}${suffix}`;
+  return `${BATCH_ID_PREFIX}${batchIdSuffix(spec.id ?? randomUUID().slice(0, 12))}`;
 }
 
 function isBatch(operation: DurableOperationState): boolean {
@@ -160,12 +160,26 @@ export function renderBatchResult(result: BatchResult): string {
     for (const check of checks) {
       const outcome = binding?.typedChecks?.find((item) => item.id === check.id);
       const scope = check.unitId ? `unit ${check.unitId}` : "integration";
-      lines.push(`  ${check.purpose} (${scope}, ${check.requirement}): ${outcome?.status ?? "PENDING"}`);
-      if (outcome?.detail) lines.push(`    ${outcome.detail}`);
+      const candidateRun = [...result.operation.qualityChanges].reverse().flatMap((change) => [...change.checkRuns].reverse())
+        .find((run) => run.checkId === check.id);
+      const status = outcome?.status ?? candidateRun?.outcome ?? "PENDING";
+      lines.push(`  ${check.purpose} (${scope}, ${check.requirement}): ${status}`);
+      const detail = outcome?.detail ?? candidateRun?.failureReason;
+      if (detail) lines.push(`    ${detail}`);
     }
   }
   if (result.operation.wait) lines.push("", `Waiting until ${result.operation.wait.wakeAt}: ${result.operation.wait.reason}`);
-  if (result.status !== "COMPLETE" && result.status !== "CANCELLED") lines.push("", `Resume with: /batch resume ${result.id}`);
+  const decisions = [
+    ...(result.operation.blocked?.decisions ?? []),
+    ...result.operation.units.flatMap((unit) => unit.blocked ? [unit.blocked.decision] : []),
+  ];
+  if (decisions.length) {
+    lines.push("", "Resolve the outstanding decision before resuming:");
+    for (const decision of decisions) lines.push(`  ${decision.id}: ${decision.question}`);
+    lines.push(`  Inspect again with: /batch results ${result.id}`);
+  } else if (result.status !== "COMPLETE" && result.status !== "CANCELLED") {
+    lines.push("", `Resume with: /batch resume ${result.id}`);
+  }
   return lines.join("\n");
 }
 
@@ -215,6 +229,7 @@ export class BatchOrchestrator {
       maxConcurrentUnits: spec.policy?.maxConcurrentUnits ?? 1,
     };
     const operation = newOperation(id, spec.objective, spec.units, resources, createdAt, policy);
+    operation.discoverCatalog = spec.discoverCatalog ?? false;
     if (spec.boundaries) operation.boundaries = parseBoundaryRules(spec.boundaries);
     let gitPlan: ReturnType<typeof planOperationGit> | undefined;
     if (spec.git?.isolate) {
@@ -224,9 +239,10 @@ export class BatchOrchestrator {
       git.verificationChecks = verifierChecks;
       operation.git = git;
     }
+    const executor = this.executorFor(operation.discoverCatalog);
     const result = await driveOperation(operation, {
       store: this.store,
-      executor: this.executor,
+      executor,
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
@@ -266,6 +282,9 @@ export class BatchOrchestrator {
       return existing;
     };
     if (prior && this.store.has(prior.operationId)) return existingResult(plans.accept(draftId, digest, reviewDigest));
+    if (prior && plans.hasAdmission(prior)) {
+      throw new Error("The approved plan was already admitted, but its durable operation is missing. Restore the operation record before retrying.");
+    }
     const resources = this.options.resources ?? normalizeResources(
       { objective: draft.plan.objective, units: mapped.units },
       this.config,
@@ -292,6 +311,7 @@ export class BatchOrchestrator {
       ...newOperationGitState(gitPlan),
       verificationChecks: checks,
       acceptedPlanDigest: acceptance.digest,
+      admissionPending: true,
     };
     try {
       const result = await driveOperation(operation, {
@@ -302,12 +322,10 @@ export class BatchOrchestrator {
         onEvent: this.options.onEvent,
         maxInProcessWaitMs: this.options.maxInProcessWaitMs,
         entry: "new",
-        prepare: () => {
-          this.options.signal?.throwIfAborted();
-          if (realpathAllowingMissing(gitPlan.integrationWorktree) !== gitPlan.integrationWorktree) {
-            throw new Error("Plan execution refuses a redirected integration worktree.");
-          }
+        prepare: (fresh) => {
+          this.assertPlanWorktree(gitPlan.integrationWorktree);
           plans.reserveAdmission(acceptance);
+          delete fresh.git!.admissionPending;
         },
       });
       return { id: result.id, status: batchStatus(result), operation: result };
@@ -317,11 +335,29 @@ export class BatchOrchestrator {
     }
   }
 
+  private assertPlanWorktree(integrationWorktree: string): void {
+    this.options.signal?.throwIfAborted();
+    if (realpathAllowingMissing(integrationWorktree) !== integrationWorktree) {
+      throw new Error("Plan execution refuses a redirected integration worktree.");
+    }
+  }
+
+  /** Repeats the admission checks of an accepted plan whose first start was refused or interrupted before them. */
+  private admitPendingPlan(operation: DurableOperationState): void {
+    if (!operation.git?.admissionPending) return;
+    const plans = this.options.plans ?? new BatchPlanStore(this.config.workspace);
+    const acceptance = plans.readAcceptance(operation.id.slice(BATCH_ID_PREFIX.length));
+    if (!acceptance || acceptance.digest !== operation.git.acceptedPlanDigest) throw new Error("The accepted plan of this batch could not be read, so it cannot be admitted.");
+    this.assertPlanWorktree(operation.git.integrationWorktree);
+    if (!plans.hasAdmission(acceptance)) plans.reserveAdmission(acceptance);
+    delete operation.git.admissionPending;
+  }
+
   async resume(id?: string): Promise<BatchResult> {
     const selected = this.resolveTarget(id);
     const result = await driveOperation(selected, {
       store: this.store,
-      executor: this.executor,
+      executor: this.executorFor(selected.discoverCatalog),
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
@@ -329,6 +365,7 @@ export class BatchOrchestrator {
       entry: "existing",
       resumeAfterDecision: true,
       prepare: (fresh) => {
+        this.admitPendingPlan(fresh);
         if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
         else if (fresh.status === "PAUSED") {
           fresh.status = fresh.wait ? "WAITING" : "RUNNING";
@@ -337,6 +374,10 @@ export class BatchOrchestrator {
       },
     });
     return { id: result.id, status: batchStatus(result), operation: result };
+  }
+
+  private executorFor(discoverCatalog?: boolean): WorkUnitExecutor {
+    return this.options.executor ?? new AgentWorkUnitExecutor({ baseConfig: this.config, discoverCatalog: discoverCatalog === true });
   }
 
   async cancel(id?: string): Promise<BatchResult> {
@@ -357,7 +398,7 @@ export class BatchOrchestrator {
           persist: (state) => this.store.save(state),
           ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
         });
-        result = await runner.run(AbortSignal.abort());
+        result = runner.cancelAtSafeBoundary();
       }
     } finally {
       release();

@@ -1,3 +1,5 @@
+import { parsePruneKeepArgs } from "./checkpoint.js";
+import { forkCutNote } from "./core/fork_start.js";
 import { isLegacyWorktreeArgs, isReadOnlyWorktreeArgs, relocationAfter, runWorktreeCommandAsync, tokenizeWorktreeArgs } from "./worktrunk/command.js";
 import { providerCompleter } from "./worktrunk/provider.js";
 import * as readline from "node:readline/promises";
@@ -5,9 +7,11 @@ import { stdin as input, stdout as output } from "node:process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import { AutonomousAgent } from "./agent.js";
+import type { AgentObserver } from "./core/agent_support.js";
 import { withDurableSync } from "./core/durable_file.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { LocalLlmClient } from "./client.js";
@@ -17,7 +21,8 @@ import { isNexusDirPermissive } from "./doctor.js";
 import { sandboxPostureText } from "./sandbox_profile.js";
 import { sandboxPostureInputFromConfig } from "./sandbox.js";
 import { surfaceFacts } from "./surface_facts.js";
-import { getGitInfo, scaffoldProjectRules, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
+import { executeInitCommand } from "./rules/init.js";
+import { getGitInfo, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
 import { SessionManager, SessionData } from "./session.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
@@ -43,6 +48,7 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { sessionGoalAttachment } from "./goal.js";
 import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
 import { routeSlash } from "./slash/router.js";
@@ -116,13 +122,15 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   }
   if (name === "skill") return !value || !/^init(?:\s|$)/.test(value);
   if (name === "theme") return !value;
-  if (name === "batch") return /^(?:status|list|validate|results)(?:\s|$)/.test(value) || /^plan\s+show(?:\s|$)/.test(value);
   if (name === "goal") {
     if (/^requirements\s+(?:accept|descope)(?:\s|$)/.test(value)) return false;
     return /^(?:status(?:\s|$)|list$|show\s+\S|requirements(?:\s|$)|evidence(?:\s|$))/.test(value);
   }
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
+  if (name === "rules") return true;
+  if (name === "init") return value === "--preview";
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
@@ -130,6 +138,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
 export class InteractiveRepl {
   private app: ApplicationCore;
   private agent: AutonomousAgent;
+  private activeTurnCheckpoint?: { id: string; turnId: string };
   private config: HarnessConfig;
   private rl: readline.Interface | null = null;
   private knownModels: string[] = [];
@@ -138,6 +147,8 @@ export class InteractiveRepl {
   private history: string[] = [];
   private sessionManager: SessionManager;
   private currentSessionId: string;
+  private resumeSessionId?: string;
+  private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -166,40 +177,38 @@ export class InteractiveRepl {
     }
     this.config.surface = "repl";
     this.agent.setSurface("repl");
-    this.agent.setApprovalMode(this.approvalMode);
-    if (this.approvalMode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) this.approvalMode = "review";
+    if (!this.agent.setApprovalMode(this.approvalMode)) this.approvalMode = this.agent.getApprovalMode();
+    if (this.approvalMode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) this.setApprovalMode("review");
     // Compaction archives the originals beside the current session before the session names it as committed.
     this.agent.setArchiveSink((compactionId, messages, record) => this.sessionManager.appendArchivedHistory(this.currentSessionId, messages, compactionId, record));
     this.historyFile = path.join(os.homedir(), ".nexus_history");
     this.loadHistory();
 
-    if (resumeSessionId) {
-      try {
-        const sess = resumeSessionId === "latest"
-          ? this.sessionManager.getLatestSession()
-          : this.sessionManager.loadSession(resumeSessionId);
-        if (sess) {
-          this.currentSessionId = sess.id;
-          if (sess.workspace && fs.existsSync(sess.workspace)) {
-            this.config.workspace = sess.workspace;
-            this.agent.setWorkspace(sess.workspace);
-          }
-          const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-          if (archiveNotice) console.log(pc.yellow(archiveNotice));
-          console.log(pc.green(`✔ Restored previous session ${pc.bold(sess.id)} (${sess.messages.length} messages)`));
-        } else {
-          console.log(pc.red(`Session not found: ${resumeSessionId}\n`));
-          this.currentSessionId = this.sessionManager.generateSessionId();
-          void this.agent.detectPlaceholderModel();
-        }
-      } catch (err: any) {
-        console.log(pc.red(`Failed to restore session ${resumeSessionId}: ${formatDiagnosticForOutput(err)}\n`));
-        this.currentSessionId = this.sessionManager.generateSessionId();
-        void this.agent.detectPlaceholderModel();
-      }
-    } else {
-      this.currentSessionId = this.sessionManager.generateSessionId();
+    this.resumeSessionId = resumeSessionId;
+    this.currentSessionId = this.sessionManager.generateSessionId();
+  }
+
+  private restoreSavedSession(session: SessionData): void {
+    const recovery = this.sessionManager.recoverLoadedSession(session, {
+      expectedWorkspace: this.config.workspace,
+      workspacePaths: [this.agent.getWorkspacePathIdentity()],
+      candidateTracker: this.agent.getCandidateTracker(),
+      worktreeManager: this.agent.getWorktreeManager(),
+      authorityEngine: this.agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.config.readOnly, fullAccess: this.config.fullAccess },
+    });
+    if (recovery.state.worktreeBinding) this.agent.restoreSessionWorktree(recovery);
+    else {
+      if (!session.workspace || !fs.existsSync(session.workspace)) throw new Error(`Session workspace is unavailable: ${session.workspace || "unknown"}`);
+      this.config.workspace = session.workspace;
+      this.agent.setWorkspace(session.workspace);
     }
+    this.currentSessionId = session.id;
+    this.restoredGoalSession = session;
+    this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
+    const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
+    if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
+    if (archiveNotice) console.log(pc.yellow(archiveNotice));
   }
 
   public getApp(): ApplicationCore {
@@ -210,10 +219,11 @@ export class InteractiveRepl {
     return this.approvalMode;
   }
 
-  public setApprovalMode(mode: ApprovalMode): void {
-    this.agent.setApprovalMode(mode);
-    if (mode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) return;
+  public setApprovalMode(mode: ApprovalMode): boolean {
+    if (mode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) return false;
+    if (!this.agent.setApprovalMode(mode)) return false;
     this.approvalMode = mode;
+    return true;
   }
 
   /**
@@ -231,12 +241,31 @@ export class InteractiveRepl {
   private async runInteractiveTurn(prompt: string | any[], titlePrompt?: string, options?: { step?: boolean; resume?: boolean }): Promise<TurnResult> {
     const label = titlePrompt ?? (typeof prompt === "string" && prompt ? prompt : "[step]");
     let result: TurnResult;
+    const previousObserver = this.agent.getObserver();
+    const checkpoint = this.activeTurnCheckpoint;
+    if (checkpoint) {
+      const priorFileChange = previousObserver?.onFileChange;
+      const observer: AgentObserver = {
+        ...previousObserver,
+        onFileChange: (event) => {
+          try {
+            this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [event.path]);
+          } catch (error) {
+            previousObserver?.onNotice?.(`Could not record the turn checkpoint path: ${formatDiagnosticForOutput(error)}`);
+          }
+          priorFileChange?.(event);
+        },
+      };
+      this.agent.setObserver(observer);
+    }
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     this.agent.setProgressListener(() => this.saveCurrentSession(label));
     try {
       result = await this.agent.runTurn(prompt, (tool, args, question, confirmOptions) => this.confirmAction(tool, args, question, confirmOptions), options);
     } finally {
       this.agent.setProgressListener(undefined);
+      if (checkpoint) this.agent.setObserver(previousObserver);
+      this.activeTurnCheckpoint = undefined;
       // Persist even if the turn threw, so the transcript of work done so far is not lost (synced: the turn ended).
       withDurableSync(() => this.saveCurrentSession(label, this.agent.getLastTurnResult()));
     }
@@ -254,7 +283,12 @@ export class InteractiveRepl {
     let allowSensitive = false;
     while (true) {
       try {
-        this.app.getCheckpointManager().createCheckpoint(name, allowSensitive ? { allowSensitive: true } : undefined);
+        const turnId = randomUUID();
+        const checkpoint = this.app.getCheckpointManager().createCheckpoint(
+          name,
+          { turnId, ...(allowSensitive ? { allowSensitive: true } : {}) },
+        );
+        this.activeTurnCheckpoint = { id: checkpoint.id, turnId };
         this.agent.setCheckpointReadOnlyFallback(false);
         return true;
       } catch (error) {
@@ -319,6 +353,19 @@ export class InteractiveRepl {
     if (messages.length <= 1) return;
     // The recovery fields live in the agent's durable checkpoint; the session record replaces the whole task record.
     const durableState = this.app.getTaskState();
+    const decisionMap = new Map<string, NonNullable<typeof durableState.decisionHistory>[number]>();
+    for (const entry of [...(durableState.decisionHistory ?? []), ...(this.agent.getDecisionHistory?.() ?? [])]) {
+      if (entry?.decisionId) decisionMap.set(entry.decisionId, entry);
+    }
+    const decisionHistory = [...decisionMap.values()];
+    const rawCurrent = this.agent.getCurrentOperation?.() ?? durableState.currentOperation ?? null;
+    const resolvedByHistory = rawCurrent ? decisionHistory.some((entry) =>
+      entry && (entry.invocationId === rawCurrent.invocationId || entry.retryOfInvocationId === rawCurrent.invocationId)
+      && (entry.type === "no_effect" || entry.type === "retry_authorized" || entry.type === "abandon")) : false;
+    const currentOperation = resolvedByHistory ? (durableState.currentOperation ?? null) : rawCurrent;
+    const agentUnresolved = resolvedByHistory
+      ? (durableState.unresolvedOperations ?? []).filter((entry) => entry.invocationId !== rawCurrent?.invocationId)
+      : this.agent.getUnresolvedOperations?.() ?? [];
     this.sessionManager.saveSession({
       id: this.currentSessionId,
       title: titlePrompt ? titlePrompt.slice(0, 60).replace(/\n/g, " ") : "Active Session",
@@ -326,7 +373,9 @@ export class InteractiveRepl {
       updatedAt: new Date().toISOString(),
       workspace: this.config.workspace,
       model: this.config.model,
+      ...this.agent.bypassMarker(durableState),
       endpoint: persistableEndpoint(this.config.endpoint),
+      settledTurns: this.agent.getSettledTurns(),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
@@ -334,10 +383,15 @@ export class InteractiveRepl {
       activePlan: this.agent.getActivePlan(),
       objective: this.agent.getObjective() ?? null,
       findings: this.agent.getFindings(),
+      ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
       history: this.agent.getHistoryCompleteness(),
       providerRecovery: durableState.providerRecovery,
       operation: durableState.operation,
       changeBaseline: durableState.changeBaseline,
+      currentOperation,
+      unresolvedOperations: agentUnresolved.length ? agentUnresolved : (durableState.unresolvedOperations ?? (currentOperation ? [currentOperation] : [])),
+      decisionHistory: decisionHistory.length ? decisionHistory : durableState.decisionHistory,
+      operationHistory: durableState.operationHistory,
       ...(turn ? { status: lifecycleStatusForTurn(turn), lastTurn: turn } : {}),
     }, this.agent.getWorkspacePathIdentity());
   }
@@ -403,7 +457,8 @@ export class InteractiveRepl {
     const facts = surfaceFacts(this.app, this.currentSessionId);
     const trusted = isWorkspaceTrusted(this.config.workspace, Boolean(this.config.readOnly));
     // SB-1: the one describer; the source is derived from the settings in force, never assumed to be managed policy.
-    const sandboxStatus = sandboxPostureText(sandboxPostureInputFromConfig(this.config));
+    const sandboxStatus = this.config.dangerouslyBypassApprovalsAndSandbox
+      ? "DANGEROUS BYPASS" : sandboxPostureText(sandboxPostureInputFromConfig(this.config));
     const trustStatus = trusted ? "trusted" : "untrusted (nexus trust .)";
     console.log(pc.dim(`mode: ${facts.mode} · sandbox: ${sandboxStatus} · workspace: ${trustStatus}`));
 
@@ -433,6 +488,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
     console.log(`  ${pc.bold(pc.yellow("/knowledge [set|delete|suggest|suggestions]"))} Manage persistent project knowledge graph`);
+    console.log(`  ${pc.bold(pc.yellow("/memory [list|show|add|pin|unpin|delete|prune]"))} Inspect and control bounded durable memory`);
     console.log(`  ${pc.bold(pc.yellow("/browse <url>"))}        Verify URL in headless browser driver`);
     console.log(`  ${pc.bold(pc.yellow("/git"))}                Show current git status and modified files`);
     console.log(`  ${pc.bold(pc.yellow("/sessions"))}           List past saved sessions`);
@@ -462,7 +518,8 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/audit [count]"))}       View recent tool execution history and metrics`);
     console.log(`  ${pc.bold(pc.yellow("/export [md|json]"))}    Export session transcript to file in workspace`);
     console.log(`  ${pc.bold(pc.yellow("/tokens"))}             Show context message count and token usage`);
-    console.log(`  ${pc.bold(pc.yellow("/init"))}               Scaffold AGENTS.md rules file in workspace`);
+    console.log(`  ${pc.bold(pc.yellow("/init [--preview | --rules]"))} Create project rule files; --preview shows them first`);
+    console.log(`  ${pc.bold(pc.yellow("/rules [list | show <id> | explain <path>]"))} Inspect Markdown rules, scopes and checks`);
     console.log(`  ${pc.bold(pc.yellow("/model [name]"))}       View or switch loaded model`);
     console.log(`  ${pc.bold(pc.yellow("/shell [bash|zsh]"))}   Switch Linux execution shell`);
     console.log(`  ${pc.bold(pc.yellow("/cd <path>"))}          Change active workspace directory`);
@@ -703,7 +760,36 @@ export class InteractiveRepl {
 
   async start(): Promise<void> {
     const exitRequested = new Promise<void>((resolve) => { this.exitResolve = resolve; });
+    if (this.resumeSessionId) {
+      try {
+        const session = this.resumeSessionId === "latest" ? this.sessionManager.getLatestSession() : this.sessionManager.loadSession(this.resumeSessionId);
+        if (!session) throw new Error(`Session not found: ${this.resumeSessionId}`);
+        this.restoreSavedSession(session);
+        console.log(pc.green(`✔ Restored previous session ${pc.bold(session.id)} (${session.messages.length} messages)`));
+      } catch (err: unknown) {
+        console.error(pc.red(`Failed to restore session ${this.resumeSessionId}: ${formatDiagnosticForOutput(err)}`));
+        process.exitCode = 1;
+        return;
+      }
+      this.resumeSessionId = undefined;
+    }
     this.printWelcome();
+    if (this.restoredGoalSession) {
+      try {
+        const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
+        if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
+        if (attachment.continueId && !this.config.readOnly && this.agent.getApprovalMode() !== "read-only") {
+          this.operationAbort = new AbortController();
+          const onSignal = () => this.operationAbort?.abort();
+          process.on("SIGINT", onSignal);
+          try {
+            const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
+            console.log(formatDiagnosticForOutput(result.output));
+          } finally { process.off("SIGINT", onSignal); this.operationAbort = undefined; }
+        }
+      } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
+      this.restoredGoalSession = undefined;
+    }
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
       console.log(pc.yellow(`⚠️  ${startupWarning}\n`));
@@ -720,7 +806,7 @@ export class InteractiveRepl {
           "/diff", "/review", "/git", "/commit", "/sessions", "/save", "/resume", "/fork", "/skills",
           "/skill", "/mcp", "/plugins", "/plan", "/checkpoint",
           "/checkpoints", "/undo", "/audit", "/export", "/tokens", "/init",
-          "/onboard", "/test",
+          "/onboard", "/rules", "/test",
           "/model", "/shell", "/cd", "/history", "/copy", "/paste",
           "/image", "/theme", "/team", "/batch", "/goal", "/loop", "/advisor", "/simplify", "/btw", "/poll", "/upgrade",
           "/exit", "/quit"
@@ -968,8 +1054,8 @@ export class InteractiveRepl {
               console.error(pc.red(formatReplStepError(err)));
             }
             continue;
-          } else if (cmd === "context" || cmd === "review") {
-            const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
+          } else if (cmd === "context" || cmd === "review" || cmd === "rules" || cmd === "memory") {
+            const host = { app: this.app, sessionId: () => this.currentSessionId, mode: () => this.agent.getApprovalMode() } as unknown as SlashHost;
             const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
             if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);
             continue;
@@ -1081,16 +1167,13 @@ export class InteractiveRepl {
             if (autoRefused) {
               console.log(pc.yellow(`${autoRefused}\n`));
             } else if (arg === "auto" || arg === "autonomous") {
-              this.approvalMode = "auto";
-              this.agent.setApprovalMode("auto");
+              if (!this.setApprovalMode("auto")) continue;
               console.log(pc.green("✔ Mode switched to: auto (autonomous tool execution)\n"));
             } else if (arg === "review" || arg === "ask") {
-              this.approvalMode = "review";
-              this.agent.setApprovalMode("review");
+              if (!this.setApprovalMode("review")) continue;
               console.log(pc.yellow("✔ Mode switched to: review (requires user confirmation before changes)\n"));
             } else if (arg === "read-only" || arg === "readonly") {
-              this.approvalMode = "read-only";
-              this.agent.setApprovalMode("read-only");
+              if (!this.setApprovalMode("read-only")) continue;
               console.log(pc.yellow("✔ Mode switched to: read-only (rejects mutating tool executions)\n"));
             } else {
               console.log(`Current mode: ${this.approvalMode === "auto" ? pc.green("auto") : pc.yellow(this.approvalMode)}. Use: /mode auto, /mode review, or /mode read-only\n`);
@@ -1239,13 +1322,16 @@ export class InteractiveRepl {
           } else if (cmd === "worktree") {
             const mgr = this.agent.getWorktreeManager();
             const active = this.agent.getActiveWorktree();
-            if (arg === "merge") {
+            if (arg === "merge" || arg === "merge --advance") {
               if (!active) {
                 console.log(pc.yellow("No active speculative worktree to merge.\n"));
               } else {
-                const res = this.agent.mergeActiveWorktree();
+                // `--advance` is the operator's decision to merge onto a destination that moved or was never recorded.
+                const res = arg === "merge --advance" ? this.agent.mergeActiveWorktree(undefined, undefined, { allowDestinationAdvance: true }) : this.agent.mergeActiveWorktree();
                 if (res.success) {
-                  console.log(pc.green(`✔ Merged ${res.commitsMerged} speculative commit(s) from branch ${res.branch}.\n`));
+                  console.log(pc.green(res.commitsMerged === 0 && !res.cleanup
+                    ? `✔ Already merged: finished removing the worktree for branch ${res.branch}.\n`
+                    : `✔ Merged ${res.commitsMerged} speculative commit(s) from branch ${res.branch}.${res.cleanup && res.error ? ` ${res.error}` : ""}\n`));
                 } else {
                   console.log(pc.red(`Failed to merge worktree: ${formatDiagnosticForOutput(res.error)}\n`));
                 }
@@ -1366,13 +1452,7 @@ export class InteractiveRepl {
               if (!sess) {
                 console.log(pc.red(`Session not found: ${arg || "latest"}\n`));
               } else {
-                this.currentSessionId = sess.id;
-                if (sess.workspace && fs.existsSync(sess.workspace)) {
-                  this.config.workspace = sess.workspace;
-                  this.agent.setWorkspace(sess.workspace);
-                }
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
+                this.restoreSavedSession(sess);
                 console.log(pc.green(`✔ Resumed session ${pc.bold(sess.id)} (${sess.messages.length} messages loaded).\n`));
               }
             } catch (err: any) {
@@ -1390,10 +1470,8 @@ export class InteractiveRepl {
                 this.saveCurrentSession("Snapshot");
                 const forked = this.sessionManager.forkSession(source, arg ? { atMessage: Number(arg) } : {});
                 const sess = this.sessionManager.loadSession(forked.id)!;
-                this.currentSessionId = sess.id;
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
-                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.\n`));
+                this.restoreSavedSession(sess);
+                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}\n`));
               }
             } catch (err: any) {
               console.log(pc.red(`Failed to fork session: ${formatDiagnosticForOutput(err)}\n`));
@@ -1469,21 +1547,8 @@ export class InteractiveRepl {
             }
 
             const tracker = this.agent.getSessionDiffTracker();
-            let commitRes;
-            if (tracker.hasSessionEdits() && !explicitAll) {
-              const snap = tracker.buildReviewSnapshot("session");
-              const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
-              if (conflicts.length > 0) {
-                console.log(pc.red(`Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Use /commit --all <message> to commit everything intentionally.\n`));
-                continue;
-              }
-              const ownedPaths = snap.files.map((f) => f.path);
-              commitRes = ownedPaths.length > 0
-                ? commitChanges(this.config.workspace, commitMsg, { paths: ownedPaths, rejectUnownedStaged: true })
-                : commitChanges(this.config.workspace, commitMsg);
-            } else {
-              commitRes = commitChanges(this.config.workspace, commitMsg);
-            }
+            const commitRes = commitChanges(this.config.workspace, commitMsg,
+              tracker.hasSessionEdits() && !explicitAll ? { sessionTracker: tracker } : {});
             if (commitRes.success) {
               console.log(pc.green(`✔ Committed changes: ${pc.bold(commitRes.hash || "")} - ${commitMsg}\n`));
             } else {
@@ -1491,8 +1556,11 @@ export class InteractiveRepl {
             }
             continue;
           } else if (cmd === "init") {
-            const file = scaffoldProjectRules(this.config.workspace);
-            console.log(pc.green(`✔ Project instructions file ready at: ${file}\n`));
+            const result = executeInitCommand(arg, {
+              workspace: this.config.workspace, trusted: isWorkspaceTrusted(this.config.workspace),
+              readOnly: Boolean(this.config.readOnly) || this.agent.getApprovalMode() === "read-only",
+            });
+            console.log(`${result.success ? result.output : pc.red(result.output)}\n`);
             continue;
           } else if (cmd === "skills") {
             const skills = this.agent.getSkillManager().listSkills();
@@ -1593,14 +1661,15 @@ export class InteractiveRepl {
                   console.log(`  • ${pc.bold(pc.cyan(r.name))} (${pc.dim(r.uri)}) [${pc.gray(r.server)}]`);
                   if (r.description) console.log(`    ${pc.gray(r.description)}`);
                 }
-                console.log(pc.dim("\nUse '/mcp resource <uri>' to inspect content.\n"));
+                console.log(pc.dim("\nUse '/mcp resource [--server <server>] <uri>' to inspect content.\n"));
               }
             } else if (subCmd === "resource") {
-              const uri = subArgs.slice(1).join(" ").trim();
+              const server = subArgs[1] === "--server" ? subArgs[2] : undefined;
+              const uri = subArgs.slice(subArgs[1] === "--server" ? 3 : 1).join(" ").trim();
               if (!uri) {
-                console.log(pc.yellow("Usage: /mcp resource <uri>\n"));
+                console.log(pc.yellow("Usage: /mcp resource [--server <server>] <uri>\n"));
               } else {
-                const res = await mcp.readResource(uri);
+                const res = await mcp.readResource(uri, server);
                 if (res.success) {
                   console.log(pc.bold(pc.cyan(`\n=== MCP Resource: ${uri} ===`)));
                   console.log(res.content || "");
@@ -1622,14 +1691,15 @@ export class InteractiveRepl {
                   console.log(`  • ${pc.bold(pc.yellow(p.name))}${pc.dim(argsDesc)} [${pc.gray(p.server)}]`);
                   if (p.description) console.log(`    ${pc.gray(p.description)}`);
                 }
-                console.log(pc.dim("\nUse '/mcp prompt <name>' to inspect prompt template.\n"));
+                console.log(pc.dim("\nUse '/mcp prompt [--server <server>] <name>' to inspect prompt template.\n"));
               }
             } else if (subCmd === "prompt") {
-              const name = subArgs[1];
+              const server = subArgs[1] === "--server" ? subArgs[2] : undefined;
+              const name = subArgs.slice(subArgs[1] === "--server" ? 3 : 1).join(" ").trim();
               if (!name) {
-                console.log(pc.yellow("Usage: /mcp prompt <name>\n"));
+                console.log(pc.yellow("Usage: /mcp prompt [--server <server>] <name>\n"));
               } else {
-                const res = await mcp.getPrompt(name);
+                const res = await mcp.getPrompt(name, {}, server);
                 if (res.success) {
                   console.log(pc.bold(pc.yellow(`\n=== MCP Prompt: ${name} ===`)));
                   if (res.description) console.log(pc.dim(res.description) + "\n");
@@ -1657,7 +1727,7 @@ export class InteractiveRepl {
                     console.log(`  ⚡ ${pc.yellow(t.function.name)}: ${pc.gray(t.function.description)}`);
                   }
                 }
-                console.log(pc.dim("\nCommands: /mcp add, /mcp resources, /mcp resource <uri>, /mcp prompts, /mcp prompt <name>\n"));
+                console.log(pc.dim("\nCommands: /mcp add, /mcp resources, /mcp resource [--server <server>] <uri>, /mcp prompts, /mcp prompt [--server <server>] <name>\n"));
               }
             }
             continue;
@@ -1893,7 +1963,7 @@ export class InteractiveRepl {
               const events: Array<{ type: string; message: string }> = [];
               const result = await executeGoalCommand(arg, this.config, this.operationAbort.signal, (event) => {
                 if (events.length < 200) events.push(event);
-              });
+              }, { sessionId: this.currentSessionId });
               for (const event of events) {
                 const color = event.type.startsWith("RESOURCE_") ? pc.dim : pc.cyan;
                 console.log(color(`◆ ${formatDiagnosticForOutput(event.message)}`));
@@ -2078,9 +2148,13 @@ export class InteractiveRepl {
                 }
               }
             } else if (subCmd === "prune") {
-              const keepCount = subArgs[1] ? parseInt(subArgs[1], 10) : 20;
-              const res = this.app.getCheckpointManager().pruneCheckpoints(keepCount);
-              console.log(pc.green(`✔ ${res.message}\n`));
+              const parsed = parsePruneKeepArgs(subArgs.slice(1));
+              if (!parsed.ok) {
+                console.log(pc.red(`${parsed.error}\n`));
+              } else {
+                const res = this.app.getCheckpointManager().pruneCheckpoints(parsed.keep);
+                console.log(res.failedIds.length ? pc.red(`✖ ${res.message}\n`) : pc.green(`✔ ${res.message}\n`));
+              }
             } else {
               const cpName = arg ? arg : undefined;
               try {
@@ -2126,11 +2200,12 @@ export class InteractiveRepl {
 
                 console.log(pc.bold(pc.cyan(`\n=== Recent Tool Execution Audit Log (last ${records.length}) ===\n`)));
                 for (const r of records) {
-                  const status = r.success ? pc.green("PASS") : pc.red("FAIL");
+                  const status = r.status === "DENIED" ? pc.red("DENIED") : r.success ? pc.green("PASS") : pc.red("FAIL");
                   const time = pc.gray(r.timestamp?.slice(11, 19) || "");
                   const dur = pc.yellow(`${r.duration_ms || 0}ms`.padStart(6));
-                  const tool = pc.bold(pc.cyan(r.tool.padEnd(16)));
-                  console.log(`[${time}] [${status}] ${tool} (${dur})`);
+                  const tool = pc.bold(pc.cyan(String(r.tool || "").padEnd(16)));
+                  const extra = [r.targetPath, r.denialReason ? `(${r.denialReason})` : ""].filter(Boolean).join(" ");
+                  console.log(`[${time}] [${status}] ${tool} (${dur})${extra ? ` ${extra}` : ""}`);
                   if (r.error) {
                     console.log(`  ${pc.red("Error:")} ${formatDiagnosticForOutput(r.error)}`);
                   }
@@ -2160,8 +2235,14 @@ export class InteractiveRepl {
           } else if (cmd === "cd") {
             if (arg) {
               const newPath = path.resolve(this.config.workspace, arg);
-              this.config.workspace = newPath;
-              this.agent.setWorkspace(newPath);
+              if (path.resolve(newPath) !== path.resolve(this.config.workspace)) {
+                this.saveCurrentSession("Snapshot");
+                this.agent.setWorkspace(newPath);
+                this.currentSessionId = this.sessionManager.generateSessionId();
+                this.config.workspace = newPath;
+                this.agent.bindSessionDiff(this.currentSessionId, this.sessionManager.getSessionsDir());
+                this.saveCurrentSession("Workspace changed");
+              }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));
             } else {
               console.log(`Current workspace: ${pc.cyan(this.config.workspace)}\n`);

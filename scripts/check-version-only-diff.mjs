@@ -37,8 +37,11 @@ if (rcPackageText.replace(versionField(rcPackage.version), `$1"${stablePackage.v
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-version-diff-"));
 try {
   git("worktree", "add", "-q", "--detach", work, rc);
+  const sync = (...args) => execFileSync(process.execPath, [path.join(work, "scripts/sync-version.mjs"), ...args], { cwd: work, stdio: "pipe" });
+  sync("--check", "--tag", "v" + rcPackage.version);
   fs.writeFileSync(path.join(work, "package.json"), stablePackageText);
-  execFileSync(process.execPath, [path.join(work, "scripts/sync-version.mjs")], { cwd: work, stdio: "ignore" });
+  sync();
+  sync("--check", "--tag", "v" + stablePackage.version);
   const differing = execFileSync("git", ["diff", "--name-only", stable], { cwd: work, encoding: "utf8" }).trim();
   if (differing) fail(`stable commit differs from RC + sync-version ${stablePackage.version} in: ${differing.split("\n").join(", ")}`);
   const changed = git("diff", "--name-only", rc, stable).split("\n").filter(Boolean);

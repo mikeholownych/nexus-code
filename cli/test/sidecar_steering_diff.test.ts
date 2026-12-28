@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { ApplicationCore } from "../src/core/app.js";
-import { SidecarServer } from "../src/sidecar.js";
+import { SidecarServer, formatSafeSidecarEvent } from "../src/sidecar.js";
 import { EvidenceLedger } from "../src/evidence.js";
 import { countDiffLines, unifiedDiff, visibleControls } from "../src/file_diff.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
@@ -261,12 +261,14 @@ describe("per-operation file diffs", () => {
   test("diffs show only the agent's own change, failed edits show none, deletions are reported", async () => {
     const script = (n: number): Reply =>
       n === 1
+        ? { kind: "tools", calls: [{ name: "read_file", args: { path: "notes.txt" } }, { name: "read_file", args: { path: "gone.txt" } }] }
+      : n === 2
         ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "notes.txt", old_content: "line 2\n", new_content: "line two\n" } }] }
-        : n === 2
+        : n === 3
           ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "notes.txt", old_content: "no such text", new_content: "x" } }] }
-          : n === 3
+          : n === 4
             ? { kind: "tools", calls: [{ name: "write_file", args: { path: "new.txt", content: "fresh\n" } }] }
-            : n === 4
+            : n === 5
               ? { kind: "tools", calls: [{ name: "delete_file", args: { path: "gone.txt" } }] }
               : { kind: "text", content: "done" };
     await withSidecar(script, async ({ server, events, send, repo }) => {
@@ -452,5 +454,33 @@ describe("activity, read-only doctor while busy, and saved state", () => {
       void app;
       execSync("true");
     });
+  });
+});
+
+test("a cancelled steering echo stays bounded even when the client retains more text", () => {
+  for (const length of [63_999, 64_000, 64_001, 65_003]) {
+    const text = "x".repeat(length - 3) + "END";
+    const event = formatSafeSidecarEvent({ type: "steer.ack", id: "g1", status: "cancelled", message: "Not applied", text });
+    assert.ok(event);
+    const wire = JSON.parse(JSON.stringify(event));
+    assert.equal(wire.id, "g1");
+    assert.equal(wire.text, length <= 64_000 ? text : text.slice(0, 64_000) + `…[truncated ${length - 64_000} chars]`);
+  }
+});
+
+test("shutdown returns every deferred message once and never starts it", async () => {
+  await withSidecar(() => ({ kind: "text", content: "unused" }), async ({ server, events, send, app }) => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    (server as any).runJob("held", undefined, async () => gate);
+    app.getAgent().queueSteering = () => ({ status: "no_active_turn" });
+    await send({ type: "steer", id: "one", text: "first" });
+    await send({ type: "steer", id: "two", text: "second" });
+    const closing = send({ type: "shutdown" });
+    const cancelling = send({ type: "cancel" });
+    release();
+    await Promise.all([closing, cancelling, send({ type: "shutdown" })]);
+    assert.deepEqual(events.filter(e => e.type === "steer.ack" && e.status === "cancelled").map(e => [e.id, e.text]), [["one", "first"], ["two", "second"]]);
+    assert.equal(events.some(e => e.type === "turn.result"), false);
   });
 });

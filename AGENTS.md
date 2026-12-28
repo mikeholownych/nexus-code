@@ -14,9 +14,18 @@ This section is for anyone outside the maintainer's own workflow. Below it, "Bui
 # Maintainer agents
 The sections below are the maintainer's process. "Build and test" and "Release branches" also apply to external contributors.
 
+## Critical mutation qualification
+
+For safety-critical changes, maintain targeted mutations against production
+enforcement paths and run the mandatory gate described in
+[Critical mutation testing](docs/CRITICAL_MUTATION_TESTING.md). Require all
+designated critical cases to be killed. Invalid, blocked and surviving cases
+cannot establish acceptance. Obtain independent review of the harness,
+registry, assertions and exact-head CI evidence.
+
 ## Build and test
 - Build: `make build` (core, then `tsc` in `cli/`). Everything: `make test`; the CI-equivalent run: `make test-ci`. Lint the core with `cargo clippy`; `cli/` has no lint script, `npm --prefix cli run build` type-checks it.
-- One TypeScript test file: `cd cli && HOME=$(mktemp -d) node --import tsx --test test/<name>.test.ts`. A throwaway `HOME` is mandatory: a test that touched the real `HOME` once overwrote `~/.config/nexus/config.env`.
+- One TypeScript test file: `cd cli && node scripts/run_tests.mjs test/<name>.test.ts`. The runner gives the test a throwaway `HOME` and keeps it away from your keyring (the D-Bus session). A throwaway `HOME` is mandatory: a test that touched the real `HOME` once overwrote `~/.config/nexus/config.env`.
 - Done = the affected test files pass, plus `tsc` for TypeScript changes. CI is the arbiter; a failure that appears only locally comes from host state first (an unbuilt `cli/dist` or Rust core, a stray `/tmp/.git`), so rule that out before calling it a defect.
 - Test-runner or process-handling changes run on Node 22 and 24: the two emit different `node:test` events.
 - Rust builds use an isolated `CARGO_TARGET_DIR` per worktree.
@@ -31,10 +40,70 @@ The sections below are the maintainer's process. "Build and test" and "Release b
 - Take the `GATEWAY` claim for any inference run; the key comes from the environment (`~/.config/nexus/config.env`) and is never printed. The gateway is the only live provider.
 - Push, tag and publish only on an explicit owner instruction; release authority is the owner's.
 
+## Autonomous multi-agent handoff
+When running hands-off loops across `claude`, `opencode`, and `codex`, coordinate strictly through GitHub Issues, Pull Requests, `nexus-claims`, and state labels. Never approve or merge your own PR, and never touch another agent's active worktree or claim.
+
+### Roles and routing
+- **`claude` (`agent:claude`)**: Multi-file architecture, Rust `core/` runtime/TUI slices, and cross-cutting refactors. Branch: `claude/<issue-num>-<slug>`.
+- **`opencode` (`agent:opencode`)**: Targeted bug fixes, `cli/` or `eval/` slices, test coverage, and Dependabot/chore PRs. Branch: `opencode/<issue-num>-<slug>`.
+- **`codex` (`agent:codex`)**: Independent read-only gatekeeper and release-branch integrator. Never pushes commits to feature branches.
+
+### State machine and transitions
+Agents only pick up items matching their role label and current state label, updating labels atomically on start and completion:
+
+| Current state | Owner | Required action | Next state |
+| :--- | :--- | :--- | :--- |
+| `status:ready` | Dev (`claude` or `opencode` matching `agent:*`) | Acquire `nexus-claims` lock, create worktree in `~/nexus-wt/` off `origin/release/v1.4.2`, open **Draft** PR against `release/v1.4.2`, run XERJ query (if required) and local checks (`make test-ci`, `cargo clippy`, throwaway `HOME`), mark ready (`gh pr ready`). | `status:in-review` |
+| `status:in-review` | Reviewer (`codex`) | Audit non-draft PR against `AGENTS.md` rules, diff, and checks. Post structured verdict pinned to `headRefOid`. | `status:changes-needed` OR `status:ready-to-merge` |
+| `status:changes-needed` | Owning Dev (`claude` or `opencode`) | Read all `review_meta.blockers` from Codex's latest review, push fix commits to the same branch (never rebase/force-push), re-verify locally. | `status:in-review` |
+| `status:ready-to-merge` | Integrator (`codex`) | Confirm `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64`, and `APPROVE` on exact `headRefOid` (one PR per subsystem at a time), merge via `gh pr merge <n> --merge --match-head-commit <full-sha>`, release claim. | `status:done` |
+
+### Concurrency, conflicts, and circuit breakers
+- **Claim alignment**: Hold the `$(git rev-parse --git-common-dir)/nexus-claims/` slice lock from `status:ready` until `status:done` (or `status:needs-human`).
+- **Branch updates**: If a PR enters `CONFLICTING` (`mergeable == CONFLICTING`), the owning dev agent merges `origin/release/v1.4.2` into the PR branch (never rebase or force-push a pushed branch), re-runs tests, and sets `status:in-review`.
+- **SHA idempotency**: `codex` checks its latest review commit SHA before running. If `reviewed_sha == headRefOid`, skip immediately.
+- **Max review cycles**: Track rounds with `rev-cycle:1`, `rev-cycle:2`, `rev-cycle:3`. If `rev-cycle:3` still requires changes, apply `status:needs-human` and halt automation on that PR.
+
+### Mandatory PR handoff footer (Dev -> Codex)
+Before transitioning `status:ready` or `status:changes-needed` -> `status:in-review`, append this exact YAML block to the end of the PR description (sanitized of all local paths, hostnames, IPs, and tokens):
+
+```yaml
+---
+handoff_meta:
+  issue_id: "<number>"
+  owner_agent: "<claude|opencode>"
+  subsystem: "<core|cli|eval|docs|ci>"
+  target_branch: "release/v1.4.2"
+  head_sha: "<full-40-char-sha>"
+  claim_file: "<slice-claim-name>"
+  xerj_status: "<queried|exempt|unavailable: reason>"
+  checks_run:
+    - cmd: "make test-ci"
+      result: "pass"
+    - cmd: "cargo clippy"
+      result: "pass"
+```
+
+### Mandatory review verdict footer (Codex -> Dev)
+When codex finishes reviewing, submit a GitHub PR review (COMMENT when blocking, APPROVE only when all checks pass and zero blockers exist) ending with this exact YAML block:
+
+```yaml
+---
+review_meta:
+  reviewed_sha: "<full-40-char-headRefOid>"
+  verdict: "<APPROVE|CHANGES_NEEDED>"
+  cycle: <1|2|3>
+  blockers:
+    - path: "<repo-relative/path>"
+      line: <line-number>
+      category: "<correctness|tests|clippy|concurrency|privacy|scope>"
+      fix: "<exact change required>"
+```
+
 ## Release branches (from v1.3.0)
-- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.4.1`). Branch each slice from `origin/release/v1.4.1` and open its PR against that branch.
+- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.4.2`). Branch each slice from `origin/release/v1.4.2` and open its PR against that branch.
 - Nothing is merged into `main` until the release is ready to be tagged. `main` then receives the release branch through one merge-commit PR, because `release.yml` requires the tagged commit to be an ancestor of `main`.
-- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.4.1`), do not merge it.
+- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.4.2`), do not merge it.
 - When a slice needs newer release-branch content: merge the release branch into it. Never rebase or force-push a pushed branch.
 - The merge rules below apply to the release branch as they did to `main`: the same three required checks, one PR at a time per subsystem, then the CI run on the release branch.
 

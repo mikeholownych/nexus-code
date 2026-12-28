@@ -106,6 +106,30 @@ export function ensurePrivateDir(dirPath: string): void {
   }
 }
 
+/**
+ * Creates a brand-new private directory (0700) without `recursive: true`, throwing `EEXIST`
+ * if the path already exists so callers can claim exclusive ownership before populating it.
+ */
+export function createExclusivePrivateDir(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  fs.mkdirSync(resolved, { mode: 0o700 });
+  try {
+    fs.chmodSync(resolved, 0o700);
+  } catch {
+    // Ignore on filesystems that do not support POSIX chmod
+  }
+}
+
+/** Writes every byte of `bytes` to `fd`, retrying short writes; a write that makes no progress fails instead of looping. */
+export function writeFully(fd: number, bytes: Buffer, failure: string): void {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
+    if (written <= 0) throw new Error(failure);
+    offset += written;
+  }
+}
+
 export interface WritePrivateFileOptions {
   durable?: boolean;
   mode?: number;
@@ -124,44 +148,47 @@ export function writePrivateFile(
 ): void {
   const dir = path.dirname(target);
   ensurePrivateDir(dir);
-  const mode = options?.mode ?? 0o600;
-  const isDurable = options?.durable ?? false;
-  const sync = isDurable || syncDepth > 0;
-
   const temp = `${target}.${randomUUID()}.tmp`;
+  writePrivateFileUsingTemp(target, temp, data, options);
+}
+
+/** Publish through a newly created sibling. Exposed for deterministic collision tests. */
+export function writePrivateFileUsingTemp(
+  target: string, temp: string, data: string | NodeJS.ArrayBufferView, options?: WritePrivateFileOptions
+): void {
+  const dir = path.dirname(target);
+  if (path.resolve(path.dirname(temp)) !== path.resolve(dir) || path.resolve(temp) === path.resolve(target)) {
+    throw new Error("Private temporary file must be a distinct sibling");
+  }
+  const mode = options?.mode ?? 0o600;
+  const sync = (options?.durable ?? false) || syncDepth > 0;
   let fd: number | undefined;
+  let identity: fs.Stats | undefined;
+  let published = false;
   try {
-    fd = fs.openSync(temp, "w", mode);
-    try {
-      fs.chmodSync(temp, mode);
-    } catch {}
+    fd = fs.openSync(temp, "wx", mode);
+    identity = fs.fstatSync(fd);
+    if (process.platform !== "win32") fs.fchmodSync(fd, mode);
     const bytes = typeof data === "string"
       ? Buffer.from(data, options?.encoding ?? "utf8")
       : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
-      if (written <= 0) throw new Error("Could not write the complete private file before rename.");
-      offset += written;
-    }
+    writeFully(fd, bytes, "Could not write the complete private file before rename.");
     if (sync) fs.fsyncSync(fd);
-    fs.closeSync(fd);
+    const closing = fd;
     fd = undefined;
+    fs.closeSync(closing);
     fs.renameSync(temp, target);
-    try {
-      fs.chmodSync(target, mode);
-    } catch {}
+    published = true;
     if (sync) fsyncDirectory(dir);
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
+  } finally {
     try {
-      if (fs.existsSync(temp)) fs.unlinkSync(temp);
-    } catch {}
-    throw err;
+      if (fd !== undefined) fs.closeSync(fd);
+    } finally {
+      if (identity && !published) {
+        const current = fs.lstatSync(temp, { throwIfNoEntry: false });
+        if (current && current.dev === identity.dev && current.ino === identity.ino) fs.unlinkSync(temp);
+      }
+    }
   }
 }
 
@@ -194,11 +221,10 @@ export function appendPrivateFile(
         fs.chmodSync(target, mode);
       } catch {}
     }
-    if (typeof data === "string") {
-      fs.writeSync(fd, data, undefined, options?.encoding ?? "utf8");
-    } else {
-      fs.writeSync(fd, data);
-    }
+    const bytes = typeof data === "string"
+      ? Buffer.from(data, options?.encoding ?? "utf8")
+      : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    writeFully(fd, bytes, "Could not append the complete data to the private file.");
     if (sync) fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -210,19 +236,31 @@ export function writeFileDurably(target: string, data: string, mode = 0o600): vo
   writePrivateFile(target, data, { durable: true, mode });
 }
 
+/** True when the file has content and its last byte is not a newline (an unterminated or torn final record). */
+function endsWithoutNewline(fd: number): boolean {
+  const size = fs.fstatSync(fd).size;
+  if (size === 0) return false;
+  const last = Buffer.alloc(1);
+  if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not inspect the end of the archive before appending.");
+  return last[0] !== 0x0a;
+}
+
 export function appendLinesDurably(target: string, lines: string[], mode = 0o600): void {
   if (!lines.length) return;
   const created = !fs.existsSync(target);
   const dir = path.dirname(target);
   ensurePrivateDir(dir);
-  const fd = fs.openSync(target, "a", mode);
+  // "a+" lets the writer look at the final byte: a torn or unterminated last record must not absorb the new group.
+  const fd = fs.openSync(target, "a+", mode);
   try {
     if (created) {
       try {
         fs.chmodSync(target, mode);
       } catch {}
     }
-    fs.writeSync(fd, `${lines.join("\n")}\n`);
+    const group = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+    const separator = endsWithoutNewline(fd) ? Buffer.from("\n") : Buffer.alloc(0);
+    writeFully(fd, Buffer.concat([separator, group]), "Could not append the complete archive group.");
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);

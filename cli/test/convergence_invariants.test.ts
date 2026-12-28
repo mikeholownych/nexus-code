@@ -27,6 +27,10 @@ import { DurableStateManager } from "../src/core/state.js";
 import { exitCodeForTurn, turnSucceeded, type TurnResult } from "../src/core/turn.js";
 import { EXTENSION_HANDLERS } from "../src/slash/extension_commands.js";
 import type { HarnessConfig } from "../src/types.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcIndex = path.join(cliRoot, "src/index.ts");
@@ -58,7 +62,7 @@ async function gateway(script: (req: Req) => Reply, checkpoint: (req: Req) => Re
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const log = isCheckpoint(body) ? gw.checkpoints : gw.requests;
       const r: Req = { n: log.length + 1, body, stream: Boolean(body.stream), authorization: req.headers.authorization };
       log.push(r);
@@ -143,7 +147,7 @@ async function muted<T>(fn: () => Promise<T>, admissions?: string[]): Promise<T>
 }
 
 const cfg = (gw: Gw, workspace: string, o: Partial<HarnessConfig> = {}): HarnessConfig =>
-  ({ endpoint: gw.url, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true, ...o });
+  ({ endpoint: gw.url, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true, sandbox: "auto", ...o });
 
 async function directTurn(config: HarnessConfig, prompt: string): Promise<{ turn: TurnResult; agent: AutonomousAgent }> {
   const agent = quiet(new AutonomousAgent(config));
@@ -182,7 +186,7 @@ const COVERING = 'test -s impl.txt && echo "✔ impl.txt has content" && echo "�
 const VERIFIED_FIXTURE_FILES = {
   "test/impl.test.mjs": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../impl.mjs";\ntest("implementation deliverable", () => assert.equal(value, "updated"));\n',
 };
-const VERIFIED_FIXTURE_VERIFIER = "node --test test/impl.test.mjs && echo 'ℹ tests 1'";
+const VERIFIED_FIXTURE_VERIFIER = "env -u NODE_TEST_CONTEXT node --test test/impl.test.mjs";
 const writeImplementation = (): Reply => ({ tools: [{ name: "write_file", args: { path: "impl.mjs", content: 'export const value = "updated";\n' } }] });
 
 const BEHAVIOURS: Record<string, { script: (r: Req) => Reply; verifier?: string; files?: Record<string, string>; deliverables?: string[]; succeeds: boolean; outcome: string; reason?: string }> = {
@@ -400,6 +404,34 @@ const removalNotes = (agent: AutonomousAgent): string[] =>
   agent.getMessages().flatMap((m) => (m.role === "system" ? [...String(m.content).matchAll(/"[A-Z][^"]*no longer in context[^"]*?: (read_file \{\\"path\\":\\"part\d\.txt\\"\})/g)].map((x) => x[1]) : []));
 
 describe("G: compaction never lets a recalled result satisfy completion", () => {
+  for (const readBack of [false, true]) {
+    test(`a result trimmed from the request ${readBack ? "supports completion again once it is read back" : "never satisfies completion"}`, async () => {
+      await withHome(async () => {
+        const gw = await gateway((r) => {
+          if (r.n <= 4) return read(`part${r.n}.txt`);
+          const id = /tool-output:([0-9a-f]{12})/.exec(allText(r.body))?.[1];
+          return readBack && r.n === 5 ? { tools: [{ name: "read_tool_output", args: { id } }] } : done("markers read");
+        });
+        const repo = makeRepo(gFiles());
+        const admissions: string[] = [];
+        const agent = quiet(new AutonomousAgent(cfg(gw, repo, { contextLimit: 74_000, maxSteps: 8 })));
+        try {
+          const turn = await muted(() => agent.runTurn(G_PROMPT), admissions);
+          assert.ok(admissions.some((line) => line.includes("state=outputs_trimmed trimmed=2")), admissions.join("\n"));
+          assert.ok(!admissions.some((line) => line.includes("state=auto_compacted")), admissions.join("\n"));
+          assert.equal(turn.outcome, "UNVERIFIED");
+          assert.equal(turn.reason, "CONTEXT_EVIDENCE_NOT_RETAINED");
+          const missing = readBack ? ["part2.txt"] : ["part1.txt", "part2.txt"];
+          assert.deepEqual(turn.detail?.match(/part\d\.txt/g), missing);
+        } finally {
+          agent.shutdown();
+          await gw.close();
+          fs.rmSync(repo, { recursive: true, force: true });
+        }
+      });
+    });
+  }
+
   test("the qualification workload (4 x 25 KB at a 40k limit) ends UNVERIFIED, not COMPLETED/NOT_REQUIRED", async () => {
     await withHome(async () => {
       const gw = await gateway(honestReader);
@@ -420,7 +452,9 @@ describe("G: compaction never lets a recalled result satisfy completion", () => 
           assert.equal(exitCodeForTurn(turn), 2);
           // The model is told precisely which observations left its context, once each.
           const notes = removalNotes(agent);
-          assert.ok(notes.some((n) => n.includes("part1.txt")) && notes.some((n) => n.includes("part2.txt")), notes.join("\n"));
+          const told = [...notes, ...(allText(gw.requests.at(-1)!.body).match(/Tool output masked: read_file[^\]]*/g) ?? [])];
+          assert.ok(["MARKER-1", "MARKER-2"].every((marker, i) => told.some((n) => n.includes(`part${i + 1}.txt`) || n.includes(marker))), told.join("\n"));
+          assert.match(turn.detail ?? "", /part2\.txt/);
           assert.equal(new Set(notes).size, notes.length, "removal notes are not duplicated across repeated compactions");
           // Repeated compaction stays bounded and fail-closed: never over budget, never blocked, no thrash.
           const compacted = admissions.filter((l) => l.includes("state=auto_compacted"));
@@ -625,7 +659,8 @@ const outputs: string[] = [];
 
 /** The real CLI in a child process: env files load exactly as in production, from `cwd`. */
 function cli(args: string[], o: { cwd: string; home: string; env?: Record<string, string> }): Promise<{ code: number | null; out: string }> {
-  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, ...(o.env ?? {}) };
+  // XDG_CONFIG_HOME outranks HOME: without it the child reads the developer's real config directory.
+  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, NEXUS_DISABLE_KEYCHAIN: "1", XDG_CONFIG_HOME: path.join(o.home, ".config"), XDG_STATE_HOME: path.join(o.home, ".local/state"), XDG_DATA_HOME: path.join(o.home, ".local/share"), XDG_CACHE_HOME: path.join(o.home, ".cache"), ...(o.env ?? {}) };
   for (const k of GATEWAY_KEYS) if (k !== "HOME" && !(o.env && k in o.env)) delete env[k];
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", tsxLoader, srcIndex, ...args], { cwd: o.cwd, env, stdio: ["ignore", "pipe", "pipe"] });

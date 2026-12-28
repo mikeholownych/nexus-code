@@ -46,7 +46,7 @@ while time.time() - start < 15:
                 break
             out += chunk
             clean = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", out)
-            if re.search(rb"ask Nexus|enter send", clean):
+            if re.search(rb"ask Nexus|enter send|Enter send", clean):
                 break
         except OSError:
             break

@@ -237,3 +237,59 @@ test("close() calls close on every underlying watch (no inotify watch is left op
     assert.deepEqual(opened.filter((o) => !o.closed), []);
   } finally { rm(dir); }
 });
+
+
+test("a shared slot transfers from a missing prefix to its new directory", () => {
+  const dir = repo();
+  const budget = new DirBudget(1);
+  const w = make(dir, ["missing/nested/*.ts"], { budget });
+  try {
+    w.reconcile();
+    assert.equal(w.dirs, 1);
+    fs.mkdirSync(path.join(dir, "missing"));
+    w.reconcile();
+    assert.equal(w.dirs, 1);
+    fs.mkdirSync(path.join(dir, "missing/nested"));
+    w.reconcile();
+    assert.equal(w.dirs, 1);
+    assert.deepEqual([...((w as any).watchers.keys())], [path.join(dir, "missing/nested")]);
+  } finally { w.close(); rm(dir); }
+});
+
+test("retired handles cannot deliver and a failed watch retries after backoff", async () => {
+  const { EventEmitter } = await import("node:events");
+  const dir = repo();
+  let elapsed = 0, calls = 0;
+  const listeners: Array<(e: string, n: string | Buffer | null) => void> = [];
+  const w = make(dir, ["src/*.ts"], { elapsedNow: () => elapsed, watch: (_dir, listener) => {
+    if (++calls === 1) throw Object.assign(new Error("full"), { code: "EMFILE" });
+    listeners.push(listener);
+    return Object.assign(new EventEmitter(), { close() {} }) as any;
+  } });
+  try {
+    w.reconcile(); assert.equal(w.dirs, 0);
+    elapsed = 1000; w.reconcile(); assert.equal(w.dirs, 1);
+    fs.renameSync(path.join(dir, "src"), path.join(dir, "retired"));
+    fs.mkdirSync(path.join(dir, "src")); w.reconcile();
+    listeners[0]!("change", "old.ts");
+    listeners.at(-1)!("change", "new.ts");
+    elapsed += 50;
+    assert.deepEqual(w.drain(0)?.paths, ["src/new.ts"]);
+  } finally { w.close(); rm(dir); }
+});
+
+test("busy arrivals are excluded from the later batch despite wall-clock changes", async () => {
+  const { EventEmitter } = await import("node:events");
+  const dir = repo();
+  let elapsed = 0, wall = 100_000, busy = true;
+  let emit!: (event: string, name: string) => void;
+  const w = make(dir, ["src/*.ts"], { now: () => wall, elapsedNow: () => elapsed, isBusy: () => busy,
+    watch: (_dir, listener) => { emit = listener as typeof emit; return Object.assign(new EventEmitter(), { close() {} }) as any; } });
+  try {
+    w.reconcile(); emit("change", "busy.ts");
+    busy = false; wall -= 3_600_000; elapsed = 20; emit("change", "later.ts");
+    assert.equal(w.drain(wall), undefined);
+    elapsed = 50;
+    assert.deepEqual(w.drain(wall), { paths: ["src/later.ts"], droppedPending: 0, droppedEscape: 0, droppedOverlap: 1 });
+  } finally { w.close(); rm(dir); }
+});

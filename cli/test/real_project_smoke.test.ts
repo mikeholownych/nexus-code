@@ -20,8 +20,8 @@ function smoke(args: string[], env: Record<string, string> = {}) {
   const clean: NodeJS.ProcessEnv = { ...process.env, ...env };
   delete clean.NODE_TEST_CONTEXT;
   const run = spawnSync(process.execPath, [SCRIPT, ...args, "--json"], { encoding: "utf8", env: clean, timeout: 280_000 });
-  let report: Report | null = null;
-  try { report = JSON.parse(run.stdout); } catch { /* usage error: no report */ }
+  // A usage error prints nothing on stdout: there is no report.
+  const report: Report | null = run.stdout.trim() ? JSON.parse(run.stdout) : null;
   return { code: run.status, report, stderr: run.stderr };
 }
 

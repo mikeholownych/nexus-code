@@ -67,3 +67,17 @@ test("the usage summary reports the cached-token share per protocol accounting",
   assert.doesNotMatch(UsageLedger.global().summary()!, /cached/, "no cache report, no claim");
   UsageLedger.resetGlobal();
 });
+
+test("cache writes alone and cache reads plus writes are charged once and reported in the denominator", () => {
+  UsageLedger.resetGlobal();
+  UsageLedger.global().record(receipt("anthropic-messages", { inputTokens: 100, outputTokens: 10, cacheWriteTokens: 100 }, 4));
+  assert.match(UsageLedger.global().summary()!, /200 input \+ 10 output tokens, cached 0 of 200 input tokens \(0%\)/);
+  UsageLedger.resetGlobal();
+  UsageLedger.global().record(receipt("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }, 5));
+  assert.match(UsageLedger.global().summary()!, /500 input \+ 10 output tokens, cached 300 of 500 input tokens \(60%\)/);
+  UsageLedger.resetGlobal();
+  UsageLedger.global().record(receipt("openai-chat", { inputTokens: 500, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }, 6));
+  assert.match(UsageLedger.global().summary()!, /500 input \+ 10 output tokens, cached 300 of 500 input tokens \(60%\)/);
+  UsageLedger.resetGlobal();
+});
+

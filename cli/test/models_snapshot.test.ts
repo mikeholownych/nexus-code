@@ -260,3 +260,12 @@ test("generator CLI is strict and path-safe", () => {
   assert.equal(gen.readToolChoice(clone, "../zeta", "z-chat"), undefined);
   assert.equal(gen.readToolChoice(clone, "zeta", "/z-chat"), undefined);
 });
+
+test("duplicate model IDs are rejected per provider and incomplete prices are removed", () => {
+  const model = { id: "chat", context: 1, output: 1, toolCall: true, reasoning: false, price: { input: 1 } };
+  const provider = { id: "example", name: "Example", env: [], protocol: "openai-chat", models: [model, { ...model, id: "dup" }, { ...model, id: "dup" }] };
+  const result = parseSnapshot({ providers: [provider, { ...provider, id: "other", models: [model] }] }, {});
+  assert.deepEqual(result.snapshot.providers.map(p => p.models.map(m => m.id)), [["chat"], ["chat"]]);
+  assert.equal(result.snapshot.providers[0].models[0].price, undefined);
+  assert.match(result.rejected.join(), /duplicate/);
+});

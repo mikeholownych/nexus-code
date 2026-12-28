@@ -1,3 +1,4 @@
+import { hunkQualificationEpoch, withHunkSealGuard } from "./hunk_feedback.js";
 /**
  * Candidate Identity, Validation Authority & Receipt Management
  * Nexus Issue #12 — WP-04 (INC-05, DEC-02, CAND-001..004, EVID-002, VER-001..005)
@@ -8,6 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { verifyCheckout } from "./checkout_trust.js";
+import { nestedRepositoryReason } from "../worktrunk/git.js";
 import { CandidateMutationEvent, CandidateMutationHook } from "./spine.js";
 import { TOOLCHAIN_PREFIX, UNVERIFIED_UNTRUSTED, defaultVersionProbe, type VersionProbe } from "../material_deps.js";
 import { isPathWithin } from "../path_within.js";
@@ -481,7 +483,7 @@ function computeGitCandidateIdentity(
 ): CandidateIdentity {
   // The agent can write a linked worktree's `.git` pointer; a replaced one or a planted nested repository would have Git
   // read configuration the agent authored (`core.fsmonitor`). The identity of such a workspace is not computed.
-  const untrusted = verifyCheckout(workspacePath).reason;
+  const untrusted = verifyCheckout(workspacePath).reason ?? nestedRepositoryReason(workspacePath);
   if (untrusted) throw new Error(`Refusing to compute the candidate identity of ${workspacePath}: ${untrusted}`);
   const entryLimit = configuredEntryLimit(options);
   const byteLimit = configuredByteLimit(options);
@@ -595,7 +597,7 @@ function computeGitCandidateIdentity(
     try {
       diffTokens = decodeGitTokens(execFileSync(
         "git",
-        ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--name-status", "-z", options.baseRef, "HEAD"],
+        ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--relative", "--name-status", "-z", options.baseRef, "HEAD"],
         {
           cwd: workspacePath,
           stdio: ["ignore", "pipe", "ignore"],
@@ -668,11 +670,17 @@ function computeGitCandidateIdentity(
 
   // 2. Query git status for working tree modifications, type changes, and untracked files
   try {
+    // `git status` names files from the repository root. In a workspace below it, only the workspace's own files count, as
+    // they do for `ls-files` and `diff --relative`, and the prefix is removed so each name is relative to the workspace.
+    const prefix = fs.existsSync(path.join(workspacePath, ".git")) ? "" : execFileSync(
+      "git", ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"],
+      { cwd: workspacePath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: gitTimeoutMs() },
+    ).replace(/\n$/, "");
     // `-z`: records are "XY path" NUL, and for a rename or copy "XY new" NUL "old" NUL. Never quoted, so every file name
     // is read exactly as stored (the default quoting turned café.ts into "caf\303\251.ts", a path naming no file).
     const statusTokens = decodeGitTokens(execFileSync(
       "git",
-      ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
       {
         cwd: workspacePath,
         stdio: ["ignore", "pipe", "ignore"],
@@ -742,7 +750,8 @@ function computeGitCandidateIdentity(
         const record = statusTokens[i];
         if (record.length < 4 || record[2] !== " ") throw new Error(`unrecognised git status record: ${JSON.stringify(record.slice(0, 12))}`);
         const code = record.slice(0, 2);
-        const rawFile = record.slice(3);
+        if (!record.startsWith(prefix, 3)) throw new Error(`git status named a file outside the workspace: ${JSON.stringify(record.slice(3, 83))}`);
+        const rawFile = record.slice(3 + prefix.length);
         // The original name of a rename or copy follows as its own record; the new name is the candidate path.
         if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") i++;
 
@@ -847,7 +856,8 @@ function computeGitCandidateIdentity(
   const manifestContent =
     manifestLines.length > 0 ? manifestLines.join("\n") : "CLEAN_TREE_NO_CANDIDATE_CHANGES";
   const manifestHash = hashContent(manifestContent);
-  const candidateId = hashContent(`candidate-v1:git:${rootBaseSha}:${manifestHash}`);
+  const epoch = hunkQualificationEpoch(workspacePath);
+  const candidateId = hashContent(`candidate-v1:git:${rootBaseSha}:${manifestHash}` + (epoch ? `:${epoch}` : ""));
 
   return {
     candidateId,
@@ -951,7 +961,8 @@ function computeNonGitCandidateIdentity(
   const manifestContent =
     manifestLines.length > 0 ? manifestLines.join("\n") : "EMPTY_NON_GIT_WORKSPACE";
   const manifestHash = hashContent(manifestContent);
-  const candidateId = hashContent(`candidate-v1:nongit:${manifestHash}`);
+  const epoch = hunkQualificationEpoch(workspacePath);
+  const candidateId = hashContent(`candidate-v1:nongit:${manifestHash}` + (epoch ? `:${epoch}` : ""));
 
   return {
     candidateId,
@@ -1148,6 +1159,16 @@ export class CandidateTracker {
     workspacePath: string,
     receipt: ValidationReceipt,
     options: CandidateComputeOptions = {}
+  ): CandidateValidationDecision {
+    try {
+      return withHunkSealGuard(workspacePath, () => this.isCandidateValidForMergeUnderGuard(workspacePath, receipt, options));
+    } catch (err) {
+      return { valid: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private isCandidateValidForMergeUnderGuard(
+    workspacePath: string, receipt: ValidationReceipt, options: CandidateComputeOptions,
   ): CandidateValidationDecision {
     if (!receipt) {
       return {

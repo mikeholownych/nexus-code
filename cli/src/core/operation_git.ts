@@ -54,9 +54,12 @@ import type {
 
 const GIT_TIMEOUT_MS = 300_000;
 
+/** Spelled out on every inspection: `status.showUntrackedFiles=no` must not turn a new file into a clean worktree. */
+const STATUS_UNTRACKED = ["status", "--porcelain", "--untracked-files=normal"];
+
 /** Test commands cannot pass an acceptance gate without output proving that tests actually ran. */
 function isTestRunnerCommand(command: string): boolean {
-  return /(?:^|[\s;&|])(?:node(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+pytest)\b|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
+  return /(?:^|[\s;&|])(?:(?:\S*\/)?node(?:\.exe)?(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+(?:pytest|unittest)(?:\s+discover)?\b)|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
 }
 
 function git(cwd: string, args: string[]): string {
@@ -72,7 +75,72 @@ function gitResult(cwd: string, args: string[]): { ok: boolean; stdout: string; 
   }
 }
 
+function nulPaths(output: string): string[] {
+  return output.split("\0").filter((file) => file.length > 0).sort();
+}
+
 export { gitSlug } from "../worktrunk/paths.js";
+
+/**
+ * Drop the registration of one checkout of ours whose directory is gone, so it can be added again. Never `git worktree
+ * prune`: that also drops every other checkout that is only away for a moment (a moved folder, an unmounted volume).
+ */
+function forgetMissingWorktree(repoRoot: string, worktree: string): void {
+  if (!fs.existsSync(worktree)) gitResult(repoRoot, ["worktree", "remove", "--force", worktree]);
+}
+
+/** Whether `worktree` is itself (not a folder inside) a linked checkout of the repository at `repoRoot`. Throws when Git cannot say. */
+function isLinkedCheckoutOf(repoRoot: string, worktree: string): boolean {
+  const commonDir = (cwd: string, pin: string[]) =>
+    fs.realpathSync(git(cwd, [...pin, "rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  const pin = trustedGitArgs(worktree);
+  const top = fs.realpathSync(git(worktree, [...pin, "rev-parse", "--show-toplevel"]));
+  return top === fs.realpathSync(worktree) && commonDir(worktree, pin) === commonDir(repoRoot, []);
+}
+
+/** Why the integration path is not this repository's checkout of the operation branch; undefined when it is. */
+function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined {
+  try {
+    const worktree = plan.integrationWorktree;
+    if (!isLinkedCheckoutOf(plan.repoRoot, worktree)) {
+      return "the integration worktree is not a linked checkout of the operation's repository";
+    }
+    const pin = trustedGitArgs(worktree);
+    const head = gitResult(worktree, [...pin, "symbolic-ref", "--quiet", "HEAD"]);
+    if (head.stdout.trim() !== `refs/heads/${plan.integrationBranch}`) {
+      return `the integration worktree is not on the integration branch ${plan.integrationBranch}; check that branch out there again`;
+    }
+    if (!gitResult(worktree, [...pin, "--no-replace-objects", "merge-base", "--is-ancestor", plan.baseCommit, "HEAD"]).ok) {
+      return "the integration branch no longer contains the operation's base commit; restore the branch";
+    }
+    return undefined;
+  } catch (error) {
+    return `the integration worktree cannot be used: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+const OWN_LOCK = /^nexus publish pid (\d+)\n$/;
+
+/** Creates a Git lock file. One left by a Nexus process that no longer runs is taken over; Git's own are never touched. */
+function takeGitLock(lock: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lock, `nexus publish pid ${process.pid}\n`, { flag: "wx" });
+      return true;
+    } catch {
+      try {
+        const owner = OWN_LOCK.exec(fs.readFileSync(lock, "utf8"));
+        if (!owner) return false;
+        process.kill(Number(owner[1]), 0);
+        return false;
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+        fs.rmSync(lock, { force: true });
+      }
+    }
+  }
+  return false;
+}
 
 export interface OperationGitPlan {
   key: string;
@@ -174,7 +242,15 @@ function evidenceFields(evidence: IntegrationEvidence): Pick<IntegrationReceipt,
 export function ensureIntegrationWorktree(plan: OperationGitPlan, state: OperationGitState, options: { hasHistory?: boolean } = {}): void {
   const branchExists = gitResult(plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${plan.integrationBranch}`]).ok;
   const worktreeExists = fs.existsSync(plan.integrationWorktree);
-  if (branchExists && worktreeExists) return;
+  if (branchExists && worktreeExists) {
+    const problem = integrationCheckoutProblem(plan);
+    if (problem) throw new Error(problem);
+    return;
+  }
+  if (branchExists && !gitResult(plan.repoRoot, ["merge-base", "--is-ancestor", plan.baseCommit, `refs/heads/${plan.integrationBranch}`]).ok) {
+    // The checkout is about to be recreated from this branch: it must still be this operation's.
+    throw new Error("the integration branch no longer contains the operation's base commit; restore the branch");
+  }
   if (!branchExists && worktreeExists) {
     throw new Error("the integration worktree exists but its branch is gone; restore the branch or remove the worktree");
   }
@@ -187,7 +263,7 @@ export function ensureIntegrationWorktree(plan: OperationGitPlan, state: Operati
   ensureGitExclude(plan.repoRoot);
   fs.mkdirSync(plan.baseDir, { recursive: true });
   // A missing worktree with the branch still present is repaired in place (the branch is the source of truth).
-  gitResult(plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
+  forgetMissingWorktree(plan.repoRoot, plan.integrationWorktree);
   const added = branchExists
     ? gitResult(plan.repoRoot, ["worktree", "add", plan.integrationWorktree, plan.integrationBranch])
     : gitResult(plan.repoRoot, ["worktree", "add", "-b", plan.integrationBranch, plan.integrationWorktree, plan.baseCommit]);
@@ -209,6 +285,14 @@ export interface UnitGitPreparation {
   reused: boolean;
   /** True when a stale diagnostic snapshot was discarded for a fresh one: a conversation about the old one is void. */
   snapshotReplaced?: boolean;
+}
+
+/** Why the final checks did not pass, with the evidence of what ran when any of it ran. */
+export interface FinalCheckFailure {
+  reason: string;
+  unitId?: string;
+  checks?: MergedCheck[];
+  binding?: IntegrationVerificationBinding;
 }
 
 export class OperationGit {
@@ -243,52 +327,92 @@ export class OperationGit {
     return gitResult(this.plan.integrationWorktree, [...this.pin, "--no-replace-objects", ...args]);
   }
 
+  /** Returns the exact paths contributed by a proven merge commit containing `candidate` as its second parent. */
+  private pathsForIntegratedCandidate(candidate: string): string[] | undefined {
+    const history = this.inIntegration(["log", "--first-parent", "--merges", "--format=%H"]);
+    if (!history.ok) return undefined;
+    for (const mergeCommit of history.stdout.split(/\r?\n/).filter(Boolean)) {
+      const parents = this.inIntegration(["rev-list", "--parents", "-n", "1", mergeCommit]);
+      if (!parents.ok) return undefined;
+      const fields = parents.stdout.trim().split(/\s+/);
+      if (fields.length !== 3 || fields[2] !== candidate) continue;
+      const paths = this.inIntegration(["diff", "--no-renames", "--name-only", "-z", fields[1], mergeCommit]);
+      return paths.ok ? nulPaths(paths.stdout) : undefined;
+    }
+    return undefined;
+  }
+
   /**
    * Commit and identify the exact unit candidate for downstream review/check evidence. This does not make the
    * worktree immutable: consumers must use the returned commit or re-check its digest before accepting later work.
    */
   freezeCandidate(unitId: string): FrozenOperationCandidate {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to freeze`);
     const { pin, commit: candidateRevision } = this.commitUnitCandidate(unitId, `${unitId} candidate`);
 
-    const run = (args: string[], raw = false): string => {
-      const output = execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
-        cwd: entry.worktree,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: GIT_TIMEOUT_MS,
-        env: safeGitEnv(undefined),
-        maxBuffer: 256 * 1024 * 1024,
-      });
-      return raw ? output : output.trim();
-    };
-    const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
-    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision : parents[1];
-    if (!baseRevision || (candidateRevision !== entry.baseCommit && parents.length !== 2)) {
-      throw new Error(`unit ${unitId}'s candidate must have exactly one parent`);
-    }
-    if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
-    const baseTree = run(["rev-parse", "--verify", `${baseRevision}^{tree}`]);
-    const candidateTree = run(["rev-parse", "--verify", `${candidateRevision}^{tree}`]);
-    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", baseRevision, candidateRevision], true);
-    const changedPaths = pathsRaw.split("\0").filter(Boolean).sort();
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseRevision, candidateRevision], {
+    const run = (args: string[]): string => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
       cwd: entry.worktree,
-      encoding: "buffer",
+      encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: GIT_TIMEOUT_MS,
       env: safeGitEnv(undefined),
       maxBuffer: 256 * 1024 * 1024,
-    });
+    }).trim();
+    const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
+    // A resolved merge (#1573) has no one parent to measure from: it is measured from where integration would start.
+    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision
+      : parents.length > 2 ? this.integrationBase(unitId, candidateRevision) : parents[1];
+    if (!baseRevision) throw new Error(`unit ${unitId}'s candidate has no parent`);
+    if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
     // This commit pins the reviewed content identity, but the agent can continue editing its worktree afterwards.
+    return this.candidateRange(unitId, pin, baseRevision, candidateRevision);
+  }
+
+  /** Everything integrating the frozen commit would bring in; `freezeCandidate` identifies the last snapshot only. */
+  reviewCandidate(frozen: FrozenOperationCandidate): FrozenOperationCandidate {
+    const entry = this.unitState(frozen.unitId);
+    if (!entry) throw new Error(`unit ${frozen.unitId} has no worktree recorded for quality review`);
+    // A debugger snapshot starts from another unit's unintegrated candidate and is never integrated.
+    const base = entry.snapshotOf ? entry.baseCommit : this.integrationBase(frozen.unitId, frozen.candidateRevision);
+    if (base === frozen.baseRevision) return frozen;
+    return this.candidateRange(frozen.unitId, trustedGitArgs(entry.worktree), base, frozen.candidateRevision);
+  }
+
+  /**
+   * The starting point of the three-way merge that integrates `candidate`: its merge base with the integration branch
+   * as it stood without it, so the answer is the same before and after integration.
+   */
+  private integrationBase(unitId: string, candidate: string): string {
+    const run = (args: string[]) => gitResult(this.plan.repoRoot, ["--no-replace-objects", ...args]);
+    const history = run(["rev-list", "--first-parent", `refs/heads/${this.plan.integrationBranch}`, "--"]);
+    const tips = history.stdout.split("\n").filter(Boolean);
+    if (!history.ok) throw new Error(`the integration branch ${this.plan.integrationBranch} cannot be read; restore it, then retry`);
+    if (tips.includes(candidate)) return candidate;
+    const before = tips.find((tip) => !run(["merge-base", "--is-ancestor", candidate, tip]).ok);
+    const bases = before ? run(["merge-base", "--all", before, candidate]).stdout.split("\n").filter(Boolean) : [];
+    if (bases.length !== 1) {
+      throw new Error(`unit ${unitId}'s branch and ${this.plan.integrationBranch} have ${bases.length ? "more than one" : "no"} common starting point, so what integrating it changes cannot be shown; stop the operation and rerun the unit from the current integration tip`);
+    }
+    return bases[0]!;
+  }
+
+  private candidateRange(unitId: string, pin: string[], baseRevision: string, candidateRevision: string): FrozenOperationCandidate {
+    const cwd = this.unitState(unitId)!.worktree;
+    const run = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+      cwd, encoding: "buffer", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined), maxBuffer: 256 * 1024 * 1024,
+    });
+    const tree = (revision: string) => run(["rev-parse", "--verify", `${revision}^{tree}`]).toString("utf8").trim();
+    const paths = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", baseRevision, candidateRevision]);
+    const patch = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", baseRevision, candidateRevision]);
     return {
       unitId,
       baseRevision,
       candidateRevision,
-      baseTree,
-      candidateTree,
-      changedPaths,
+      baseTree: tree(baseRevision),
+      candidateTree: tree(candidateRevision),
+      changedPaths: nulPaths(paths.toString("utf8")),
       patchSha256: createHash("sha256").update(patch).digest("hex"),
     };
   }
@@ -299,7 +423,7 @@ export class OperationGit {
    * bound to the new commit.
    */
   candidateMatchesFrozenTree(candidate: FrozenOperationCandidate, expected: CandidateIdentity): boolean {
-    const entry = this.state.units[candidate.unitId];
+    const entry = this.unitState(candidate.unitId);
     if (!entry || expected.rootBaseSha !== candidate.baseRevision) return false;
     const pin = trustedGitArgs(entry.worktree);
     const runBuffer = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
@@ -364,17 +488,23 @@ export class OperationGit {
     const root = this.qualityCheckWorktreePath(pending.runId);
     let outcome: QualityCheckRun | undefined;
     let setupFailure: string | undefined;
+    let acquired = false;
     try {
       fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
       if (fs.existsSync(root)) throw new Error("candidate-check worktree path already exists");
       const added = this.inIntegration(["worktree", "add", "--detach", root, candidate.candidateRevision]);
       if (!added.ok) throw new Error(`could not create frozen candidate worktree: ${added.stderr.trim()}`);
+      acquired = true;
       const tree = this.candidateWorktreeTree(root);
       if (tree !== candidate.candidateTree) throw new Error("candidate worktree tree does not match the frozen candidate digest");
+      const trackedBefore = this.candidateWorktreeStatus(root);
+      if (!trackedBefore.ok || trackedBefore.stdout) throw new Error("candidate worktree has tracked changes before verification");
       const materialBefore = verificationMaterialDigest(root, [definition]);
       const verified = await this.verifyMerged(definition.command, definition, signal, root, "frozen candidate");
       const materialAfter = verificationMaterialDigest(root, [definition]);
       if (materialAfter !== materialBefore) throw new Error("verification changed a bound material input");
+      const trackedAfter = this.candidateWorktreeStatus(root);
+      if (!trackedAfter.ok || trackedAfter.stdout) throw new Error("verification changed tracked candidate files or index state");
       if (this.candidateWorktreeTree(root) !== candidate.candidateTree) throw new Error("verification changed the frozen candidate commit tree");
       const outcomeName: QualityCheckRun["outcome"] = verified.ok ? "PASSED"
         : verified.status === "TIMED_OUT" ? "TIMED_OUT"
@@ -398,7 +528,7 @@ export class OperationGit {
       };
     } finally {
       try {
-        this.removeQualityCheckWorktree(pending.runId);
+        if (acquired) this.removeOwnedQualityCheckWorktree(pending.runId, candidate.candidateRevision);
       } catch (error: any) {
         outcome = {
           ...(outcome ?? pending),
@@ -426,7 +556,25 @@ export class OperationGit {
       const removed = this.inIntegration(["worktree", "remove", "--force", root]);
       if (!removed.ok) throw new Error(`could not unregister candidate-check worktree: ${removed.stderr.trim()}`);
     }
-    this.inIntegration(["worktree", "prune", "--expire", "now"]);
+    forgetMissingWorktree(this.plan.repoRoot, root);
+  }
+
+  private removeOwnedQualityCheckWorktree(runId: string, expectedCommit: string): void {
+    const root = this.qualityCheckWorktreePath(runId);
+    if (!fs.existsSync(root)) return;
+    const stat = fs.lstatSync(root);
+    if (stat.isSymbolicLink() || !stat.isDirectory() || fs.realpathSync(root) !== root) {
+      throw new Error("candidate-check worktree ownership is ambiguous; inspect it before cleanup");
+    }
+    const top = gitResult(root, ["rev-parse", "--show-toplevel"]);
+    const head = gitResult(root, ["rev-parse", "--verify", "HEAD"]);
+    const registrations = this.inIntegration(["worktree", "list", "--porcelain"]);
+    const registered = registrations.ok && registrations.stdout.split(/\r?\n/).some((line) => line === `worktree ${root}`);
+    if (!top.ok || top.stdout.trim() !== root || !head.ok || head.stdout.trim() !== expectedCommit || !registered) {
+      throw new Error("candidate-check worktree changed ownership during verification; inspect it before cleanup");
+    }
+    const removed = this.inIntegration(["worktree", "remove", "--force", root]);
+    if (!removed.ok) throw new Error(`could not unregister owned candidate-check worktree: ${removed.stderr.trim()}`);
   }
 
   private qualityCheckWorktreePath(runId: string): string {
@@ -441,19 +589,29 @@ export class OperationGit {
     }).trim();
   }
 
+  /**
+   * Tracked changes in a check worktree. The check that ran there is the candidate's own code: it may have pointed `.git`
+   * at a repository whose settings name a program, so the checkout is verified again (throws) each time, never remembered.
+   */
+  private candidateWorktreeStatus(worktree: string): ReturnType<typeof gitResult> {
+    return gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "status", "--porcelain", "--untracked-files=no"]);
+  }
+
   /** Return the complete, secret-filtered patch for the exact frozen candidate; oversized input fails closed. */
   qualityReviewDiff(unitId: string, expected: FrozenOperationCandidate): {
     baseRevision: string; candidateRevision: string; patchSha256: string; changedPaths: string[];
     text: string; omitted: number; omittedNew: number; omittedNested: number;
   } {
     const actual = this.freezeCandidate(unitId);
-    if (!sameFrozenCandidate(expected, actual)) {
+    // Either the snapshot or the whole unit delta may be reviewed; the diff returned is the one that was named.
+    const reviewed = [actual, this.reviewCandidate(actual)].find((candidate) => sameFrozenCandidate(expected, candidate));
+    if (!reviewed) {
       throw new Error(`unit ${unitId}'s candidate changed after its quality evidence was frozen`);
     }
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
     const pin = trustedGitArgs(entry.worktree);
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", actual.baseRevision, actual.candidateRevision], {
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", reviewed.baseRevision, reviewed.candidateRevision], {
       cwd: entry.worktree,
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
@@ -461,7 +619,7 @@ export class OperationGit {
       env: safeGitEnv(undefined),
       maxBuffer: 2 * 1024 * 1024,
     });
-    if (createHash("sha256").update(patch).digest("hex") !== actual.patchSha256) {
+    if (createHash("sha256").update(patch).digest("hex") !== reviewed.patchSha256) {
       throw new Error(`unit ${unitId}'s candidate patch no longer matches its frozen digest`);
     }
     if (patch.length > 256 * 1024) throw new Error(`unit ${unitId}'s complete candidate diff exceeds the 256 KiB reviewer context bound`);
@@ -470,10 +628,10 @@ export class OperationGit {
     const text = redactForPersistence(rawText);
     if (typeof text !== "string" || !text.trim()) throw new Error(`unit ${unitId}'s candidate diff is empty or could not be safely filtered`);
     return {
-      baseRevision: actual.baseRevision,
-      candidateRevision: actual.candidateRevision,
-      patchSha256: actual.patchSha256,
-      changedPaths: [...actual.changedPaths],
+      baseRevision: reviewed.baseRevision,
+      candidateRevision: reviewed.candidateRevision,
+      patchSha256: reviewed.patchSha256,
+      changedPaths: [...reviewed.changedPaths],
       text,
       omitted: 0,
       omittedNew: 0,
@@ -483,7 +641,7 @@ export class OperationGit {
 
   /** Commit a unit worktree using the same mechanical, no-hook policy for freeze and integration. */
   private commitUnitCandidate(unitId: string, title: string): { pin: string[]; commit: string } {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available`);
     const pin = trustedGitArgs(entry.worktree);
     const safeRun = (args: string[], raw = false): string => {
@@ -499,7 +657,7 @@ export class OperationGit {
     };
     const branch = safeRun(["rev-parse", "--abbrev-ref", "HEAD"]);
     if (branch !== entry.branch) throw new Error(`unit ${unitId}'s worktree is not on its recorded branch ${entry.branch}`);
-    const dirty = safeRun(["status", "--porcelain"]);
+    const dirty = safeRun(STATUS_UNTRACKED);
     if (!dirty) return { pin, commit: safeRun(["rev-parse", "--verify", "HEAD"]) };
 
     const listed = safeRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], true);
@@ -519,7 +677,7 @@ export class OperationGit {
     // Compare-and-swap prevents a concurrent writer from moving the branch between snapshot and ref update.
     safeRun(["update-ref", branchRef, candidate, base]);
     safeRun(["reset", "--mixed", candidate]);
-    if (safeRun(["status", "--porcelain"])) {
+    if (safeRun(STATUS_UNTRACKED)) {
       throw new Error(`cannot freeze ${unitId}: candidate worktree did not become clean after snapshotting`);
     }
     return { pin, commit: candidate };
@@ -592,7 +750,51 @@ export class OperationGit {
   private activeVerificationChecks(receipts: readonly IntegrationReceipt[], integrating?: string): OperationVerificationCheck[] {
     const units = new Set(receipts.map((receipt) => receipt.unitId));
     if (integrating !== undefined) units.add(integrating);
-    return (this.state.verificationChecks ?? []).filter((check) => !check.unitId || units.has(check.unitId));
+    return (this.state.verificationChecks ?? []).filter((check) =>
+      (!check.unitId || units.has(check.unitId)) && !(integrating !== undefined && check.finalOnly));
+  }
+
+  /**
+   * Runs the final-only checks, with every other check of the operation, on the complete integrated tree and binds the
+   * result to the receipt of its tip. Does nothing when that tip already has the evidence, so a restart repeats only what is missing.
+   */
+  async verifyFinalChecks(receipts: readonly IntegrationReceipt[], requiredUnitIds: ReadonlySet<string>, signal?: AbortSignal): Promise<FinalCheckFailure | undefined> {
+    if (!this.state.verificationChecks?.some((check) => check.finalOnly)) return undefined;
+    if (!this.completionVerificationProblem(receipts, requiredUnitIds)) return undefined;
+    try {
+      this.pin = trustedGitArgs(this.plan.integrationWorktree);
+      const tip = this.currentTip();
+      const receipt = [...receipts].reverse().find((entry) => entry.integratedCommit === tip);
+      const before = this.integrationIntegrity(tip, tip);
+      // Without a receipt for a clean tip there is nothing to bind to; the completion check reports why.
+      if (!receipt || !before.ok) return undefined;
+      const operator = (this.state.integrationVerifiers ?? []).map((command) => ({ command, owners: ["operator"] }));
+      const outcome = await this.runChecks(operator, this.activeVerificationChecks(receipts), receipt.unitId, tip, tip, signal);
+      const after = this.integrationIntegrity(tip, tip);
+      const problem = outcome.integrityFailure ?? (after.ok ? undefined : after.reason) ?? outcome.typedFailure ?? outcome.failed?.detail;
+      if (problem) {
+        const restoration = this.restoreIntegration(tip);
+        const retained = !restoration && after.ok && outcome.typedFailure && !signal?.aborted
+          ? this.retainFailedVerification(receipt.unitId, tip, receipt.commit, outcome.binding) : "";
+        return {
+          reason: `The final checks did not pass on the integrated tree: ${problem}${restoration ? `; ${restoration}` : ""}.${retained}`,
+          unitId: receipt.unitId, checks: outcome.ran, binding: outcome.binding,
+        };
+      }
+      this.cleanIntegrationWorktree();
+      const rerun = new Set(operator.map((check) => check.command));
+      receipt.mergedChecks = [...(receipt.mergedChecks ?? []).filter((check) => !rerun.has(check.command)), ...outcome.ran];
+      receipt.verificationBinding = {
+        ...outcome.binding,
+        runs: [...(receipt.verificationBinding?.runs ?? []).filter((run) => !rerun.has(run.command)), ...outcome.binding.runs],
+      };
+      if (outcome.binding.typedChecks?.some((check) => check.status === "WAIVED")) receipt.verification = "WAIVED";
+      // The checks an operator waived earlier passed this time.
+      else if (receipt.verification === "WAIVED") receipt.verification = receipt.tests?.definitionBound === false ? "PASSED_UNBOUND" : "PASSED";
+      return undefined;
+    } catch (error) {
+      return { reason: `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.` };
+    }
   }
 
   private verificationCandidateRef(unitId: string): string {
@@ -641,7 +843,11 @@ export class OperationGit {
    * continues on the same files; an operator restart throws the old worktree and branch away first.
    */
   prepareUnit(unit: WorkUnit, options: { restart?: boolean; snapshotOf?: string; snapshotRun?: string; ownerId?: string } = {}): UnitGitPreparation {
-    const recorded = this.state.units[unit.id];
+    // Assigning this key sets the map's prototype instead of an entry, so the record would be lost.
+    if (unit.id === "__proto__") throw new Error("unit ID '__proto__' is not supported; rename the unit");
+    const problem = integrationCheckoutProblem(this.plan);
+    if (problem) throw new Error(problem);
+    const recorded = this.unitState(unit.id);
     const branch = recorded?.branch ?? `nexus/op-${this.plan.key}/${gitSlug(unit.id)}`;
     const worktree = recorded?.worktree ?? path.join(this.plan.baseDir, "units", gitSlug(unit.id));
     const ownerId = options.ownerId ?? recorded?.ownerId;
@@ -651,34 +857,47 @@ export class OperationGit {
     const staleSnapshot = Boolean(recorded && options.snapshotOf
       && (recorded.snapshotOf !== options.snapshotOf || recorded.snapshotRun !== options.snapshotRun));
     const restart = Boolean((options.restart || staleSnapshot) && recorded);
+    // A restart discards the unit's own checkout only. A readable one that was switched, or belongs elsewhere, holds
+    // someone else's work (D443). A missing or broken one is what restarting repairs.
+    if (restart && this.isUsableWorktree(recorded!.worktree)) this.assertUnitCheckout(unit.id, recorded!);
     // A restart onto a fresh snapshot builds it first: when it cannot be built the old worktree and branch are still there.
     let snapshot = restart && options.snapshotOf ? this.snapshotCandidate(options.snapshotOf) : undefined;
     let restartBranch = branch;
     if (restart) {
-      // The worktree may be gone while its registration survives; prune before deleting the branch, or `branch -D`
+      // The worktree may be gone while its registration survives; drop that before deleting the branch, or `branch -D`
       // refuses and the restart silently resumes the old work.
       this.removeWorktree(recorded!.worktree);
-      gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
+      forgetMissingWorktree(this.plan.repoRoot, recorded!.worktree);
       gitResult(this.plan.repoRoot, ["branch", "-D", recorded!.branch]);
     }
 
     if (fs.existsSync(worktree) && !restart) {
-      const existing = this.state.units[unit.id];
+      const existing = this.unitState(unit.id);
       if (!existing) {
-        throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; remove it or restart the unit`);
+        // Also the outcome of an interrupted creation: only the operator can say what is in there, so nothing adopts it.
+        throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; inspect it, remove it with git worktree remove, then retry`);
       }
       if (!this.isUsableWorktree(worktree)) {
         throw new Error(
           `unit ${unit.id}'s worktree at ${worktree} has a missing or corrupted Git gitdir; restart the unit from the integration tip or restore its Git metadata`,
         );
       }
+      // Refused before the executor gets the path: integration would only notice after edits landed on the other branch.
+      this.assertUnitCheckout(unit.id, { ...existing, worktree });
       if (ownerId) this.state.units[unit.id] = { ...existing, ownerId };
       return { workspace: worktree, branch: existing.branch, reused: true };
     }
     if (fs.existsSync(worktree) && restart) gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
 
-    let branchExists = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]).ok;
-    if (restart && branchExists) {
+    const exists = (name: string) => gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${name}`]).ok;
+    let branchExists = exists(branch);
+    if (!recorded && branchExists) {
+      // A name alone is not ownership: an unrecorded branch may hold anything, so it is left as it is.
+      let next = 2;
+      while (exists(`${branch}-${next}`)) next++;
+      restartBranch = `${branch}-${next}`;
+      branchExists = false;
+    } else if (restart && branchExists) {
       // Still checked out elsewhere: a restart must start from the tip, so use a fresh branch rather than resume it.
       restartBranch = `${branch}-${gitSlug(`${unit.id}-${Date.now()}`)}`;
       branchExists = false;
@@ -689,14 +908,9 @@ export class OperationGit {
     const add = () => branchExists
       ? gitResult(this.plan.repoRoot, ["worktree", "add", worktree, restartBranch])
       : gitResult(this.plan.repoRoot, ["worktree", "add", "-b", restartBranch, worktree, startPoint]);
-    // A worktree directory that disappeared outside Nexus leaves a registration behind; prune it, then add.
-    gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
-    let added = add();
-    if (!added.ok && /already registered|missing but already registered/i.test(added.stderr)) {
-      gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
-      gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
-      added = add();
-    }
+    // A worktree directory that disappeared outside Nexus leaves a registration behind; drop it, then add.
+    forgetMissingWorktree(this.plan.repoRoot, worktree);
+    const added = add();
     if (!added.ok) throw new Error(`cannot create a worktree for ${unit.id}: ${added.stderr.trim() || "git worktree add failed"}`);
 
     const baseCommit = branchExists
@@ -711,6 +925,20 @@ export class OperationGit {
       ...(ownerId ? { ownerId } : {}),
     };
     return { workspace: worktree, branch: restartBranch, reused: false, ...(staleSnapshot && snapshot ? { snapshotReplaced: true } : {}) };
+  }
+
+  /** Throws unless the path is this repository's linked checkout of the unit's recorded branch. */
+  private assertUnitCheckout(unitId: string, entry: Pick<OperationGitUnit, "worktree" | "branch">): void {
+    const { worktree, branch } = entry;
+    let linked = false;
+    try { linked = isLinkedCheckoutOf(this.plan.repoRoot, worktree); } catch { /* unreadable counts as foreign */ }
+    if (!linked) {
+      throw new Error(`unit ${unitId}'s worktree at ${worktree} is not a linked checkout of the operation's repository; inspect it, remove it with git worktree remove, then retry`);
+    }
+    const head = gitResult(worktree, [...trustedGitArgs(worktree), "symbolic-ref", "--quiet", "HEAD"]);
+    if (head.stdout.trim() !== `refs/heads/${branch}`) {
+      throw new Error(`unit ${unitId}'s worktree at ${worktree} is not on its recorded branch ${branch}; its files were left as they are. Commit or move anything you need, check that branch out there again, then retry`);
+    }
   }
 
   /**
@@ -729,7 +957,7 @@ export class OperationGit {
   ): Promise<IntegrateResult> {
     const { signal } = evidence;
     if (signal?.aborted) return { kind: "failed", reason: "integration cancelled before verification" };
-    const entry = this.state.units[unit.id];
+    const entry = this.unitState(unit.id);
     if (!entry) return { kind: "failed", reason: `unit ${unit.id} has no worktree recorded` };
     if (this.state.retainedVerificationCandidates) {
       this.state.retainedVerificationCandidates = this.state.retainedVerificationCandidates.filter((candidate) => candidate.unitId !== unit.id);
@@ -751,6 +979,9 @@ export class OperationGit {
         },
       };
     }
+    // Before anything reads or moves the integration HEAD: a switched checkout would receive (and could be reset by) this merge.
+    const checkoutProblem = integrationCheckoutProblem(this.plan);
+    if (checkoutProblem) return { kind: "failed", reason: `${checkoutProblem}; nothing was merged` };
     const worktreeMissing = !fs.existsSync(entry.worktree);
     const recoveredCommit = worktreeMissing ? this.mergedUnitCommit(entry) : undefined;
     if (worktreeMissing && !recoveredCommit) {
@@ -805,6 +1036,10 @@ export class OperationGit {
       const before = !noChanges && this.inIntegration(["rev-parse", "--verify", "HEAD^2"]).stdout.trim() === commit
         ? this.inIntegration(["rev-parse", "--verify", "HEAD^1"]).stdout.trim()
         : undefined;
+      const recoveredFiles = noChanges ? [] : this.pathsForIntegratedCandidate(commit);
+      if (recoveredFiles === undefined) {
+        return { kind: "failed", reason: "the candidate is present in integration history, but its merge boundary cannot be proven; inspect the integration history before resuming" };
+      }
       const takeover = before ? this.verificationTakeover(unit, before, tip, earlier) : undefined;
       if (takeover) return { kind: "failed", ...takeover, reason: `${takeover.reason}${inPlace}` };
       if (hasChecks) {
@@ -839,7 +1074,7 @@ export class OperationGit {
           commit,
           integratedCommit: tip,
           mergedAt: new Date().toISOString(),
-          files: [],
+          files: recoveredFiles,
           outcome: result.outcome,
           summary: result.summary,
           verification: posthoc
@@ -857,7 +1092,9 @@ export class OperationGit {
     }
 
     this.abortStaleMerge();
-    if (this.inIntegration(["status", "--porcelain"]).stdout.trim()) {
+    const dirty = this.inIntegration(STATUS_UNTRACKED);
+    if (!dirty.ok) return { kind: "failed", reason: "the integration worktree could not be inspected; nothing was merged" };
+    if (dirty.stdout.trim()) {
       return { kind: "failed", reason: "the integration worktree has uncommitted changes; clean it before integrating" };
     }
     if (tooMany) return { kind: "failed", reason: `${tooMany}; nothing was merged` };
@@ -865,21 +1102,27 @@ export class OperationGit {
     // Integration is mechanical: no commit hooks or signing, because the merged tree is re-verified instead. The unit's
     // own commit uses the same settings so a signing prompt cannot hang a headless operation.
     const waived = this.waivedMergeCandidate(unit.id, tip, commit);
-    const args = waived
-      ? ["--ff-only", "--no-verify", waived]
-      // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
-      // the candidate between the commit and merge steps.
-      : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
-    const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
-    if (!merged.ok) {
-      if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
-      const conflicted = this.inIntegration(["diff", "--name-only", "--diff-filter=U"]).stdout
-        .split("\n").map((line) => line.trim()).filter(Boolean).sort();
-      this.inIntegration(["merge", "--abort"]);
-      const conflictWith = earlier.filter((receipt) => conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
-      return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
+    // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
+    // the candidate between the commit and merge steps.
+    const merge = waived ? { commit: waived } : this.mergeAside(tip, commit, `nexus: integrate ${unit.id} — ${unit.title}`);
+    if ("reason" in merge) return { kind: "failed", reason: merge.reason };
+    if ("conflicted" in merge) {
+      const conflictWith = earlier.filter((receipt) => merge.conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
+      return { kind: "conflict", files: merge.conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
+    }
+    // The checkout was verified earlier, before checks and status reads ran: confirm it again, on the expected tip, at the write.
+    const target = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
+    if (target) return { kind: "failed", reason: `${target}; nothing was merged` };
+    const unpublished = this.publishMerge(tip, merge.commit);
+    if (unpublished) {
+      if (unpublished.collision) {
+        return { kind: "failed", reason: `the merge would overwrite local files in the integration worktree; move them and retry (nothing was merged)\n${unpublished.reason}` };
+      }
+      return { kind: "failed", reason: waived ? "the retained waived candidate could not be restored exactly" : unpublished.reason };
     }
 
+    const advanceProblem = this.integrationAdvanceProblem(tip, merge.commit);
+    if (advanceProblem) return { kind: "failed", reason: advanceProblem };
     const mergedTip = this.currentTip();
     const takeover = this.verificationTakeover(unit, tip, mergedTip, earlier);
     if (takeover) {
@@ -907,8 +1150,9 @@ export class OperationGit {
     if (verification) this.cleanIntegrationWorktree();
 
     const integratedCommit = this.currentTip();
-    const files = gitResult(this.plan.repoRoot, ["diff", "--name-only", tip, integratedCommit]).stdout
-      .split("\n").map((line) => line.trim()).filter(Boolean).sort();
+    const changed = gitResult(this.plan.repoRoot, ["diff", "--no-renames", "--name-only", "-z", tip, integratedCommit]);
+    if (!changed.ok) return { kind: "failed", reason: `integration succeeded but changed paths could not be recorded: ${changed.stderr.trim() || "Git path query failed"}` };
+    const files = nulPaths(changed.stdout);
     const receipt: IntegrationReceipt = {
       unitId: unit.id,
       branch: entry.branch,
@@ -940,7 +1184,7 @@ export class OperationGit {
    * a debugger must not silently fall back to a tree without the failure it is meant to reproduce.
    */
   private snapshotCandidate(unitId: string, purpose = "failure debugging"): string {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to snapshot`);
     // Host-side git runs only where the checkout is trusted: the unit's model owns this worktree and may have replaced
     // its `.git` pointer or planted a repository in it. Refused (throws) before anything is read or copied.
@@ -1013,12 +1257,12 @@ export class OperationGit {
 
   /** Whether the unit's branch is a diagnostic snapshot of another unit's unverified candidate (never integrated). */
   isSnapshotUnit(unitId: string): boolean {
-    return this.state.units[unitId]?.snapshotOf !== undefined;
+    return this.unitState(unitId)?.snapshotOf !== undefined;
   }
 
   /** Remove a completed unit's clean worktree (its branch and receipt stay). */
   disposeUnit(unitId: string): void {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (entry) this.removeWorktree(entry.worktree, true);
   }
 
@@ -1027,31 +1271,74 @@ export class OperationGit {
    * a retained worktree holds uncommitted or ignored work, so silently keeping it would hide work and silently
    * removing it would destroy it.
    */
-  preservedWorktrees(unitIds?: string[]): Array<{ unitId: string; worktree: string; reason: "dirty" | "ignored" }> {
-    const out: Array<{ unitId: string; worktree: string; reason: "dirty" | "ignored" }> = [];
+  preservedWorktrees(unitIds?: string[]): Array<{ unitId: string; worktree: string; reason: "dirty" | "ignored"; detail?: string }> {
+    const out: Array<{ unitId: string; worktree: string; reason: "dirty" | "ignored"; detail?: string }> = [];
     for (const [unitId, entry] of Object.entries(this.state.units)) {
       if (unitIds && !unitIds.includes(unitId)) continue;
       if (!fs.existsSync(entry.worktree)) continue;
-      const status = gitResult(entry.worktree, ["status", "--porcelain", "--ignored"]);
-      if (!status.ok) out.push({ unitId, worktree: entry.worktree, reason: "dirty" });
-      else if (status.stdout.trim()) {
-        const tracked = gitResult(entry.worktree, ["status", "--porcelain"]);
-        out.push({ unitId, worktree: entry.worktree, reason: tracked.stdout.trim() ? "dirty" : "ignored" });
+      const status = this.unitStatus(entry.worktree, ["--ignored"]);
+      if ("unverified" in status) out.push({ unitId, worktree: entry.worktree, reason: "dirty", detail: status.unverified });
+      else if (status.text.trim()) {
+        const tracked = this.unitStatus(entry.worktree);
+        out.push({ unitId, worktree: entry.worktree, reason: "unverified" in tracked || tracked.text.trim() ? "dirty" : "ignored" });
       }
     }
     return out;
   }
 
+  /**
+   * `git status` of a unit's worktree, read the way every other host-side read of it is: against its verified Git
+   * directory, with nothing its model wrote (config, fsmonitor, hooks, attributes) able to run. `unverified` says why
+   * it cannot be trusted, which callers treat as "keep it": an unreadable checkout is never assumed clean, and neither
+   * is one holding a file whose clean filter this read does not run (the edit could look unchanged without it).
+   */
+  private unitStatus(worktree: string, extra: string[] = []): { text: string } | { unverified: string } {
+    try {
+      const pin = trustedGitArgs(worktree);
+      const read = (args: string[], env: NodeJS.ProcessEnv, input?: string) => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+        cwd: worktree, encoding: "utf8", stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+        env, maxBuffer: 64 * 1024 * 1024, ...(input === undefined ? {} : { input }),
+      });
+      // `check-attr` and `config` only read; unlike `safeGitEnv` they must see the attributes and config Git would apply.
+      const plain = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+      const files = read(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], safeGitEnv(undefined));
+      const attributes = files ? read(["check-attr", "-z", "--stdin", "filter"], plain, files).split("\0") : [];
+      const filtered = new Map<string, string>();
+      for (let i = 0; i + 2 < attributes.length; i += 3) {
+        if (!["unspecified", "unset", "set"].includes(attributes[i + 2]!)) filtered.set(attributes[i + 2]!, attributes[i]!);
+      }
+      for (const [name, file] of filtered) {
+        const configured = ["clean", "process"].some((key) => {
+          try { return read(["config", "--get", `filter.${name}.${key}`], plain).trim() !== ""; }
+          catch (error: unknown) {
+            if ((error as { status?: number }).status === 1) return false;
+            throw error;
+          }
+        });
+        if (configured) {
+          return { unverified: `the '${printable(name)}' filter applies to ${printable(file).slice(0, 80)}, so edits cannot be ruled out without running it; check git status there, then remove it with git worktree remove` };
+        }
+      }
+      return { text: read([...STATUS_UNTRACKED, ...extra], safeGitEnv(undefined)) };
+    } catch (error: unknown) {
+      return { unverified: `its Git state cannot be read safely (${printable(error instanceof Error ? error.message : String(error)).slice(0, 200)}); inspect it, then remove it with git worktree remove` };
+    }
+  }
+
   /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
   private isUsableWorktree(worktree: string): boolean {
     if (!fs.existsSync(worktree) || !fs.existsSync(path.join(worktree, ".git"))) return false;
-    const probe = gitResult(worktree, ["rev-parse", "--is-inside-work-tree"]);
-    return probe.ok && probe.stdout.trim() === "true";
+    try {
+      const probe = gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "rev-parse", "--is-inside-work-tree"]);
+      return probe.ok && probe.stdout.trim() === "true";
+    } catch {
+      return false; // a Git directory that cannot be pinned (missing, corrupted, or pointing elsewhere) is not usable
+    }
   }
 
   /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
   canRecoverMissingWorktree(unitId: string): boolean {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     return Boolean(
       entry && entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && this.mergedUnitCommit(entry),
     );
@@ -1066,12 +1353,16 @@ export class OperationGit {
   }
 
   /** Drop clean remaining unit worktrees; branches, dirty files and the integration worktree stay. */
-  disposeAllUnits(): void {
-    for (const entry of Object.values(this.state.units)) this.removeWorktree(entry.worktree, true);
+  disposeAllUnits(preserveUnitIds: readonly string[] = []): void {
+    const preserve = new Set(preserveUnitIds);
+    for (const [unitId, entry] of Object.entries(this.state.units)) {
+      if (!preserve.has(unitId)) this.removeWorktree(entry.worktree, true);
+    }
   }
 
+  /** Own entries only: an ID such as `constructor` must not read an inherited member as a record. */
   unitState(unitId: string): OperationGitUnit | undefined {
-    return this.state.units[unitId];
+    return Object.hasOwn(this.state.units, unitId) ? this.state.units[unitId] : undefined;
   }
 
   /** Fixed author, no signing and no hooks (pre or post): integration must not depend on the operator's Git config. */
@@ -1083,6 +1374,98 @@ export class OperationGit {
     } catch {
       // Without a usable hooks directory, `--no-verify` still skips pre-commit/commit-msg; post-* hooks may run.
       return base;
+    }
+  }
+
+  /**
+   * Moves the integration branch from `tip` to `commit`, and its checkout with it (D442, D446). Nothing is written
+   * through the checkout's HEAD, which could be switched between any check and a `git merge`: Git's own index.lock and
+   * HEAD.lock are held so it cannot be switched meanwhile, the files are fast-forwarded (the only merge that honours
+   * --no-overwrite-ignore) from a private Git directory whose HEAD is detached, and the branch then moves by
+   * compare-and-swap. Returns why nothing was published.
+   */
+  private publishMerge(tip: string, commit: string): { reason: string; collision?: boolean } | undefined {
+    const held: string[] = [];
+    let staging: string | undefined;
+    const why = (stderr: string) => printable(stderr.trim()).slice(0, 1000);
+    try {
+      const gitDir = git(this.plan.integrationWorktree, [...this.pin, "rev-parse", "--absolute-git-dir"]);
+      const common = git(this.plan.integrationWorktree, [...this.pin, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+      for (const name of ["index.lock", "HEAD.lock"]) {
+        const lock = path.join(gitDir, name);
+        if (!takeGitLock(lock)) {
+          return { reason: `another Git command is using the integration worktree; nothing was merged. Retry, or remove ${lock} if no Git process is running` };
+        }
+        held.push(lock);
+      }
+      const problem = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
+      if (problem) return { reason: `${problem}; nothing was merged. Retry once the checkout is back on the integration branch` };
+
+      const own = fs.mkdtempSync(path.join(gitDir, "nexus-publish-"));
+      staging = own;
+      for (const entry of fs.readdirSync(gitDir)) {
+        if (entry.endsWith(".lock") || entry.startsWith("nexus-publish-") || ["HEAD", "commondir", "logs"].includes(entry)) continue;
+        fs.cpSync(path.join(gitDir, entry), path.join(own, entry), { recursive: true, preserveTimestamps: true });
+      }
+      fs.writeFileSync(path.join(own, "HEAD"), `${tip}\n`);
+      fs.writeFileSync(path.join(own, "commondir"), `${common}\n`);
+      const config = [...this.mechanicalGitConfig(), "-c", "core.splitIndex=false"];
+      const detached = (args: string[]) => this.inIntegration(["--git-dir", own, "--work-tree", this.plan.integrationWorktree, ...config, ...args]);
+      const restore = (reason: string) => ({
+        reason: detached(["read-tree", "-m", "-u", commit, tip]).ok
+          ? reason
+          : `${reason}; the integration worktree still holds the merged files, inspect it before resuming`,
+      });
+
+      const forwarded = detached(["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-verify", commit]);
+      if (!forwarded.ok) {
+        const collision = /would be overwritten|would lose untracked/i.test(forwarded.stderr);
+        if (collision) return { reason: why(forwarded.stderr), collision };
+        // Git can stop after writing some of the files; the next integration would then refuse them without saying where they came from.
+        const left = detached(STATUS_UNTRACKED);
+        const partial = !left.ok
+          ? "; the integration worktree could not be inspected, check it before resuming"
+          : left.stdout.trim() ? `; the integration worktree holds partly written files, clean it before resuming:\n${why(left.stdout)}` : "";
+        return { reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(forwarded.stderr)}${partial}` };
+      }
+      if (detached(["rev-parse", "HEAD"]).stdout.trim() !== commit) {
+        return restore("the integration branch did not advance to the merge (a squash or other inherited merge setting); nothing was published");
+      }
+      const moved = gitResult(this.plan.repoRoot, [...config, "update-ref", "-m", "nexus: integrate", `refs/heads/${this.plan.integrationBranch}`, commit, tip]);
+      if (!moved.ok) return restore(`the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(moved.stderr)}`);
+      // The private index describes the merged tree: install it through the lock already held.
+      fs.renameSync(path.join(own, "index"), held[0]!);
+      fs.renameSync(held[0]!, path.join(gitDir, "index"));
+      held.shift();
+      return undefined;
+    } catch (error: unknown) {
+      return { reason: `the merge could not be applied to the integration worktree; inspect it before resuming: ${why(error instanceof Error ? error.message : String(error))}` };
+    } finally {
+      if (staging) fs.rmSync(staging, { recursive: true, force: true });
+      for (const lock of held) fs.rmSync(lock, { force: true });
+    }
+  }
+
+  /** The merge commit of `commit` into `tip`, made in a disposable checkout so the integration worktree is not written. */
+  private mergeAside(tip: string, commit: string, message: string): { commit: string } | { conflicted: string[] } | { reason: string } {
+    const root = path.join(this.plan.baseDir, "merges", randomUUID());
+    const config = this.mechanicalGitConfig();
+    fs.mkdirSync(path.dirname(root), { recursive: true });
+    const added = this.inIntegration([...config, "worktree", "add", "--detach", root, tip]);
+    if (!added.ok) return { reason: `could not create a checkout to merge in: ${added.stderr.trim()}` };
+    try {
+      const run = [...trustedGitArgs(root), "--no-replace-objects"];
+      const merged = gitResult(root, [...run, ...config, "merge", "--no-ff", "--no-squash", "--no-verify", "-m", message, commit]);
+      if (merged.ok) return { commit: git(root, [...run, "rev-parse", "HEAD"]) };
+      const unmerged = gitResult(root, [...run, "diff", "--name-only", "--diff-filter=U", "-z"]);
+      if (!unmerged.ok) return { reason: `Git merge failed and conflict paths could not be inspected: ${merged.stderr.trim() || unmerged.stderr.trim()}` };
+      const conflicted = nulPaths(unmerged.stdout);
+      if (!conflicted.length) {
+        return { reason: `Git merge failed without unmerged index entries. Resolve the infrastructure or lock error, then resume. ${merged.stderr.trim()}`.trim() };
+      }
+      return { conflicted };
+    } finally {
+      this.inIntegration(["worktree", "remove", "--force", root]);
     }
   }
 
@@ -1128,6 +1511,17 @@ export class OperationGit {
     return { ok: true };
   }
 
+  /** After a merge Git called successful: the integration branch itself, not another ref or the index, must hold the new tip. */
+  private integrationAdvanceProblem(before: string, expected?: string): string | undefined {
+    const problem = integrationCheckoutProblem(this.plan);
+    if (problem) return `${problem}; the merge did not land on the integration branch`;
+    const branch = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${this.plan.integrationBranch}^{commit}`]).stdout.trim();
+    if (!branch || branch === before || branch !== this.currentTip() || (expected && branch !== expected)) {
+      return "the integration branch did not advance to the merge (a squash or other inherited merge setting, or a concurrent change); inspect the integration worktree";
+    }
+    return undefined;
+  }
+
   private restoreIntegration(commit: string): string | undefined {
     const restored = this.inIntegration([
       "checkout", "--force", "-B", this.plan.integrationBranch, commit,
@@ -1150,8 +1544,8 @@ export class OperationGit {
   private removeWorktree(worktree: string, preserveIfNotClean = false): void {
     if (!fs.existsSync(worktree)) return;
     if (preserveIfNotClean) {
-      const status = gitResult(worktree, ["status", "--porcelain", "--ignored"]);
-      if (!status.ok || status.stdout.trim()) return;
+      const status = this.unitStatus(worktree, ["--ignored"]);
+      if ("unverified" in status || status.text.trim()) return;
     }
     gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
   }

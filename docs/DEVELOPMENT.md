@@ -14,6 +14,13 @@ bash scripts/security_gates.sh
 
 `make build` compiles the Rust binaries and builds `cli/dist` (`npm --prefix cli run build`). `make test` runs the Rust suite, the CLI suite, the terminal-scope check and the repository security gates. It runs all four even when one fails, prints which step failed, and exits non-zero at the end.
 
+### Critical mutation gate
+
+Run the isolated harness and required registry described in
+[Critical mutation testing](CRITICAL_MUTATION_TESTING.md). Safety-critical
+changes require independently reviewed mutation evidence alongside existing
+behavioral, security and coverage checks.
+
 ### Local gate with the CI evaluator fixtures
 
 CI runs the evaluator tests against a capped tmpfs and a public runtime directory, passed as `NEXUS_EVAL_TEST_WORKSPACE_ROOT` and `NEXUS_EVAL_TEST_RUNTIME_ROOT`. Without them `make test` prints a notice: `cli/test/eval_version_probe_storage.test.ts` fails, and `cli/test/eval_integrity.test.ts` runs its `/dev/shm` fallback branches. To run the same gate as CI locally (Linux, needs `sudo` for the mount):

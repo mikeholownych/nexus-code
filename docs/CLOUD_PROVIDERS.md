@@ -37,6 +37,38 @@ Providers marked "yours" depend on an account, resource or region: set `NEXUS_<I
 `providers.json` replaces the catalog entry. Each entry has a recorded-fixture test (text, tool call, reasoning,
 truncation, error) against a local mock; none was exercised against the live service.
 
+## Finding a server on your network (`nexus connect`)
+
+`nexus connect` without a provider, and the first start of a session with nothing configured, look for a model server for
+at most half a second: first a gateway that announces itself on the local network (mDNS service `_nexus-llm._tcp`), then
+llama.cpp on port 8080 and Ollama on port 11434 of this computer. A provider or endpoint set in the environment, for
+example with `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, turns both searches off. A saved provider, or `NEXUS_NO_AUTODETECT=1`,
+turns off only the one at the first start: `nexus connect` still looks, and asks before it changes the saved provider.
+The half second is for that search alone. Each request for the description of a gateway that was found may take three
+seconds more. A self-signed certificate means two such requests: Nexus reads the certificate, for at most a second and a
+half, and asks you about it in between. When no gateway was set up, the first start also asks the usual local servers, LM
+Studio on port 1234 and vLLM on port 8000 among them, for a quarter of a second.
+
+- **You are asked first.** Any device on a network can announce itself, so a server that was found is used only after a
+  yes. The question names the server, its address and its model, and says so when the connection is not encrypted. At the first
+  start, a server on this computer that has no manifest is offered in the usual list instead.
+- **Self-signed certificates.** For an address on the local network, Nexus shows the certificate's SHA-256 fingerprint and
+  asks whether to trust it. The answer is kept in `~/.config/nexus/known_hosts.json` (mode 0600), and only that
+  certificate is accepted from then on. Compare the fingerprint with the one on the server. If the server gets a new
+  certificate, or the entry has no readable fingerprint, Nexus refuses the connection until you remove the entry from that
+  file. An expired certificate, or one of a public address, is never offered for trust.
+- **What the server decides.** A gateway describes itself in `/.well-known/nexus-provider.json`: name, models, limits and
+  timeouts. Its address has to be on the server that sent it, and it cannot take the id of a provider in the tables above. The
+  variable it names for its key has to start with `HOMELAB_` and end with `_API_KEY`.
+- **Where its settings apply.** Limits, timeouts and the fast model belong to that gateway. A planner, coder or role on
+  another address does not get them, and neither does a session that moves to another provider. The fast model has its own
+  limits, and serves the search, memory and shell summary roles unless you route them yourself.
+- **Changes.** At the start of a session Nexus reads the description again and takes over models, limits and timeouts. A
+  new id or address needs `nexus connect`, which asks before a saved address or key goes to another server. When
+  the description cannot be read, Nexus says why and keeps the saved settings.
+
+The result is saved in `config.json` (`provider`) and `providers.json`; other settings in these files are kept.
+
 ## Your own providers (`~/.config/nexus/providers.json`)
 
 Any service that speaks one of the supported wire protocols can be declared without code. The file is read only from the
@@ -67,6 +99,7 @@ names the field (for example `providers.azure-openai.authHeader`).
 | `label` | Short display name. |
 | `protocol` | `openai-chat` (default), `openai-responses`, `anthropic-messages`, `gemini-generate-content` or `bedrock-converse`. |
 | `baseUrl` | Optional (when omitted the operator supplies it through `NEXUS_<ID>_BASE_URL` or `--base-url`). Absolute URL; `{name}` placeholders are filled from `variables` (letters, digits, `.`, `_`, `-` only, so a value cannot change the host or path structure). `https` is required unless the destination is local (loopback, private network, or listed in `NEXUS_LOCAL_ORIGINS`). No credentials, fragment or other scheme. |
+| `allowHttp` | `true` allows `http` for this provider's own `baseUrl` when it is on this computer or the local network, such as a `.local` name. `nexus connect` sets it for an unencrypted address you accepted. |
 | `query` | Fixed query parameters added to every request URL. |
 | `headers` | Extra static headers. `Host`, framing headers, cookies, forwarding headers and credential headers are refused; values may not contain line breaks. |
 | `auth` | `bearer` (default), `x-api-key`, `header` (with `authHeader`, the header that carries the key) or `none`. |
@@ -201,7 +234,13 @@ the service is unavailable or explicitly disabled, the fallback key is plaintext
 `nexus connect` to avoid writing a new key there when the keychain is available. Nexus creates missing config
 directories with mode `0700` and stores the file with mode `0600`; existing directories are accepted only when they are
 not group/world writable. Set `NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file
-fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
+fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext.
+
+With a locked keychain, a key in `config.env` is used only when it is known to be the current one. If the keychain
+refuses to take the key, Nexus keeps using the copy in the file and prints a notice. If the keychain cannot be read and
+may hold a newer key, Nexus sends no key and says why. Unlock the keychain, or set `NEXUS_DISABLE_KEYCHAIN=1` to use the copy in `config.env`.
+
+Removing a key while the OS
 keychain is unavailable removes any Nexus file fallback and reports that a keychain copy could not be ruled out; retry
 the removal when the keychain service is available.
 
@@ -212,7 +251,8 @@ Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `
 (context too long), `REQUEST_REJECTED`, transport timeouts/interruptions. Temporary conditions are waited out by the
 existing bounded recovery loop for the same target; auth, quota and request errors stop the turn. A response is used
 only when the provider's terminal event arrives: an incomplete stream, `max_tokens` truncation or an error frame
-discards the partial output and no tool call from it runs. Explicit selections are strict — there is no automatic
+discards the partial output and no tool call from it runs. A refusal or provider filter also fails the request (its text is shown with the
+error); once a stream has stated a refusal, a later error frame or dropped connection does not turn it into a retry. Gemini text that arrives together with its refusal is not streamed (text already streamed before a refusal stays on screen). A Gemini reply with no finish reason counts as incomplete, streamed or not (only an affirmative completion reason completes a reply: a non-streamed Anthropic or Bedrock reply without a stop reason, or a stop reason Nexus does not know, is incomplete too). Explicit selections are strict — there is no automatic
 switch to another provider or model, including after a refusal.
 
 ## Usage, cost and limits
@@ -227,7 +267,28 @@ Process-wide limits, shared by all roles and subagents and enforced before each 
 `--endpoint` that happens to be a cloud host is disclosure-gated but neither metered nor limited):
 `NEXUS_CLOUD_MAX_REQUESTS`, `NEXUS_CLOUD_MAX_TOKENS` (reported tokens plus in-flight reservations),
 `NEXUS_CLOUD_MAX_COST_USD` (only for providers that report cost; with any other provider the request is refused
-rather than guessed). These are budgets, not a guarantee of the provider's invoice.
+rather than guessed). If an earlier cloud request that may have been billed has no known cost (the provider reported usage
+without a cost, or the request was interrupted, timed out or failed after the provider could have started it), the next cloud
+request is refused with `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: N earlier cloud request(s) have no known cost; restart the
+process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`; the message gives only the limit name and a count, and the
+refusal reserves nothing. A reported cost of zero is a known cost; a negative or non-finite cost is treated as unknown. Requests that
+demonstrably did not run add no unknown cost and no uncertainty: HTTP 4xx and 429 answers (including 408, which the client types as not executed), 503 and
+connection failures before any byte was sent. They are still requests that were sent, so they count in `requests` and toward the request limits. Aborted requests, 5xx answers, timeouts and failures after response bytes also count toward unknown cost.
+Local calls and requests refused before sending are not counted at all. The global cap never substitutes a price from the models snapshot. These are budgets, not a
+guarantee of the provider's invoice.
+
+Each request sent counts toward the request limits, including a resend after a rejected parameter, a refreshed sign-in or
+an empty stream, even when a later attempt is refused. A receipt covering more than one send, or a send followed by a
+refusal, records the number as `executions`. When an empty stream is followed by a successful re-request, the receipt adds the
+usage of both sends (a cost is shown only if both reported one), while the answer's own usage alone sizes the context.
+The re-request is admitted on top of the first send: the tokens and cost the first send reported (its admitted estimate when it reported none, and an unknown cost as one a cost cap cannot enforce) stay committed beside the new estimate, for this request and for concurrent ones. A receipt that may include a send with nothing reported is never priced from its partial tokens for a per-provider cost cap.
+
+Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
+and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);
+protocols whose input already includes cached tokens (`openai-chat`, `openai-responses`, `gemini-generate-content`) are counted once. A negative or non-finite provider count is treated as 0 so it can never lower a total. For example,
+100 base + 300 read + 100 written + 10 output is 510 tokens, and so is an inclusive report of 500 input + 10 output. The same
+charged input is used by the process-wide and per-provider limits, with receipts on or off (`NEXUS_RECEIPTS=0`), and it is the
+`input` figure in the usage summary and `cloudUsage`.
 
 Prompt caching is opt-in: with `NEXUS_PROMPT_CACHE=1`, the built-in Anthropic provider (the only one that declares `promptCache: "anthropic"`) sends `cache_control` breakpoints on the system prompt and the pinned ledger. It has not been verified against the live API and Anthropic ignores a prefix below its minimum cacheable length, so a short prompt shows no cache hits. Other protocols cache automatically on the provider side (OpenAI, Gemini) or need provider-specific markers not implemented here (Bedrock `cachePoint`). The usage summary reports `cached N of M input tokens (P%)` whenever a provider reported cache counts.
 

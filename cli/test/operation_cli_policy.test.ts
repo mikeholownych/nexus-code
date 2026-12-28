@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Command } from "commander";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -9,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
-import { OperationSpecError, validateOperationSpec } from "../src/operation_cli.js";
+import { OperationSpecError, registerOperationCommands, validateOperationSpec } from "../src/operation_cli.js";
 import { RustCoreBridge } from "../src/tools.js";
 import {
   snapshotTests,
@@ -467,10 +468,10 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
       requests.push(JSON.parse(body));
       try {
         observedPolicies.push(store.load(operationId).policy.maxToolInvocationsPerUnit);
-      } catch {
+      } catch (error) {
         policyReadFailed = true;
         response.writeHead(500);
-        response.end("fixture policy read failed");
+        response.end(`fixture policy read failed: ${String(error)}`);
         return;
       }
       response.writeHead(200, { "content-type": "text/event-stream" });
@@ -744,4 +745,64 @@ test("explicit single-file Python verifier binds test, fixtures, and import guar
 
   fs.writeFileSync(path.join(root, ".github", "labels.json"), "[{\"tampered\":true}]\n");
   assert.equal(verifierDefinitionChangedSince(root, baseline), true);
+});
+
+test("resume without an id continues waiting work and never releases a paused operation", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-operation-resume-select-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const stateDir = path.join(root, "state");
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
+  const save = (id: string, status: "WAITING" | "PAUSED", updatedAt: string) => {
+    const operation = newOperation(id, "Select one", [{ id: "one", prompt: "Wait." }], [], Date.now());
+    operation.status = status;
+    operation.updatedAt = updatedAt;
+    store.save(operation);
+  };
+  save("operator-paused", "PAUSED", "2026-02-02T00:00:00.000Z");
+  assert.equal(store.latestResumable(), undefined);
+  const refused = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+    let output = "";
+    const child = spawn(process.execPath, [
+      "--import", "tsx", path.join(cliDir, "src/index.ts"), "operation", "resume", "--workspace", workspace,
+    ], {
+      cwd: cliDir,
+      env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config"), NEXUS_STATE_DIR: stateDir, NO_COLOR: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, output }));
+  });
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.output, /operator-paused is paused; resume it with: nexus operation resume operator-paused/);
+  assert.equal(store.load("operator-paused").status, "PAUSED");
+
+  save("older-waiting", "WAITING", "2026-01-01T00:00:00.000Z");
+  save("operator-paused", "PAUSED", "2026-02-02T00:00:00.000Z");
+  assert.equal(store.latestResumable()?.id, "older-waiting");
+});
+
+test("operation status treats an ordinary operation whose id starts with goal- as an operation, not a goal", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-op-goal-prefix-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const store = new OperationStore(workspace);
+  const state = newOperation("goal-prefixed-status", "ordinary work", [{ id: "only", title: "only", prompt: "do it" }], [], Date.now());
+  state.status = "COMPLETE";
+  store.save(state);
+  for (const args of [["goal-prefixed-status"], []]) {
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...values: unknown[]) => { lines.push(values.join(" ")); };
+    try {
+      const program = new Command();
+      registerOperationCommands(program);
+      await program.parseAsync(["operation", "status", ...args, "--workspace", workspace, "--json"], { from: "user" });
+    } finally { console.log = log; }
+    const parsed = JSON.parse(lines.join("\n")) as unknown;
+    const shown = (Array.isArray(parsed) ? parsed[0] : parsed) as { status: string; goalReason?: string };
+    assert.equal(shown.status, "COMPLETE", JSON.stringify(shown).slice(0, 300));
+  }
 });

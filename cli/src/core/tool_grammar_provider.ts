@@ -4,6 +4,21 @@ import type { ToolDefinition } from "../types.js";
 
 const constrainedToolNames: ReadonlySet<string> = new Set(GBNF_TOOL_ALLOWLIST);
 
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, item]) => [key, stableValue(item)]));
+  }
+  return value;
+}
+
+/** Tool order and schema property insertion order must not depend on discovery order. */
+export function stableToolDefinitions(tools: readonly ToolDefinition[]): ToolDefinition[] {
+  return [...tools].sort((a, b) => a.function.name < b.function.name ? -1 : a.function.name > b.function.name ? 1 : 0)
+    .map((tool) => stableValue(tool) as ToolDefinition);
+}
+
 /** Enable only vLLM's documented strict function-schema path for the bounded tool grammar pilot. */
 export function adaptToolDefinitionsForServer(serverKind: ServerKind, tools: ToolDefinition[]): ToolDefinition[] {
   if (tools.length === 0) return tools;

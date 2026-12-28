@@ -240,3 +240,19 @@ test("resuming an oversized flight log does not append beyond the configured cap
 
   assert.equal(fs.statSync(logPath).size, before);
 });
+
+test("flight list derives terminal outcome and isolates a malformed neighbor", () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-flight-status-"));
+  tempDirs.push(workspace);
+  const ok = new FlightRecorder(workspace, "finished-ok");
+  ok.startSession({ model: "test", endpoint: "local", taskPrompt: "safe" });
+  ok.recordSessionEnd("done", true);
+  const failed = new FlightRecorder(workspace, "finished-failed");
+  failed.startSession({ model: "test", endpoint: "local", taskPrompt: "safe" });
+  failed.recordSessionEnd("blocked", false);
+  fs.writeFileSync(path.join(workspace, ".nexus", "flights", "broken.flightlog"), "{truncated\n");
+  const listed = FlightPlayer.listFlights(workspace);
+  assert.equal(listed.find(item => item.flightId === "finished-ok")?.status, "completed");
+  assert.equal(listed.find(item => item.flightId === "finished-failed")?.status, "failed");
+  assert.match(listed.find(item => item.flightId === "broken")?.integrityWarning ?? "", /invalid|incomplete|no valid/i);
+});

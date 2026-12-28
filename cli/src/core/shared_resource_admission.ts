@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writeFileDurably } from "./durable_file.js";
-import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
+import { acquireFileGuard, releaseFileGuard, releaseFileGuards, type FileGuard } from "./file_guard.js";
 import type { ResourceDescriptor } from "./resources.js";
 import { MAX_CONCURRENT_UNITS } from "./operation_schema.js";
 
@@ -165,6 +165,17 @@ function readCapacity(file: string): CapacityRecord | undefined {
  * `operatorMaxUnits` is the operator-owned ceiling; a resource descriptor can lower it, never raise it. Concurrent
  * effective declarations for one identity must agree; an active mismatch fails closed.
  */
+// Ownership transfers only after the enclosing guard has closed successfully.
+function releaseBeforeTransfer(parent: FileGuard, acquired: FileGuard | null): void {
+  try {
+    releaseFileGuard(parent);
+  } catch (error) {
+    try { releaseFileGuard(acquired); }
+    catch (cleanup) { throw new AggregateError([error, cleanup], "Could not release admission guards"); }
+    throw error;
+  }
+}
+
 export class SharedResourceAdmission {
   constructor(
     private readonly directory: string,
@@ -212,7 +223,9 @@ export class SharedResourceAdmission {
         }
       }
       try {
-        return acquireFileGuard(guardPath, { label: "Shared resource admission guard", waitMs: this.guardWaitMs });
+        const acquired = acquireFileGuard(guardPath, { label: "Shared resource admission guard", waitMs: this.guardWaitMs });
+        releaseBeforeTransfer(catalog, acquired);
+        return acquired;
       } catch (error) {
         throw new ResourceAdmissionConflictError(`cannot establish shared resource admission: ${(error as Error).message}`);
       }
@@ -319,6 +332,7 @@ export class SharedResourceAdmission {
         throw error;
       }
 
+      releaseBeforeTransfer(mutex, held);
       const lease = held;
       held = null;
       return {
@@ -337,8 +351,7 @@ export class SharedResourceAdmission {
         },
       };
     } finally {
-      if (held) releaseFileGuard(held);
-      releaseFileGuard(mutex);
+      releaseFileGuards([held, mutex]);
     }
   }
 
@@ -382,6 +395,7 @@ export class SharedResourceAdmission {
           throw error;
         }
       }
+      releaseBeforeTransfer(mutex, slot);
       const held = slot;
       slot = null;
       return {
@@ -389,8 +403,7 @@ export class SharedResourceAdmission {
         release: () => releaseFileGuard(held),
       };
     } finally {
-      if (slot) releaseFileGuard(slot);
-      releaseFileGuard(mutex);
+      releaseFileGuards([slot, mutex]);
     }
   }
 

@@ -67,6 +67,30 @@ Task and session stores use a permanent private `.nexus-state.guard` inode with 
 
 Exit older Nexus clients before migration or rollback: those versions do not participate in the new store transaction protocol. Concurrent clients of mixed schema versions are not supported. Retention counts message logs, compaction history and migration backups with their parent record, rejects a stale deletion plan, and removes the primary before its companions.
 
+### Checkpoint schema 1
+
+New checkpoint JSON records set `schemaVersion` to 1 and include `snapshotManifest`.
+Its `entries` map covers exactly the workspace-relative paths in `untrackedFiles`.
+Each entry stores `kind` (`file` or `symlink`) and lowercase hexadecimal `sha256`
+over the saved file bytes or link target bytes. Empty files have the SHA-256 of zero bytes.
+The digest detects damage to a snapshot when the private record is intact.
+It cannot authenticate a record and snapshot changed together.
+
+Git checkpoints also record `snapshotManifest.git` with `source` (`head` or `stash`),
+`worktree` and `index` tree object IDs. A clean HEAD uses its own tree for both,
+even for a merge commit. Only an explicitly captured stash uses the second
+parent for the index. Restore validates these bindings and all snapshot entries
+before mutation. It checks out the recorded working tree and reinstates the
+captured index within the selected workspace, preserving sibling staging.
+
+Records without either version or manifest retain legacy recovery. A successful
+restore warns that integrity is unverified. The historical single Git tree cannot
+recover a separate staging boundary. No record is rewritten during recovery.
+If an entry or tree fails verification, preserve the checkpoint directory and
+Git refs, back up current files and the index, and recover the matching snapshot
+from backup or select a different checkpoint. Never remove the manifest to bypass
+a failed check. Unsupported versions are unavailable for restore.
+
 ### Operation document version 5
 
 The operation document (the `operation` member of an operation's task record) has its own version, `CURRENT_OPERATION_SCHEMA_VERSION` in `cli/src/core/operation_schema.ts`, independent of the envelope's `schemaVersion`. Version 5 adds the optional member `origin` (`{ "kind": "job", "jobId", "scheduleId"?, "unattended": true }`), present only on an operation a detached job drives: no operator was at a front end. Versions 1 to 4 are upgraded on load by changing the version alone, after the byte-identical `.pre-migration-v<N>` copy; nothing is stamped after the fact. A build that writes version 4 refuses a version 5 record (`operation record schema 5 is newer than this build supports`), so it cannot rewrite one without the stamp. Stop the runner and let its jobs end before downgrading.

@@ -10,6 +10,7 @@ import { collectOperationUsage, operationTaskWorkspace } from "../src/core/opera
 import { driveOperation, OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { DurableStateManager, WorkspaceIdentityMismatchError } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
+import { OPERATION_VIEW_SCHEMA_VERSION } from "../src/operation_view.js";
 
 const cliDir = fileURLToPath(new URL("..", import.meta.url));
 const resource = {
@@ -275,7 +276,7 @@ test("operation status, DAG JSON, and budget report the same persisted token tot
   const dag = f.runCli(["operation", "status", "--dag", "--json", "op-token-reporting"]);
   assert.equal(dag.code, 0, dag.stderr);
   const view = JSON.parse(dag.stdout)[0];
-  assert.equal(view.schemaVersion, 4);
+  assert.equal(view.schemaVersion, OPERATION_VIEW_SCHEMA_VERSION);
   assert.deepEqual(view.tokenUsage, raw[0].tokenUsage);
 
   const watch = f.runCli(["operation", "watch", "op-token-reporting"]);
@@ -285,4 +286,10 @@ test("operation status, DAG JSON, and budget report the same persisted token tot
   const budget = f.runCli(["operation", "budget", "op-token-reporting", "--max-total-tokens", "250"]);
   assert.equal(budget.code, 0, budget.stderr);
   assert.match(budget.stdout, /100 tokens used \(60 reported, 40 estimated; 2 requests; complete\); token cap 250/);
+
+  const paused = f.store.load("op-token-reporting");
+  paused.status = "PAUSED";
+  f.store.save(paused);
+  const again = f.runCli(["operation", "budget", "op-token-reporting", "--max-total-tokens", "300"]);
+  assert.match(again.stdout, /It stays paused; run 'nexus operation resume op-token-reporting' to continue\./, again.stderr);
 });

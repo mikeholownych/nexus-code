@@ -8,8 +8,10 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
+import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
 import { AUDIT_EXIT_CODES } from "../src/audit_contract.js";
 import { AUDIT_STANDARD_REDACTION_NOTE } from "../src/audit_export.js";
 import { AUDIT_UNSIGNED_CAVEAT } from "../src/core/audit_bundle.js";
@@ -76,7 +78,11 @@ test("the manual's audit exit-code table is the exported table, and points at do
 test("the round trip through the commands: export a saved task, verify it, alter one byte of each kind of payload", async () => {
   const subject = savedSubject();
   const receipt = path.join(subject.root, "verify-receipt.json");
-  fs.writeFileSync(receipt, `${JSON.stringify({ schema_version: 1, verdict: "VERIFIED", exitCode: 0 }, null, 2)}\n`);
+  await withRepos([BASE_FILES], async repo => {
+    const commit = head(repo);
+    const result = consumeResult(await runCli(["-w", repo, "--base", commit, "--head", commit, "--receipt", receipt, "--json"]));
+    assert.equal(result.reason, "NOTHING_TO_VERIFY");
+  });
   const before = snapshot(path.join(subject.root, "state"));
   const dir = subject.out("exported");
   const exported = await runAudit(["export", subject.id, "--out", dir, "--receipt-file", receipt], stateEnv(subject));
@@ -303,4 +309,37 @@ test("`--json` prints one document of the published schema for every outcome, wi
   assert.deepEqual([unknownText.code, unknownText.stdout], [2, ""]);
   assert.match(unknownText.stderr, /^error: no task or session has the id no-such-task/);
   assert.deepEqual(fs.readdirSync(path.join(subject.root, "out")).sort(), ["json", "taken"], "no failed export left a bundle or a partial one");
+});
+
+test("DR241 CLI reports published output and uncertain durability in text and JSON", async (t) => {
+  const subject = savedSubject();
+  const hook = path.join(subject.root, "parent-sync.cjs");
+  // Keep the published path token below the redactor's high-entropy threshold. A random temp-directory suffix
+  // can push the whole path over the threshold and mask the stable filename too.
+  const outRoot = path.join(os.tmpdir(), `nexus-audit-${"0".repeat(32)}-${process.pid}`);
+  fs.mkdirSync(outRoot, { recursive: true });
+  t.after(() => fs.rmSync(outRoot, { recursive: true, force: true }));
+  fs.writeFileSync(hook, `
+    const fs = require("node:fs");
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      if (fs.existsSync(process.env.PUBLISHED_MANIFEST)) throw Object.assign(new Error("sync failed"), { code: "EIO" });
+      sync(fd);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  for (const json of [false, true]) {
+    const out = path.join(outRoot, json ? "published-json" : "published-text");
+    const run = await runAudit(["export", subject.id, "--out", out, ...(json ? ["--json"] : [])], {
+      ...stateEnv(subject), NODE_OPTIONS: "--require=" + JSON.stringify(hook), PUBLISHED_MANIFEST: path.join(out, "manifest.json"),
+    });
+    assert.equal(run.code, 1, run.stderr);
+    const message = json ? consume(run).error : run.stderr;
+    assert.match(message, /published.*durability.*EIO/);
+    // The error text passes the secret redactor, which can mask the random temp-directory part of the path
+    // (a high-entropy string), so the stable final path segment is what proves the published output is named.
+    assert.ok(message.includes(path.basename(out)), message);
+    assert.doesNotMatch(message, /not written/);
+    assertManifestValid(readManifest(out));
+  }
 });

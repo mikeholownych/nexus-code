@@ -47,6 +47,23 @@ function withDirectoryMutationEvents(directory: string, run: (events: string[]) 
   }
 }
 
+test("malformed expired envelope protection metadata fails closed through preview and execution", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-retention-unknown-pin-"));
+  const directory = path.join(home, ".nexus", "tasks"); fs.mkdirSync(directory, { recursive: true });
+  const record = path.join(directory, "uncertain.json");
+  fs.writeFileSync(record, '{"schemaVersion":2,"taskId":"uncertain","pinned":');
+  const old = new Date("2020-01-01"); fs.utimesSync(record, old, old);
+  try {
+    const plan = planRetention({ home, maxAgeDays: 1 });
+    assert.equal(plan.reclaimableCount, 0);
+    assert.ok(plan.protectionUnknownItems?.some(item => item.id === "uncertain"));
+    const result = executeRetention(plan);
+    assert.equal(result.deletedCount, 0);
+    assert.equal(fs.existsSync(record), true);
+    assert.ok(result.errors.some(entry => /protection metadata/i.test(entry.error)));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test("GC accounts for and removes message journals, history logs, and exact migration backups", () => fixture((home, primary, log, history) => {
   const plan = planRetention({ home });
   assert.equal(plan.reclaimableCount, 1);
@@ -173,7 +190,7 @@ test("companion removal failure propagates into deletion disposition and preserv
 test("GC reads pin protection from the current envelope rather than a stale newer index", () => fixture((home, primary, log) => {
   const sessions = path.join(home, ".nexus", "sessions"); fs.mkdirSync(sessions);
   const session = path.join(sessions, "pinned.json");
-  fs.writeFileSync(session, JSON.stringify({ sessionId: "pinned", pinned: true, workspace: "/tmp/nexus-test-fixture" }));
+  fs.writeFileSync(session, JSON.stringify({ sessionId: "pinned", pinned: true, workspace: "/tmp/nexus-test-home-AbC123" }));
   fs.utimesSync(session, new Date("2020-01-01"), new Date("2020-01-01"));
   fs.writeFileSync(path.join(sessions, "index.json"), JSON.stringify({ version: 1, sessions: { pinned: { id: "pinned", pinned: false, mtime: Date.now() + 1000000 } } }));
   const plan = planRetention({ home, maxSizeBytes: 0 });
@@ -182,7 +199,7 @@ test("GC reads pin protection from the current envelope rather than a stale newe
 }));
 
 test("current and pinned tasks remain protected even during test-pollution cleanup", () => fixture((home, primary) => {
-  fs.writeFileSync(primary, JSON.stringify({ taskId: "old", sessionId: "active", pinned: true, workspace: "/tmp/nexus-test-fixture" }));
+  fs.writeFileSync(primary, JSON.stringify({ taskId: "old", sessionId: "active", pinned: true, workspace: "/tmp/nexus-test-home-AbC123" }));
   const plan = planRetention({ home, currentSessionId: "active", onlyTestPollution: true, maxSizeBytes: 0 });
   assert.equal(plan.reclaimableCount, 0); assert.equal(fs.existsSync(primary), true);
 }));

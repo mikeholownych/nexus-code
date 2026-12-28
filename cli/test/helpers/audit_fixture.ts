@@ -15,13 +15,14 @@ import { AUDIT_BUNDLE_SCHEMA_VERSION, AUDIT_VERIFY_RESULT_SCHEMA_VERSION, auditE
 import { renderAuditVerifyText, verifyAuditBundle, writeAuditBundle, type AuditBundleInput, type VerifyAuditBundleOptions, type WrittenAuditBundle } from "../../src/core/audit_bundle.js";
 import { canonicalJson, linkRecord, type ChainLink } from "../../src/core/hash_chain.js";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { DurableStateManager } from "../../src/core/state.js";
 import { WorkspacePath } from "../../src/core/workspace_path.js";
 import { FlightRecorder } from "../../src/flight.js";
 import { exportAuditBundle, type AuditExport, type AuditExportRequest } from "../../src/audit_export.js";
-import { makeHome } from "./fixtures.js";
+import { CLI_DIR, cliEntry, makeHome, resolveCliEntry } from "./fixtures.js";
 import { validate, type Schema } from "./json_schema.js";
+
+export { CLI_DIR, cliEntry, resolveCliEntry };
 
 export const AUDIT_BUNDLE_SCHEMA_TEXT = fs.readFileSync(auditBundleSchemaFile(AUDIT_BUNDLE_SCHEMA_VERSION), "utf8");
 export const AUDIT_BUNDLE_SCHEMA: Schema = JSON.parse(AUDIT_BUNDLE_SCHEMA_TEXT);
@@ -239,8 +240,6 @@ export function snapshot(dir: string): { files: Record<string, string>; modes: R
 
 // ---- A saved subject (the collectors and the commands) ----
 
-export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-
 export interface SubjectFixture {
   /** Holds everything below; removed by `cleanTemp`. */
   root: string;
@@ -379,28 +378,12 @@ export function bundleTexts(dir: string): Record<string, string> {
   return Object.fromEntries(Object.entries(snapshot(dir).files).map(([file, hex]) => [file, Buffer.from(hex, "hex").toString("utf8")]));
 }
 
-/** Newest modification time under a directory (0 when it does not exist). */
-function newestMtime(dir: string): number {
-  let newest = 0;
-  for (const entry of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true, recursive: true }) : []) {
-    if (entry.isFile()) newest = Math.max(newest, fs.statSync(path.join(entry.parentPath, entry.name)).mtimeMs);
-  }
-  return newest;
-}
-
-let entry: string[] | undefined;
-/**
- * How to start the CLI: the built entry (`dist/index.js`) when it is at least as new as every file under `src`,
- * otherwise the source entry through tsx. The source entry loads the whole CLI through the TypeScript loader on every
- * start (about 3 s here against 0.65 s for the build), which over this suite's process starts exceeded the 300 s
- * per-file limit on a CI runner. CI builds before it tests; a checkout whose build is missing or older than its
- * source runs the source, so a stale build is never what is tested.
- */
-export function cliEntry(): string[] {
-  if (entry) return entry;
-  const built = path.join(CLI_DIR, "dist", "index.js");
-  const current = fs.existsSync(built) && fs.statSync(built).mtimeMs >= newestMtime(path.join(CLI_DIR, "src"));
-  return (entry = current ? [built] : ["--import", "tsx", "src/index.ts"]);
+/** Moves a fixture repository into a directory whose name contains spaces; `cleanup` removes it. */
+export function intoSpacedDir(repo: string): { repo: string; cleanup: () => void } {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-spaced-"));
+  const moved = path.join(parent, "fixture repo with spaces");
+  fs.renameSync(repo, moved);
+  return { repo: fs.realpathSync(moved), cleanup: () => fs.rmSync(parent, { recursive: true, force: true }) };
 }
 
 export interface AuditCliRun { code: number | null; stdout: string; stderr: string; leftovers: string[] }

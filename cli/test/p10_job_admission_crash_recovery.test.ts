@@ -89,3 +89,22 @@ exit "$status"
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+
+test("replaying a committed start never launches a second worker", async () => {
+  const { bench } = await import("./helpers/runner_fixture.js");
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const { submitRequest } = await import("../src/core/job_runner.js");
+  const fs = await import("node:fs");
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    const runner = b.runner(); runner.start();
+    const submission = b.submission();
+    submitRequest(b.paths, { kind: "start", ...submission }); runner.tick();
+    assert.equal(b.workers.length, 1);
+    const replay = submitRequest(b.paths, { kind: "start", ...submission }); runner.tick();
+    assert.equal(b.workers.length, 1);
+    const { requestRefusal } = await import("../src/core/job_runner.js");
+    assert.equal(requestRefusal(b.paths, replay), undefined);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

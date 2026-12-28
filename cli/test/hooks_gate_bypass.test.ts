@@ -74,7 +74,7 @@ const DISPATCHER_GATES: Gate[] = [
     name: "an approval the operator refuses",
     agent: { mode: "review" },
     tool: "run_command", args: { command: "touch effect.txt" }, confirm: async () => false,
-    denialReason: undefined, error: /Execution was rejected by the user/, effect: "effect.txt",
+    denialReason: "OPERATOR_DENIED", error: /Execution was rejected by the user/, effect: "effect.txt",
   },
   {
     name: "an edit of verification configuration (VERIFICATION_CONFIG_PROTECTED)",

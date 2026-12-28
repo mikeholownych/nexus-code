@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
-import { DEFAULT_CONTINUATION, DEFAULT_MAX_TOOL_INVOCATIONS, HarnessConfig, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS } from "../src/types.js";
+import { DEFAULT_CONTINUATION, HarnessConfig, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS } from "../src/types.js";
 import { continuationBudget, toolInvocationLimit } from "../src/config.js";
 import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 import { createLedger, seedRequirements, applyRequirementUpdates, isNewObjective, failedCheckFrom, renderPinnedLedger, acceptDescoping, requirementDone, readObjective, invalidateVerified, queueSteering, amendObjective, trackingOf } from "../src/core/objective.js";
@@ -50,20 +50,90 @@ async function inferring(agent: AutonomousAgent, timeoutMs = 20_000): Promise<vo
 const userMessages = (body: any) => (body.messages as any[]).filter((m) => m.role === "user").map((m) => String(m.content));
 const systemText = (body: any) => (body.messages as any[]).filter((m) => m.role === "system").map((m) => String(m.content)).join("\n");
 
-describe("continuation beyond the per-segment step limit", () => {
-  test("automatic continuation has finite default step and invocation time ceilings", () => {
-    assert.equal(DEFAULT_CONTINUATION.maxTotalSteps, 500);
-    assert.equal(DEFAULT_CONTINUATION.maxTurnMinutes, 480);
-    assert.equal(DEFAULT_CONTINUATION.maxToolInvocations, DEFAULT_MAX_TOOL_INVOCATIONS);
-    assert.ok(Number.isFinite(DEFAULT_CONTINUATION.maxTotalSteps));
-    assert.ok(Number.isFinite(DEFAULT_CONTINUATION.maxTurnMinutes));
+describe("a plain-text ending that leaves edits unchecked", () => {
+  const pkg = JSON.stringify({ name: "demo", type: "module", main: "./add.js", scripts: { test: "env -u NODE_TEST_CONTEXT node --test" } });
+  const source = "export const add = (a, b) => a - b;\n";
+  const testFile = 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "./add.js";\ntest("adds", () => assert.equal(add(2, 3), 5));\n';
+  const rewrite = (content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: "add.js", content, overwrite: true } }] });
+  const fix = rewrite(source.replace("a - b", "a + b"));
+  const complete: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Fixed add." } }] };
+  const NOTE = "[Nexus: this turn changed the workspace and no verifier has checked the result";
+
+  async function run(replies: Reply[], files: Record<string, string>, o: Partial<HarnessConfig> = {}) {
+    // An existing file must be read before it is changed, so every scenario starts with that read (not counted below).
+    const script = [read("add.js"), ...replies];
+    const gw = await startGateway((n) => script[Math.min(n, script.length) - 1]);
+    const repo = makeRepo(files);
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { continuation: { ...DEFAULT_CONTINUATION }, ...o })));
+    try {
+      const turn = await agent.runTurn("Fix add.");
+      const notes = userMessages(gw.requests[gw.requests.length - 1]).filter((m) => m.startsWith(NOTE)).length;
+      return { turn, notes, requests: gw.requests.length - 1 };
+    } finally {
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }
+  const files = { "package.json": pkg, "add.js": source, "add.test.js": testFile };
+
+  for (const o of [{}, { authoritativeVerifierCommand: "npm test" }]) {
+    test(`the model is asked once and its completion runs the ${"authoritativeVerifierCommand" in o ? "configured" : "discovered"} verifier`, { timeout: 60_000 }, async () => {
+      const { turn, notes, requests } = await run([fix, text("Fixed add."), complete], files, o);
+      assert.equal(notes, 1);
+      assert.equal(requests, 3);
+      assert.equal(turn.modelStop, "TASK_COMPLETED_TOOL");
+      assert.equal(turn.verification?.status, "PASSED");
+      assert.equal(turn.verification?.command, "npm test");
+      assert.equal(turn.outcome, "REGRESSION_FREE");
+    });
+  }
+
+  test("a model that answers with text again is not asked twice and nothing is claimed", { timeout: 60_000 }, async () => {
+    const { turn, notes, requests } = await run([fix, text("Should I also fix sub?")], files);
+    assert.equal(notes, 1);
+    assert.equal(requests, 3);
+    assert.equal(turn.modelStop, "FINAL_TEXT");
+    assert.equal(turn.outcome, "UNVERIFIED");
+    assert.equal(turn.reason, "VERIFICATION_NOT_RUN");
   });
 
-  test("tool invocation ceilings have finite defaults, accept operator overrides, and stay hard bounded", () => {
+  test("a wrong fix is refused by the verifier and the refusal's text ending is final", { timeout: 60_000 }, async () => {
+    const { turn, notes, requests } = await run([rewrite(source.replace("a - b", "a * b")), text("Fixed add."), complete, text("The tests still fail.")], files);
+    assert.equal(notes, 1);
+    assert.equal(requests, 4);
+    assert.equal(turn.outcome, "NOT_ESTABLISHED");
+    assert.equal(turn.reason, "VERIFIER_FAILED");
+  });
+
+  for (const [name, replies, tree, o] of [
+    ["the turn changed nothing", [read("add.test.js"), text("It subtracts.")], files, {}],
+    ["no verifier exists", [fix, text("Fixed add.")], { "add.js": source }, {}],
+    ["task_completed was already refused", [rewrite("export const add = () => 0;\n"), complete, text("The tests still fail.")], files, {}],
+    ["the operator turned continuation notes off", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxCompletionNudges: 0 } }],
+    ["no step is left", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxTotalSteps: 3 } }],
+  ] as Array<[string, Reply[], Record<string, string>, Partial<HarnessConfig>]>) {
+    test(`the model is not asked when ${name}`, { timeout: 60_000 }, async () => {
+      const { notes, requests, turn } = await run(replies, tree, o);
+      assert.equal(notes, 0);
+      assert.equal(requests, replies.length);
+      assert.equal(turn.modelStop, "FINAL_TEXT");
+    });
+  }
+});
+
+describe("continuation beyond the per-segment step limit", () => {
+  test("automatic continuation has no default step or invocation time ceilings", () => {
+    assert.equal(DEFAULT_CONTINUATION.maxTotalSteps, undefined);
+    assert.equal(DEFAULT_CONTINUATION.maxTurnMinutes, undefined);
+    assert.equal(DEFAULT_CONTINUATION.maxToolInvocations, undefined);
+  });
+
+  test("tool invocation ceilings are opt-in, accept operator overrides, and stay hard bounded", () => {
     const saved = process.env.NEXUS_MAX_TOOL_INVOCATIONS;
     delete process.env.NEXUS_MAX_TOOL_INVOCATIONS;
     try {
-      assert.equal(toolInvocationLimit({}), DEFAULT_MAX_TOOL_INVOCATIONS);
+      assert.equal(toolInvocationLimit({}), undefined);
       assert.equal(toolInvocationLimit({ maxToolInvocations: "12" }), 12);
       assert.equal(continuationBudget({ maxToolInvocations: "8" })!.maxToolInvocations, 8);
       assert.throws(() => toolInvocationLimit({ maxToolInvocations: String(MAX_TOOL_INVOCATIONS + 1) }), /maximum is 10000/);
@@ -259,6 +329,46 @@ describe("continuation beyond the per-segment step limit", () => {
       assert.equal(resumed.execution, "LIMIT_REACHED");
       assert.equal(resumed.reason, "STEP_BUDGET_EXHAUSTED");
       assert.equal(gw.requests.length, 2, "resume at an exhausted budget submits no new inference request");
+    } finally {
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an unlimited helper crosses a one-step checkpoint and returns control to its parent", { timeout: 60_000 }, async () => {
+    let child = 0;
+    const gw = await startGateway((_n, body) => {
+      if ((body.messages as any[]).some(message => String(message.content).includes("[Subagent Objective]"))) {
+        return ++child === 1 ? write("helper.txt") : text("Helper finished.");
+      }
+      if (child) return text("Done.");
+      return { kind: "tools", calls: [{ name: "spawn_subagent", args: { prompt: "write one file", profile: "implementer" } }] };
+    });
+    const repo = makeRepo();
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { worktree: true, maxSteps: 1, continuation: continuationBudget({}) })));
+    try {
+      const turn = await agent.runTurn("Delegate one file write.");
+      assert.equal(child, 2, JSON.stringify(turn));
+      assert.equal(turn.execution, "COMPLETED");
+      assert.equal(turn.steps.max, undefined);
+      assert.equal(turn.steps.limitReached, false);
+    } finally {
+      if (agent.getActiveWorktree()) agent.discardActiveWorktree();
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an explicit invocation time limit interrupts a pending response", { timeout: 30_000 }, async () => {
+    const gw = await startGateway(() => ({ kind: "text", content: "Too late", delayMs: 4000 }));
+    const repo = makeRepo();
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { continuation: continuationBudget({ timeLimit: "0.025" }) })));
+    try {
+      const turn = await agent.runTurn("Wait for the response.");
+      assert.equal(turn.reason, "TIME_BUDGET_EXHAUSTED", JSON.stringify(turn));
+      assert.match(turn.detail ?? "", /operator time limit/);
     } finally {
       agent.shutdown();
       await gw.close();
@@ -777,7 +887,7 @@ describe("verified means a recorded passing verifier run on the current workspac
       n === 1
         ? { kind: "tools", calls: [{ name: "update_requirements", args: { requirements: [{ id: "R1", status: "verified", evidence: ["I checked it"] }] } }] }
         : n === 2
-          ? { kind: "tools", calls: [{ name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
+          ? { kind: "tools", calls: [{ name: "read_file", args: { path: "importer.mjs" } }, { name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
           : n === 3
             ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
             : n === 4
@@ -1189,4 +1299,22 @@ describe("durable state keeps tool-call relationships through redaction", () => 
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+});
+
+test("Batch 2: rejected updates leave each entry unchanged while valid siblings commit", () => {
+  const l = createLedger("1. Preserve operator text\n2. Implement second feature");
+  const before = structuredClone(l.requirements[0]);
+  const changes = structuredClone(l.scopeChanges);
+  const result = applyRequirementUpdates(l, [
+    { id: "R1", text: "Changed operator text", status: "implemented", evidence: ["claim"] },
+    { text: "new blocker", status: "blocked" },
+    { id: "R2", status: "implemented", evidence: ["changed"] },
+  ]);
+  assert.equal(result.ok, false);
+  assert.deepEqual(l.requirements[0], before);
+  assert.equal(l.requirements.length, 2);
+  assert.deepEqual(l.scopeChanges, changes);
+  assert.equal(l.requirements[1].status, "implemented");
+  const restored: typeof l = JSON.parse(JSON.stringify(l));
+  assert.deepEqual(restored.requirements[0], before);
 });

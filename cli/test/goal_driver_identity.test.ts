@@ -15,6 +15,7 @@ import type { DurableOperationState } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
 import { TeamOrchestrator } from "../src/team.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const resource = (id: string, model: string): ResourceDescriptor => ({
   id, provider: "fixture", endpoint: `http://127.0.0.1:${id === "a" ? 1 : 2}/v1`, model, capabilities: ["tools"],
@@ -113,7 +114,7 @@ for (const c of CASES) {
       assert.match(withDerivedPause(f.store.load(id)).pauseReason ?? "", c.reason, "the operation status view shows the same pause");
       assert.equal(withDerivedPause(f.store.load(id)).status, "PAUSED");
 
-      const driven = await driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing" });
+      const driven = await driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing", goalDriver: true });
       assert.equal(driven.status, "BLOCKED");
       assert.match(driven.pauseReason ?? "", c.reason);
       assert.equal(driven.blocked?.decisions[0]?.cause, "INTERRUPTED");
@@ -140,12 +141,13 @@ test("a dead driver (kill -9) then restart: reads PAUSED, blocks on drive, expli
     const listed = orchestrator.list()[0];
     assert.equal(listed.status, "PAUSED");
     assert.match(listed.reason ?? "", new RegExp(`pid ${identity.activePid}\\) is no longer running`));
-    const driven = await driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing" });
+    const driven = await driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing", goalDriver: true });
     assert.equal(driven.status, "BLOCKED");
     assert.equal(driven.blocked?.decisions[0]?.cause, "INTERRUPTED");
     assert.deepEqual(calls, []);
     const resumed = await orchestrator.resume(id);
-    assert.equal(resumed.operation.status, "COMPLETE", "the operator's resume runs it");
+    assert.equal(resumed.schedulerStatus, "COMPLETE", "the operator's resume runs it");
+    assert.equal(resumed.operation.status, "BLOCKED", "the goal still requires acceptance");
     assert.ok(calls.length > 0);
   } finally {
     await f.cleanup();
@@ -166,7 +168,7 @@ test("a live driver stays RUNNING and a second process cannot double-drive", { s
     assert.equal(read.status, "RUNNING");
     assert.match(read.reason ?? "", new RegExp(`Driven by pid ${child.pid}`));
     assert.equal(withDerivedPause(f.store.load(id)).status, "RUNNING");
-    await assert.rejects(driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing" }), OperationLockedError);
+    await assert.rejects(driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing", goalDriver: true }), OperationLockedError);
     assert.deepEqual(calls, []);
     assert.equal(f.store.load(id).status, "RUNNING");
 
@@ -222,7 +224,7 @@ test("hand-edited identity fields fail closed: unknown keys and missing keys pau
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     raw.operation.activePid = String(child.pid);
     fs.writeFileSync(file, JSON.stringify(raw));
-    await assert.rejects(async () => driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing" }), /activePid|invalid/);
+    await assert.rejects(async () => driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing", goalDriver: true }), /activePid|invalid/);
     assert.deepEqual(calls, []);
   } finally {
     await f.cleanup();
@@ -274,7 +276,7 @@ test("a zombie driver (exited, not reaped) is gone: no start time, not running, 
     const parent = spawn("python3", ["-c", "import os,time; pid=os.fork(); os._exit(0) if pid == 0 else None; print(pid, flush=True); time.sleep(60)"], { stdio: ["ignore", "pipe", "ignore"] });
     f.children.push(parent);
     const zombie = await new Promise<number>((resolve) => parent.stdout!.once("data", (chunk) => resolve(Number(String(chunk).trim()))));
-    const stat = (): string => { try { return fs.readFileSync(`/proc/${zombie}/stat`, "utf8"); } catch { return ""; } };
+    const stat = (): string => { return onlyCodes(["ENOENT", "ESRCH"], () => fs.readFileSync(`/proc/${zombie}/stat`, "utf8"), ""); };
     const deadline = Date.now() + 10_000;
     while (!stat().includes(") Z") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     assert.match(stat(), /\) Z/, "setup: a real zombie");
@@ -299,7 +301,7 @@ test("a record naming another live process as its driver is refused even when no
     const id = "goal-identity-nolock";
     seed(f, id, { activePid: child.pid, activeHost: host, activeBootId: boot, activeStartTicks: processStartTicks(child.pid)! });
     const { calls, executor } = counting();
-    await assert.rejects(driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing" }), new RegExp(`live pid ${child.pid}`));
+    await assert.rejects(driveOperation(f.store.load(id), { store: f.store, executor, workspace: f.workspace, entry: "existing", goalDriver: true }), new RegExp(`live pid ${child.pid}`));
     assert.deepEqual(calls, [], "no unit ran under a second driver");
     assert.equal(f.store.load(id).status, "RUNNING");
     // This process as the recorded driver is not "foreign".

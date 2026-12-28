@@ -103,7 +103,7 @@ test("V132-03: MCP lost-ack (socket drop) and mid-call cancel record outcomeUnkn
     (agent as any).ui = new Proxy({}, { get: () => () => {} });
 
     t.after(async () => {
-      for (const r of heldResponses) { try { r.destroy(); } catch { /* ignore */ } }
+      for (const r of heldResponses) { r.destroy(); }
       agent.shutdown();
       await gateway.close();
       mcp.closeAllConnections?.();

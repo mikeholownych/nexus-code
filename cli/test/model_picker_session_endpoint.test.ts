@@ -145,7 +145,7 @@ describe("D-11: the picker shows the endpoint the session uses", () => {
       const started = Date.now();
       const pending = buildCatalog(cfg({ endpoint: `${silent.url}/v1` }), { timeoutMs: 60_000, signal: controller.signal });
       setTimeout(() => controller.abort(), 100);
-      await pending.catch(() => {});
+      await pending;
       assert.ok(Date.now() - started < 3000, "cancelling returns promptly");
     } finally { await silent.close(); }
   });
@@ -185,4 +185,25 @@ describe("D-11: the picker shows the endpoint the session uses", () => {
       assert.ok(!events().some((e) => e.type === "error" && e.id === "m1"));
     } finally { await silent.close(); app.shutdown(); }
   });
+});
+
+test("picker ignores invalid and duplicate IDs after filtering non-chat entries", async () => {
+  const { firstChatModel } = await import("../src/model_catalog.js");
+  assert.equal(firstChatModel(["", "embedding-1", "chat-1", "chat-1"]), "chat-1");
+});
+
+test("picker deadlines abort the stalled transport while another source succeeds", async (t) => {
+  const seen: AbortSignal[] = [];
+  t.mock.method(globalThis, "fetch", async (url: any, options: RequestInit) => {
+    const signal = options.signal as AbortSignal;
+    if (String(url).includes("/tenant/")) return new Response(JSON.stringify({ data: [{ id: "chat-1" }] }));
+    seen.push(signal);
+    return await new Promise<Response>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("test deadline")), 1000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+  });
+  const catalog = await buildCatalog({ endpoint: "http://127.0.0.1:9/tenant/v1", model: "chat-1" } as HarnessConfig, { timeoutMs: 50 });
+  assert.ok(catalog.models.some(m => m.provider === "session" && m.id === "chat-1"));
+  assert.ok(seen.length > 0 && seen.every(signal => signal.aborted));
 });

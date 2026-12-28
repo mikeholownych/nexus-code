@@ -371,19 +371,12 @@ test("key setup and write failures remove temporary files and never publish a ke
   }
 });
 
-test("stale cleanup is scoped to the current PID namespace", (t) => {
+test("stale cleanup is scoped to the current PID namespace", { skip: process.platform !== "linux" && "PID namespaces are Linux only" }, () => {
   withTemp((_root, home) => {
     const privateDir = path.join(home, ".config", "nexus", "account-identities");
     fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
-    let bootId: string;
-    let pidNamespace: string;
-    try {
-      bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      pidNamespace = fs.readlinkSync("/proc/self/ns/pid");
-    } catch {
-      t.skip("Linux boot and PID namespace identities are unavailable");
-      return;
-    }
+    const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const pidNamespace = fs.readlinkSync("/proc/self/ns/pid");
     const scopeId = createHash("sha256").update(os.hostname()).update("\0").update(bootId).update("\0").update(pidNamespace).digest("hex").slice(0, 16);
     const otherNamespace = createHash("sha256").update(os.hostname()).update("\0").update(bootId).update("\0").update("pid:[99999999]").digest("hex").slice(0, 16);
     const stale = path.join(privateDir, `hmac-key.tmp.${scopeId}.2147483647.0123456789abcdef01234567`);

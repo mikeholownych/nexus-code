@@ -232,6 +232,12 @@ const headOf = (verdict: ChainVerdict): { seq: number; hash: string } | undefine
 
 type Problem = { kind: AuditFindingKind; message: string };
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function hasFlightRecordingGap(records: readonly unknown[]): boolean {
+  return records.some((record) =>
+    isObject(record) && record.type === "recording_gap" && isObject(record.payload) && record.payload.recordingSkipped === true,
+  );
+}
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
 const isStringOrNull = (value: unknown): boolean => value === null || typeof value === "string";
@@ -523,7 +529,6 @@ export function writeAuditBundle(input: AuditBundleInput, options: WriteAuditBun
     reserved = true;
     fs.renameSync(partial, out);
     reserved = false;
-    if (durable) fsyncDirectoryDurably(path.dirname(out));
   } catch (err) {
     if (created) fs.rmSync(partial, { recursive: true, force: true });
     if (reserved) {
@@ -534,6 +539,15 @@ export function writeAuditBundle(input: AuditBundleInput, options: WriteAuditBun
       }
     }
     throw new AuditBundleError(`the audit bundle was not written: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (durable) {
+    try {
+      fsyncDirectoryDurably(path.dirname(out));
+    } catch (err) {
+      throw new AuditBundleError(
+        `the audit bundle was published at ${out}, but durability is uncertain because the parent directory could not be synced (${errorCode(err)}). Inspect the existing bundle before retrying.`,
+      );
+    }
   }
   return { dir: out, manifest, manifestSha256: sha256Hex(manifestBytes) };
 }
@@ -994,9 +1008,7 @@ function verify(bundleDir: string, options: VerifyAuditBundleOptions): AuditVeri
         continue;
       }
       const head = headOf(verdict);
-      const hasRecordingGap = recorded.kind === "flight" && read.records.some((record) =>
-        isObject(record) && record.type === "recording_gap" && isObject(record.payload) && record.payload.recordingSkipped === true,
-      );
+      const hasRecordingGap = recorded.kind === "flight" && hasFlightRecordingGap(read.records);
       const ends = head ? `its records end at record ${head.seq} (${head.hash})` : `it reads as ${describeChain(verdict)}`;
       const wanted = `the manifest recorded ${plural(recorded.records, "record")}${recorded.head ? ` ending at ${recorded.head.hash}` : ""}`;
       let matches = false;

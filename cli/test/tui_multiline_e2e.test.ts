@@ -13,7 +13,7 @@ const RECORDER = path.resolve(here, "helpers/sidecar_recorder.mjs");
 
 // The objective as pasted, before the in-composer edits.
 const OBJECTIVE_LINES = [
-  "Fix the flaky retry logic in the payment webhook handler.",
+  "\u{F0001}Fix the flaky retry logic in the payment webhook handler.",
   "",
   "Context:",
   "The handler in src/webhooks/payment.ts retries failed deliveries, but",
@@ -37,7 +37,7 @@ const OBJECTIVE_LINES = [
   "Deadline: Friday?! Questions -> ask in #payments. Owner: TBD",
 ];
 
-const EXPECTED = `Fix the flaky retry logic in the payment webhook handler.
+const EXPECTED = `\u{F0001}Fix the flaky retry logic in the payment webhook handler.
 
 Context:
 The handler in src/webhooks/payment.ts retries failed deliveries, but
@@ -123,6 +123,16 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     // Validate each read-only inspector query separately from operator input.
     const commandLines = () => recordedLines().filter(line => {
       const command = JSON.parse(line);
+      if (command.type === "initialize") {
+        assert.deepEqual(Object.keys(command).sort(), ["client", "experimental", "id", "protocol_max", "protocol_min", "type", "v"]);
+        assert.deepEqual(command.client, { name: "nexus-tui", version: command.client.version });
+        assert.match(command.client.version, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
+        assert.deepEqual(
+          { ...command, client: undefined },
+          { v: 1, type: "initialize", id: "tui-goal-initialize", experimental: false, protocol_min: 1, protocol_max: 1, client: undefined },
+        );
+        return false;
+      }
       if (command.type !== "gate.status") return true;
       assert.match(command.id, /^g\d+$/);
       assert.deepEqual(command, { v: 1, type: "gate.status", id: command.id, cwd: repo });
@@ -131,15 +141,16 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     // The sidecar appends to this log while the test reads it: only newline-terminated lines are complete events.
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
 
-    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch(() => {
-      throw new Error(`the live TUI never became ready${diag()}`);
+    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch((error) => {
+      throw new Error(`the live TUI never became ready${diag()}`, { cause: error });
     });
     await sleep(300);
 
     await send(pasteBytes());
     // A multi-line paste is one buffer ([Pasted text #1: 22 lines]); ctrl+x turns it back into editable draft text.
     // The terminal is redrawn by changed cells only, so spaces may be cursor moves in the raw stream.
-    assert.ok(stripCsi(pty).replace(/\s/g, "").includes("[Pastedtext#1:22lines]"), `no paste buffer label${diag()}`);
+    // Ratatui diffs cells against the prior frame, so matching characters (like `e`) can be skipped as cursor moves in raw PTY bytes.
+    assert.match(stripCsi(pty).replace(/\s/g, ""), /\[Past[e]?dtext#1:22lines\]/, `no paste buffer label${diag()}`);
     await send("\x18");
     await send("\x7f");
     await send("\x7f");
@@ -151,8 +162,8 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     await send("\r");
 
     // 1. Exactly one prompt.submit, byte-exact.
-    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch(() => {
-      throw new Error(`no turn.result within 30 s${diag()}`);
+    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch((error) => {
+      throw new Error(`no turn.result within 30 s${diag()}`, { cause: error });
     });
     const commands = read(commandsLog);
     assert.ok(commands.endsWith("\n"), `commands log is not newline-terminated${diag()}`);
@@ -193,6 +204,15 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     assert.equal(proc.exitCode, null, `the TUI exited after the turn${diag()}`);
     assert.equal(proc.signalCode, null);
     assert.equal(commandLines().length, 1, diag());
+    // Allow the idle-session gate refresh to complete before shutting down the sidecar.
+    // Startup may ask twice, so the check that follows the turn is awaited by its place after the submit, not by a count.
+    await waitUntil(() => {
+      const sent = recordedLines().map(line => JSON.parse(line));
+      const checks = sent.filter(c => c.type === "gate.status");
+      const submitted = sent.findIndex(c => c.type === "prompt.submit");
+      const replies = events();
+      return sent.some((c, i) => c.type === "gate.status" && i > submitted) && checks.every(c => replies.some(e => e.type === "gate.status.result" && e.id === c.id));
+    }, 20_000).catch((error) => { throw new Error(`gate status did not settle before shutdown${diag()}`, { cause: error }); });
 
     // 6. Ctrl-C on an idle, empty composer quits through a graceful shutdown.
     proc.stdin!.write("\x03");
@@ -200,9 +220,16 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     const code = await Promise.race([exited, deadline]);
     assert.equal(code, 0, `script did not exit 0 within 20 s (got ${code})${diag()}`);
     const after = commandLines();
+    const initializations = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "initialize");
+    assert.equal(initializations.length, 1, "one protocol initialization at startup");
     const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
-    assert.equal(checks.length, 2, "one check at startup and one after the completed turn");
-    assert.notEqual(checks[0].id, checks[1].id);
+    const commandsInOrder = recordedLines().map(line => JSON.parse(line));
+    const submitIndex = commandsInOrder.findIndex(c => c.type === "prompt.submit");
+    // Startup asks once for hello and once more for the session snapshot that follows initialization; the turn asks once.
+    assert.ok(checks.length >= 2 && checks.length <= 3, `expected startup and completed-turn gate checks only, got ${checks.length}`);
+    assert.equal(new Set(checks.map(c => c.id)).size, checks.length, "gate request IDs are unique");
+    assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i < submitIndex), "startup gate check");
+    assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i > submitIndex), "completed-turn gate check");
     for (const check of checks) {
       assert.ok(events().some(e => e.type === "gate.status.result" && e.id === check.id
         && !e.status.valid && e.status.reason === "not_a_worktree"));
@@ -221,5 +248,87 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     }
     await gw.close();
     for (const dir of [repo, home, logs]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Hold session.state until the terminal has rendered the queued action. The
+// fixture advertises no gate capability, so every protocol write is observable.
+ptyTest("startup sends only a confirmed draft and exits on queued or ready quit", { timeout: 90_000 }, async () => {
+  for (const scenario of ["replace", "unchanged", "queued quit", "ready quit"] as const) {
+    const home = makeHome();
+    const fixture = path.join(home, "startup.mjs");
+    const ready = path.join(home, "ready");
+    const log = path.join(home, "writes");
+    fs.writeFileSync(fixture, `import fs from "node:fs";
+import readline from "node:readline";
+const dir = process.env.HOME;
+readline.createInterface({input:process.stdin}).on("line", line => {
+  fs.appendFileSync(dir + "/writes", line + "\\n");
+  if (JSON.parse(line).type === "shutdown") process.exit(0);
+});
+console.log(JSON.stringify({v:1,type:"hello",protocol:1,pid:process.pid}));
+fs.writeFileSync(dir + "/hello", "");
+const timer = setInterval(() => {
+  if (!fs.existsSync(dir + "/ready")) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({v:1,type:"session.state",workspace:"/w",workspace_name:"w",model:"m",mode:"auto",busy:false,git:null}));
+},10);`);
+    const cmd = `stty rows 35 cols 115; saved=$(stty -g); ${quote(TUI)} --live --sidecar ${quote(fixture)} --node ${quote(process.execPath)} -- -w ${quote(home)}; rc=$?; test "$saved" = "$(stty -g)" || exit 91; exit "$rc"`;
+    const proc = spawn("script", ["-qfec", cmd, "/dev/null"], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_DEBUG: "0" },
+    });
+    let screen = "";
+    let answered = 0;
+    proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      screen += chunk;
+      const queries = screen.split("\x1b[c").length - 1;
+      for (; answered < queries; answered++) proc.stdin.write("\x1b[?62c");
+    });
+    proc.stderr.resume();
+    const closed = new Promise<number | null>((resolve) => proc.once("close", resolve));
+    const shown = (text: string) => stripCsi(screen).replace(/\s/g, "").includes(text);
+    try {
+      await waitUntil(() => fs.existsSync(path.join(home, "hello")) && shown("startingtheagent"));
+      if (scenario !== "ready quit") {
+        proc.stdin.write(scenario === "queued quit" ? "/quit\r" : "x\r");
+        await waitUntil(() => shown("yourmessageissentwhenitisready"));
+        if (scenario === "replace") {
+          // A PTY reports incremental draws. Hello may not paint the placeholder
+          // before the queued Enter, and clearing need not get its own frame.
+          proc.stdin.write("\x0cunsent");
+          await waitUntil(() => shown("unsent"));
+        }
+      }
+      assert.equal(read(log), "", scenario);
+      fs.writeFileSync(ready, "");
+      if (scenario === "ready quit" || scenario === "replace") {
+        await waitUntil(() => shown("newline"));
+        if (scenario === "replace") {
+          assert.equal(read(log), "", "replacement must remain an unsent draft");
+        }
+        proc.stdin.write(scenario === "replace" ? "\x0c/quit\r" : "/quit\r");
+      } else if (scenario === "unchanged") {
+        await waitUntil(() => read(log).includes("prompt.submit"));
+        proc.stdin.write("\x03");
+        await waitUntil(() => read(log).includes('"cancel"'));
+        proc.stdin.write("\x03");
+      }
+      await waitUntil(() => read(log).includes('"shutdown"'));
+      await waitUntil(() => proc.exitCode !== null, 3000);
+      assert.equal(await closed, 0, scenario);
+      const writes = read(log).trimEnd().split("\n").map(line => JSON.parse(line));
+      const expected = scenario === "unchanged" ? [
+        { v: 1, type: "prompt.submit", id: "t1", text: "x" },
+        { v: 1, type: "cancel" },
+      ] : [];
+      assert.deepEqual(writes, [...expected, { v: 1, type: "shutdown" }], scenario);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.stdin.write("\x03\x03\x03");
+        await Promise.race([closed, sleep(3000)]);
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   }
 });

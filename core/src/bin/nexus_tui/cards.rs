@@ -250,7 +250,7 @@ pub fn render_tool_card(
     true
 }
 
-fn truncate_label(label: &str, width: usize) -> String {
+pub(crate) fn truncate_label(label: &str, width: usize) -> String {
     if UnicodeWidthStr::width(label) <= width {
         return label.to_owned();
     }
@@ -282,7 +282,16 @@ pub fn delegate_state(status: &str) -> (&'static str, Color, &'static str) {
         "needs_input" => ("?", theme::WARNING, "Awaiting input"),
         "invalid" => ("×", theme::FAILED, "Invalid inputs"),
         "running" => ("●", theme::WARNING, "Running"),
+        "blocked" => ("○", theme::MUTED, "Blocked · did not run"),
         _ => ("×", theme::FAILED, "Failed"),
+    }
+}
+
+pub fn format_duration(ms: u64) -> String {
+    if ms >= 60_000 {
+        format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60)
+    } else {
+        format!("{}.{:02}s", ms / 1000, ms % 1000 / 10)
     }
 }
 
@@ -293,16 +302,17 @@ pub fn header(
     elapsed: Option<u64>,
     width: usize,
 ) -> Line<'static> {
-    let time = elapsed.map_or_else(
-        || "—".into(),
-        |ms| {
-            if ms >= 60_000 {
-                format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60)
-            } else {
-                format!("{}.{:02}s", ms / 1000, ms % 1000 / 10)
-            }
-        },
-    );
+    let time = elapsed.map_or_else(|| "—".into(), format_duration);
+    header_with_time(title, mark, color, &time, width)
+}
+
+pub fn header_with_time(
+    title: &str,
+    mark: &str,
+    color: Color,
+    time: &str,
+    width: usize,
+) -> Line<'static> {
     let room = width.saturating_sub(4);
     let timed = room >= time.len() + 8;
     let name = truncate_label(title, if timed { room - time.len() - 2 } else { room });
@@ -314,7 +324,7 @@ pub fn header(
     if timed {
         spans.push(Span::styled(
             format!("{}{time}", " ".repeat(gap)),
-            Style::default().fg(theme::MUTED),
+            Style::default().fg(theme::DURATION),
         ));
     }
     Line::from(spans)
@@ -360,13 +370,22 @@ pub fn preview(
     available: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
-    if output.preview.is_empty() {
+    preview_lines(output, available, width, MAX_PREVIEW_LINES)
+}
+
+pub fn preview_lines(
+    output: &crate::live_state::ToolOutput,
+    available: bool,
+    width: usize,
+    max_lines: usize,
+) -> Vec<Line<'static>> {
+    if output.preview.is_empty() || max_lines == 0 {
         return vec![];
     }
     let mut rows: Vec<_> = output
         .preview
         .rsplit('\n')
-        .take(MAX_PREVIEW_LINES)
+        .take(max_lines)
         .map(|row| snippet(row, width))
         .collect();
     rows.reverse();
@@ -476,7 +495,7 @@ mod tests {
         assert_eq!(line.width(), 40);
         assert!(line.to_string().contains('…'));
         assert!(line.to_string().ends_with("  5.32s"));
-        assert_eq!(line.spans.last().unwrap().style.fg, Some(theme::MUTED));
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(theme::DURATION));
         assert!(
             header("Tests", "✓", theme::PASS, Some(125000), 40)
                 .to_string()

@@ -20,8 +20,9 @@ import { isTerminal, listJobs, readPrivateJson, RunnerStoreError, writePrivateJs
 import { buildJobSubmission, promptSpec } from "./job_submission.js";
 import { nextAfter, scanSlots } from "./schedule.js";
 import {
-  ensureScheduleDir, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
-  type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
+  ensureScheduleDir, jobBelongsToSchedule, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
+  parseSchedulePointer, type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
+  SCHEDULE_FILE_VERSION,
 } from "./schedule_store.js";
 
 /** Slots within this long of `now` are on time: the runner's own tick and a slow start are not "missed". */
@@ -61,7 +62,7 @@ export function submissionFor(record: ScheduleRecord, dueAt: string): { job: Job
     deliverableFiles: record.deliverables.length ? record.deliverables : undefined,
     provider: record.provider,
     budgets: record.budgets,
-    origin: { kind: "schedule", scheduleId: record.id, dueAt },
+    origin: { kind: "schedule", scheduleId: record.id, dueAt, ...(record.instanceId === undefined ? {} : { instanceId: record.instanceId }) },
   });
 }
 
@@ -128,7 +129,7 @@ export class ScheduleEngine {
   /** The record after this pass, or undefined when nothing changed. */
   private step(original: ScheduleRecord, jobs: JobRecord[], now: number): ScheduleRecord | undefined {
     let record = original;
-    const own = jobs.filter((job) => job.origin.kind === "schedule" && job.origin.scheduleId === record.id);
+    const own = jobs.filter((job) => jobBelongsToSchedule(job, record));
     const newest = own[own.length - 1];
     record = this.deliver(record, newest);
 
@@ -143,26 +144,31 @@ export class ScheduleEngine {
   /** A job of this schedule ended: its outcome and a pointer to its receipt, once. */
   private deliver(record: ScheduleRecord, job: JobRecord | undefined): ScheduleRecord {
     if (!job || !isTerminal(job.state)) return record;
-    let pointed: string | undefined;
+    let pointer: ReturnType<typeof parseSchedulePointer> | undefined;
     try {
-      const value = readPrivateJson(this.paths.latest(record.id), { label: "Schedule pointer", owner: this.options.owner }) as { jobId?: string } | undefined;
-      pointed = value?.jobId;
-    } catch {
-      pointed = undefined;
-    }
-    if (pointed === job.id) return record;
-    const runner = this.runner;
+      const value = readPrivateJson(this.paths.latest(record.id), { label: "Schedule pointer", owner: this.options.owner });
+      if (value !== undefined) pointer = parseSchedulePointer(value);
+    } catch { /* repair an unreadable pointer */ }
     let integrationBranch: string | null = null;
     try {
-      integrationBranch = (readPrivateJson(runner.receipt(job.id), { label: "Job receipt", limit: 1024 * 1024 }) as { integration_branch?: string | null } | undefined)?.integration_branch ?? null;
-    } catch {
-      integrationBranch = null;
-    }
-    writePrivateJson(this.paths.latest(record.id), {
-      format: "nexus-schedule-latest", version: 1, scheduleId: record.id, jobId: job.id, receipt: runner.receipt(job.id), outcome: job.state, integrationBranch, at: this.options.now().toISOString(),
+      integrationBranch = (readPrivateJson(this.runner.receipt(job.id), { label: "Job receipt", limit: 1024 * 1024 }) as { integration_branch?: string | null } | undefined)?.integration_branch ?? null;
+    } catch { /* the job's receipt is unavailable */ }
+    const unchanged = pointer?.scheduleId === record.id && pointer.jobId === job.id
+      && pointer.outcome === job.state && pointer.integrationBranch === integrationBranch
+      && pointer.attempts === job.attempts.length;
+    if (!unchanged) writePrivateJson(this.paths.latest(record.id), {
+      format: "nexus-schedule-latest", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, jobId: job.id,
+      receipt: this.runner.receipt(job.id), outcome: job.state, integrationBranch,
+      attempts: job.attempts.length, at: this.options.now().toISOString(),
     });
+    // A later gap takes precedence over a resumed older job.
+    const dueAt = job.origin.kind === "schedule" ? job.origin.dueAt : undefined;
+    const applicable = record.state.lastFire?.jobId === job.id
+      && (!record.state.lastDueAt || !dueAt || Date.parse(record.state.lastDueAt) <= Date.parse(dueAt)
+        || record.state.lastOutcome === "BLOCKED");
+    if (unchanged && (!applicable || record.state.lastOutcome === job.state)) return record;
     this.options.log(`schedule ${record.id}: job ${job.id} ended ${job.state}`);
-    return { ...record, state: { ...record.state, lastOutcome: job.state } };
+    return applicable ? { ...record, state: { ...record.state, lastOutcome: job.state } } : record;
   }
 
   /**
@@ -193,7 +199,7 @@ export class ScheduleEngine {
     const total = summarize(all)!;
 
     // The newest slot is on time when it is within the grace; every slot before it (or every slot) is late.
-    const current = !all.truncated && now - all.last <= grace ? all.last : undefined;
+    const current = now - all.last <= grace ? all.last : undefined;
     let late: ScheduleMissedSummary | null = total;
     if (current !== undefined) {
       late = summarize(scanSlots(original.trigger, anchor, due - 1, current - 1));
@@ -298,7 +304,7 @@ export class ScheduleEngine {
     const entry: ScheduleMissedGap = { ...gap, reason, reportedAt, ...(extra.detail ? { detail: extra.detail.slice(0, 500) } : {}) };
     try {
       writePrivateJson(this.paths.missed(record.id, gap.first), parseScheduleMissedReceipt({
-        format: "nexus-schedule-missed", version: 1, scheduleId: record.id, outcome: "MISSED", reason, count: gap.count, first: gap.first, last: gap.last, ...(gap.truncated ? { truncated: true } : {}), reportedAt,
+        format: "nexus-schedule-missed", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, outcome: "MISSED", reason, count: gap.count, first: gap.first, last: gap.last, ...(gap.truncated ? { truncated: true } : {}), reportedAt,
         action: extra.action, ...(extra.jobId ? { jobId: extra.jobId } : {}), ...(entry.detail ? { detail: entry.detail } : {}),
       }));
       pruneMissedReceipts(this.paths, record.id);

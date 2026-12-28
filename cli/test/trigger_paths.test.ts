@@ -80,7 +80,12 @@ test("the event data block is one escaped line between markers, never longer tha
 test("a spec's bounds are ceilings on the job's budgets", () => {
   const b = triggerBudgets(parseTriggerSpec(JSON.stringify(fileSpec("t", ["a"], { bounds: { maxToolInvocations: 7, maxRounds: 3, maxTurnMinutes: 2 } }))));
   assert.deepEqual({ t: b.maxToolInvocations, s: b.maxTotalSteps, m: b.maxTurnMinutes }, { t: 7, s: 3, m: 2 });
-  assert.ok(b.timeoutMinutes >= b.maxTurnMinutes);
+  assert.equal(b.timeoutMinutes, undefined, "a spec's turn bound does not invent a job deadline");
+});
+
+test("a spec without bounds leaves every job budget unset", () => {
+  const b = triggerBudgets(parseTriggerSpec(JSON.stringify(fileSpec("t", ["a"], { bounds: {} }))));
+  assert.deepEqual(b, { maxTotalSteps: undefined, maxToolInvocations: undefined, maxTurnMinutes: undefined });
 });
 
 test("the trigger state directory and limiter snapshot are protected paths: the agent's file tools cannot reset a limit", () => {
@@ -90,4 +95,15 @@ test("the trigger state directory and limiter snapshot are protected paths: the 
     for (const p of ["runner/nexus-triggers/state.json", "nexus-triggers/release-0123456789abcdef.json", "/home/u/.nexus/runner/nexus-triggers/state.json", "NEXUS-TRIGGERS/state.json"]) assert.equal(sm.isPathProtected(p).protected, true, p);
     assert.equal(sm.isPathProtected("src/triggers.ts").protected, false);
   } finally { fs.rmSync(ws, { recursive: true, force: true }); }
+});
+
+
+test("question marks consume one Unicode code point and recursive stars include newlines", async () => {
+  const { globToRegExp } = await import("../src/core/trigger_paths.js");
+  assert.equal(globToRegExp("src/?.ts").test("src/😀.ts"), true);
+  assert.equal(globToRegExp("src/??.ts").test("src/😀.ts"), false);
+  assert.equal(globToRegExp("src/**/*.ts").test("src/a\nb/x.ts"), true);
+  assert.equal(globToRegExp("src/**/*.ts").test("src/x.ts"), true);
+  assert.equal(globToRegExp("src/*.ts").test("src/a/x.ts"), false);
+  assert.equal(globToRegExp("src/x.ts").test("src/xXts"), false);
 });

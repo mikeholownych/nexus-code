@@ -4,6 +4,7 @@ import { domainToASCII } from "node:url";
 /** Registry and source hosts available through the default sandbox proxy policy. */
 export const DEFAULT_SANDBOX_NETWORK_HOSTS = Object.freeze([
   "registry.npmjs.org",
+  "registry.yarnpkg.com",
   "pypi.org",
   "files.pythonhosted.org",
   "index.crates.io",

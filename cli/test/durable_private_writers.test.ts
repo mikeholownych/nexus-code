@@ -1,12 +1,14 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js"; // the trust store of the run's shared home belongs to the other test files too
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
+import { withFileWriteFault } from "./helpers/write_fault.js";
 import { setCredentialAuthority } from "../src/client.js";
-import { writePrivateFile } from "../src/core/durable_file.js";
+import { appendLinesDurably, appendPrivateFile, readArchiveLines, writePrivateFile } from "../src/core/durable_file.js";
 import { saveCredential, credentialsPath } from "../src/credentials.js";
 import { getTrustStorePath, setWorkspaceTrusted } from "../src/workspace_trust.js";
 
@@ -77,8 +79,6 @@ test("writePrivateFile retries short writes before atomically renaming the file"
 test("workspace trust writes are private, atomic and synced", () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trust-durable-"));
   const file = getTrustStorePath();
-  const previous = fs.existsSync(file) ? fs.readFileSync(file) : undefined;
-  const previousMode = previous ? fs.statSync(file).mode & 0o777 : undefined;
   try {
     const { fsyncs } = withFsyncCount(() => setWorkspaceTrusted(workspace, true));
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
@@ -87,11 +87,90 @@ test("workspace trust writes are private, atomic and synced", () => {
     assert.ok(JSON.parse(fs.readFileSync(file, "utf8")).trustedPaths.includes(fs.realpathSync(workspace)));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
-    if (previous) {
-      fs.writeFileSync(file, previous, { mode: previousMode });
-      fs.chmodSync(file, previousMode!);
-    } else {
-      fs.rmSync(file, { force: true });
-    }
+  }
+});
+
+function archiveFixture(): { dir: string; file: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-archive-append-"));
+  return { dir, file: path.join(dir, "task.history.jsonl"), cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+const archiveLine = (compactionId: string, content: string) => JSON.stringify({ archivedAt: "t", compactionId, message: { role: "user", content } });
+
+test("appendLinesDurably completes a short write of a multi-message group that splits a multibyte character", () => {
+  const { file, cleanup } = archiveFixture();
+  try {
+    const lines = [archiveLine("c1", "first 🌍 message"), archiveLine("c1", "second é message"), archiveLine("c1", "third")];
+    // Every write is capped at eight bytes, the failing case from the defect report.
+    withFileWriteFault(file, (_call, requested) => Math.min(8, requested), () => appendLinesDurably(file, lines));
+    assert.equal(fs.readFileSync(file, "utf8"), `${lines.join("\n")}\n`);
+    const read = readArchiveLines<{ content: string }>(file);
+    assert.equal(read.unreadableLines, 0);
+    assert.deepEqual(read.messages.map((m) => m.content), ["first 🌍 message", "second é message", "third"]);
+  } finally { cleanup(); }
+});
+
+test("appendLinesDurably fails on zero progress and on an error after a prefix instead of reporting success", () => {
+  const { file, cleanup } = archiveFixture();
+  try {
+    const line = archiveLine("c1", "payload");
+    assert.throws(() => withFileWriteFault(file, () => 0, () => appendLinesDurably(file, [line])), /complete/i);
+    const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+    assert.throws(
+      () => withFileWriteFault(file, (call, requested) => (call === 0 ? Math.min(8, requested) : eio), () => appendLinesDurably(file, [line])),
+      /EIO/,
+    );
+  } finally { cleanup(); }
+});
+
+test("appendLinesDurably preserves old bytes and separates records after an intact last line, a torn tail, a clean file and an empty file", () => {
+  const cases: Array<{ name: string; existing: string | undefined; unreadable: number; before: string[] }> = [
+    { name: "intact last record without a newline", existing: archiveLine("c0", "kept"), unreadable: 0, before: ["kept"] },
+    { name: "torn JSON fragment", existing: `${archiveLine("c0", "kept")}\n{"archivedAt":"t","compactionId":"c0","mess`, unreadable: 1, before: ["kept"] },
+    { name: "clean file ending in a newline", existing: `${archiveLine("c0", "kept")}\n`, unreadable: 0, before: ["kept"] },
+    { name: "empty file", existing: "", unreadable: 0, before: [] },
+    { name: "missing file", existing: undefined, unreadable: 0, before: [] },
+  ];
+  for (const item of cases) {
+    const { file, cleanup } = archiveFixture();
+    try {
+      if (item.existing !== undefined) fs.writeFileSync(file, item.existing, { mode: 0o600 });
+      appendLinesDurably(file, [archiveLine("c1", "new one"), archiveLine("c1", "new two")]);
+      const raw = fs.readFileSync(file, "utf8");
+      assert.ok(raw.startsWith(item.existing ?? ""), `${item.name}: existing bytes are preserved`);
+      const read = readArchiveLines<{ content: string }>(file);
+      assert.equal(read.unreadableLines, item.unreadable, `${item.name}: damage is counted, not merged into the new group`);
+      assert.deepEqual(read.messages.map((m) => m.content), [...item.before, "new one", "new two"], `${item.name}: count and order`);
+      assert.equal(raw.endsWith("\n"), true);
+    } finally { cleanup(); }
+  }
+});
+
+test("appendPrivateFile completes short writes of Unicode strings and sliced buffer views, with sync on and off (D473)", () => {
+  for (const durable of [false, true]) {
+    const { file, cleanup } = archiveFixture();
+    try {
+      const text = "héllo 🌍 wörld\n";
+      const backing = Buffer.from("XXXX" + "view of the bytes 🌍\n" + "YYYY");
+      const view = backing.subarray(4, backing.length - 4);
+      withFileWriteFault(file, (_call, requested) => Math.min(2, requested), () => {
+        appendPrivateFile(file, text, { durable });
+        appendPrivateFile(file, view, { durable });
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), `${text}view of the bytes 🌍\n`);
+    } finally { cleanup(); }
+  }
+});
+
+test("appendPrivateFile fails on zero progress and on an error after a prefix instead of returning normally (D473)", () => {
+  for (const durable of [false, true]) {
+    const { file, cleanup } = archiveFixture();
+    try {
+      assert.throws(() => withFileWriteFault(file, () => 0, () => appendPrivateFile(file, "abcdef\n", { durable })), /complete/i);
+      assert.equal(fs.readFileSync(file, "utf8"), "");
+      const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+      assert.throws(() => withFileWriteFault(file, (call, requested) => (call === 0 ? Math.min(2, requested) : eio), () => appendPrivateFile(file, Buffer.from("abcdef\n"), { durable })), /EIO/);
+      assert.equal(fs.readFileSync(file, "utf8"), "ab", "the prefix that reached the file is not claimed as a complete append");
+    } finally { cleanup(); }
   }
 });

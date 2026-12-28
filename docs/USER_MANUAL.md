@@ -58,8 +58,8 @@ Free-text task execution requires the explicit `nexus run "<prompt>"` subcommand
 ### `nexus run --json`
 `nexus run --json` (or `--output json`) writes exactly one JSON document to stdout and nothing else; progress and diagnostics go to stderr. The document is a contract for scripts and CI:
 
-- Its first member is `schema_version` (an integer, now `1`). Adding an optional member keeps the version; removing or renaming a member, or changing a member's type or meaning, raises it. Ignore members you do not know, and refuse a `schema_version` you do not know.
-- The schema is published as `docs/protocol/run-result-v1.schema.json` (JSON Schema draft 2020-12), generated from the types in `cli/src/run_contract.ts`; each change is recorded in `docs/protocol/RUN_RESULT_VERSIONS.json` (see `docs/protocol/README.md`).
+- Its first member is `schema_version` (an integer, now `2`). Adding an optional member keeps the version; removing or renaming a member, or changing a member's type or meaning, raises it. Ignore members you do not know, and refuse a `schema_version` you do not know.
+- The schema is published as `docs/protocol/run-result-v2.schema.json` (JSON Schema draft 2020-12), generated from the types in `cli/src/run_contract.ts`; each change is recorded in `docs/protocol/RUN_RESULT_VERSIONS.json` (see `docs/protocol/README.md`).
 - A task that ran to an ending, whatever the ending, prints a **result**: `schema_version`, `taskId`, `success`, `status` (`completed`, `failed` or `interrupted`), `prompt`, `output`, `plan`, `milestones`, `candidateId`, `candidateIdentity`, `validationReceipts`, `worktreeBinding`, `tokenStats`, `durationMs`, `error` (when the task raised one), `logs`, `turn` (the authoritative ending: `turn.execution`, `turn.outcome`, `turn.reason`), `exitCode` (the process exit code), and `cloudUsage` when a cloud provider was used.
 - A run that throws before it has a result (for example `--resume <id>` of a task with no saved state) prints an **error document** instead: `schema_version`, `taskId`, `success` (`false`), `status` (`failed`), `prompt`, `output`, `plan`, `milestones`, `validationReceipts`, `tokenStats`, `durationMs` and `error`. It has no `turn` and no `exitCode`: that is how to tell it from a result.
 - A usage error (exit code 2 before the run starts) prints its message on stderr and nothing on stdout.
@@ -122,16 +122,26 @@ To run it on pull requests, see [Using `nexus verify` in CI](VERIFY_IN_CI.md): t
 
 Another harness can ask for the same verdict over MCP: `nexus serve-mcp` offers it as the tool `nexus_verify`, with the verifier, deliverables, base and sandbox fixed by whoever started the server (see [MCP_GUIDE.md](MCP_GUIDE.md), section 4).
 
+**The whole gate, without a prompt: `--ci`.** Plain `nexus verify` judges the change by the verifier. `--ci` also applies what an interactive session needs before it records a worktree receipt: the checks that [project rules](RULES_SYSTEM_V1_4_2.md) require for the changed files, and any mandatory review. It never prompts and never calls a model, and it writes no receipt: what it cannot establish ends `BLOCKED`.
+
+| Option (needs `--ci`) | Effect |
+|---|---|
+| `--stage test` or `release` | The rule stage to certify (default `test`; `release` includes the test rules). |
+| `--approve-rule-checks` | Approve the commands that rules require. `--yes` also does. Without either, a required command is not run and the result is `RULE_CHECK_UNAPPROVED`. |
+| `--require-review` | Block unless this machine holds an authenticated receipt with an accepted review of exactly this commit and tree. Work whose last receipt on this branch had such a review needs one without the option. |
+
+A rule check runs on a fresh copy of the change, in the same sandbox and with the same deadline as the verifier. A rule that asks for the verifier's own command is answered by that run. Without `--head`, the rules are the ones on disk, ignored files included; with `--head`, the ones in that commit. A change that edits or removes a rule covering it ends `RULE_PLAN_CHANGED`; after reading the edit, approve it with `--approve-verification-edit <rule file>`, which never leaves the change `VERIFIED`. The result's `ci.proof` is the manifest an interactive receipt would name, and `ci.normalizedProofSha256` is equal for two runs that established the same thing about one candidate. A receipt key is never needed to run rule checks and must not be copied to a CI machine: only a review needs it, on the machine that recorded the review.
+
 #### Exit codes of `nexus verify`
 | Code | Name | When |
 |---|---|---|
 | 0 | `verified` | `VERIFIED`: the change is shown by evidence independent of it. |
-| 1 | `failed` | `UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, or the head changed the verifier's own definition so it was not run. |
+| 1 | `failed` | `UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, a check that a project rule requires failed (`--ci`), or the head changed the verifier's own definition so it was not run. |
 | 1 | `error` | `UNVERIFIED` with reason `INTERNAL_ERROR`: `nexus verify` itself could not finish, so nothing was established. |
 | 1 | `option_parse` | The command line could not be parsed: an unknown option or an option without its value (the option parser exits before the command runs; no JSON document). |
 | 2 | `unverified` | `REGRESSION_FREE` (the tests pass without showing the change), or `UNVERIFIED` because there is no verifier, no test executed, base and head are the same tree, or an enforced type-check project of the base has no counterpart in the head. |
 | 2 | `usage` | A usage error: not a Git working tree, a base or head that does not name a commit, or an invalid option value or combination. |
-| 3 | `blocked` | `BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence. |
+| 3 | `blocked` | `BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence. With `--ci` also: a check that a project rule requires is not approved, the change edits a rule that covers it, the rules cannot be read completely, the candidate changed while it was verified, or a mandatory review has no authenticated evidence on this machine. |
 | 130 | `interrupted` | Interrupted (SIGINT or SIGTERM). The signal is acted on when the running verifier process ends; a second signal exits at once and may leave no JSON document. |
 
 Only `VERIFIED` exits 0. An empty change is not a success: you chose the base. Codes 1 and 2 each have several meanings; with `--json`, read `verdict`, `outcome` and `reason` in the document.
@@ -516,7 +526,9 @@ Press `<TAB>` at any prompt to autocomplete slash commands and directory paths.
 ### Long tasks: bounded automatic continuation
 
 `--max-steps` (default 30) is a segment: at each segment boundary the turn writes a durable checkpoint and continues
-on its own. The objective has a finite default ceiling of 500 total steps and each invocation has a 480-minute ceiling.
+on its own. Interactive, autonomous, delegated, goal and resumed work has no default turn or time limit.
+Use `--max-turns N` or `--time-limit MINUTES` for a finite run. See [execution settings](COMPACTION_AND_CONTINUITY.md)
+for operator TOML, active time accounting, resumptions and how goal runs are counted.
 Operator overrides are bounded at 5,000 steps and 4,320 minutes. A turn also stops on completion, cancellation, demonstrated lack
 of progress (`--stagnation-steps`, default 12 consecutive steps without progress, or a repeated action on an unchanged
 workspace after two recovery notes), an actionable failure, or a limit **you** set (`--max-total-steps`,
@@ -525,14 +537,14 @@ rewrites and timestamp-only output changes do not count, and a retry after a rea
 transient failures are spaced with backoff instead of being treated as loops. `--no-continuation` restores the
 single-segment turn. Tracking (cumulative steps, loops, failed approaches, compactions) belongs to the objective and
 survives compaction, follow-ups ("continue") and `/resume`; the total-step budget is shared with in-turn delegated
-helpers. The time limit currently applies to each active invocation and is not accumulated across process restarts.
+helpers. The invocation limit restarts on resume. An optional `--max-task-minutes` limit counts recorded execution across invocations.
 See `docs/COMPACTION_AND_CONTINUITY.md`.
 
 A single model response may request at most 16 tool calls. A larger batch is rejected in full before any of its calls
 run, and Nexus reports the rejection in the next model context. This bounds tool fan-out from one response; it does
 not replace the objective-wide step budget.
 
-The objective also has a durable tool-dispatch ceiling: 1,000 calls by default, configurable with
+An optional durable tool-dispatch ceiling can be set with
 `--max-tool-invocations` or `NEXUS_MAX_TOOL_INVOCATIONS` up to 10,000. It applies even when automatic continuation is
 disabled. The first run saves its ceiling with the objective; later runs may lower it but cannot raise or renew it.
 Older objectives without a complete dispatch history retain an explicitly incomplete count, so the displayed total is
@@ -588,7 +600,15 @@ dependency/environment markers, same process).
 `/compact [--llm]` during work is queued (acknowledged at once) and runs once the current inference and its tool
 batch — approvals included — have settled, before the next request; its outcome is reported for its request. Every
 compaction archives the originals first, then writes the task state and the session; a write failure is reported
-and never shown as success. The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
+and never shown as success.
+
+Before anything is compacted, a request that nears the context window drops the oldest large tool results first: each is
+replaced in the request by a one-line marker with an id, and the agent gets the exact output back with `read_tool_output`.
+The conversation, its archive and the verification evidence keep the full text, no model call is spent, and the latest
+steps, the latest command output and the latest failure are always sent whole. `NEXUS_TOOL_OUTPUT_MASK_TOKENS=<n>` instead
+replaces every older result above `n` tokens from the start; `0` or `off` turns this off.
+
+The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
 llama.cpp (`/props` `n_ctx`), LM Studio (`/api/v0/models` `loaded_context_length`), Ollama (`/api/show` `num_ctx` or
 `model_info.*.context_length`), or gateway capability advertisements, else from `--context-limit` (`NEXUS_CONTEXT_LIMIT`)
 or the labelled 65536 default (`client_default`). `/status` and `nexus doctor` show both with their source (`provider_advertised`,
@@ -608,11 +628,17 @@ nexus (qwen2.5-coder) my-app ❯ !npm test
 
 `/team <role|full> <task>` runs the roles as a durable operation: work units with dependencies, saved under `~/.nexus/tasks/`. `/goal <objective>` is the same operation with a fixed objective and a requirement ledger; `/goal status|list|show|pause|resume|cancel|requirements|evidence` manage it. Both survive a restart. `nexus operation status|resume|budget` works on the same records.
 
-- **A goal is complete only with a receipt.** The model saying it is done does nothing. A goal is `COMPLETE` when its verifier passed with executed tests, an independent reviewer on another model accepted, and every requirement is verified or descoped and accepted by you. Otherwise it stays `BLOCKED` and says what is missing.
+- **A goal is complete only with a receipt.** The model saying it is done does nothing. A goal is `COMPLETE` when its verifier passed with executed tests, an independent reviewer on another model accepted, and the ledger is closed. An implemented feature can close under the overall verifier and independent review; constraints and invariants require their own verification or operator acceptance. Operator requirements that are descoped require your acceptance. Otherwise it stays `BLOCKED` and says what is missing.
 - **A goal left running by a dead process resumes PAUSED.** Nexus records the driver as pid, host, kernel start time and boot id. The goal counts as being driven only when all four are present and name a live process on this host. A killed process, a reused pid, a reboot, another host, a record from an older build, or a hand-edited record all read `PAUSED` with the reason, in `/goal status`, `/goal list` and `nexus operation status`, and again when driven. Nothing runs until you resume it. Driver identity is read from `/proc`, so off Linux an interrupted goal always pauses.
+- **Resume an owned goal.** Use `/goal resume <goal-id>` or `nexus operation resume <goal-id>` for explicit recovery. Interactive `--resume <session-id>` restores a conversation and `--continue` selects the latest conversation in the current workspace. These flags are mutually exclusive. An attached active goal can continue after its identity, routes, limits and evidence are revalidated. Paused, blocked and terminal goals require explicit handling. Uncertain dispatched actions are not automatically repeated.
+- **Verified goals require a linked Git worktree.** Start with `/goal --verify "<command>" <objective>` in a linked worktree on a branch. Nexus signs the goal manifest and exact worktree receipt using the operator receipt key. Changes to the tree, scope, receipt or key invalidate current verification. A historical completion remains visible. `/goal status` then says that the receipt is unconfirmed and does not report success. Restore the original key or start a freshly verified goal if the key is lost. The TUI shows progress in the inspector, which can be toggled with Ctrl+B.
 - **Stalls are counted by failure, not by turns.** The same failure three times blocks the unit as `NOT_CONVERGING`.
+- **Goal checks and limits.** Use `/goal --verify "<command>" --max-turns 10 --max-tokens 20000 --timeout 30m --check-timeout 5m <objective>` to set explicit limits. Repeat `--verify` for multiple checks. A check must execute qualifying tests against the candidate; a successful command with no qualifying evidence cannot seal the goal. The check timeout requires a verification command. Inspect `/goal evidence <id>` for the recorded outcome. Repeated nonprogress can pause a goal on the second comparable failure; inspect the reason, then allow one more attempt with `/goal resume <id> --retry`. If you repaired the workspace yourself, use `/goal resume <id> --rebaseline` to adopt its current state as the new baseline; earlier verification evidence then no longer counts. Reserved tokens count against the remaining budget.
 - **Token cap.** `NEXUS_OPERATION_MAX_TOTAL_TOKENS` sets a cap when an operation is planned. Change it later with `nexus operation budget <id> --max-total-tokens <n|none>`; the change is written to the operation's journal (who, when, old, new) and applies from the next dispatch. It refuses while another process is driving the operation and does not resume a paused goal. The cap is checked before each dispatch, so a batch that is already running, and the units dispatched together in one batch, can pass it: it bounds new work, not tokens already in flight.
-- **Goal state is not tamper-proof against your own shell.** The agent's file tools refuse `~/.nexus/tasks` (or `$NEXUS_STATE_DIR/tasks`), including through a symlink or a hard link to any file below it. `--sandbox` (Bubblewrap, Docker, or macOS Seatbelt) hides the whole `~/.nexus` directory, creating it first if needed, so a sandboxed command can neither read, change nor rename it, even when the workspace is your home directory or its parent or contains the state directory (the directories above it are pinned so they cannot be renamed either). It refuses to start when `NEXUS_STATE_DIR` reaches the directory through a symlink inside the workspace, or when the workspace is the state directory itself. A command run without `--sandbox` has your rights and can rewrite a goal's state, caps and stall counts; the command check does not stop it. The files are mode 0600; there is no signature. Use `--sandbox` for work you do not trust.
+- **Review individual hunks.** Use `/diff hunk comment <id> <text>` or `/diff hunk reject <id>` on a displayed hunk. Preview a rejection with `/diff hunk preview <id>`, then request the approved edit with `/diff hunk apply <id>` using the confirmation ID from the preview, not the hunk ID. Keep that confirmation ID: `/diff hunk undo <confirmation-id>` reverses the applied edit. Use `/diff hunk withdraw <hunk-id> <reason>` to withdraw a rejection; the reason is required. Changed content requires a fresh preview and verification.
+- **Model routes.** In the operator's `nexus.toml`, configure `[routing.roles.<role>]` with `provider` and `model` strings. Roles are `planning`, `coding`, `search`, `memory`, `shell_summary` and `goal_review`. Unconfigured roles use the normal route. An unavailable configured route does not authorize a different provider. Independent goal review still requires an eligible separate model.
+- **Child context.** Delegates receive a bounded snapshot of eligible project memory for their role and scope. Changed sources can invalidate a proposed finding; review suggestions before promoting them with `/knowledge`. Open the child detail view in the TUI to inspect progress, decisions and approvals.
+- **Goal state still needs protection.** The agent's file tools refuse `~/.nexus/tasks` (or `$NEXUS_STATE_DIR/tasks`), including through a symlink or a hard link to any file below it. `--sandbox` (Bubblewrap, Docker, or macOS Seatbelt) hides the whole `~/.nexus` directory, creating it first if needed, so a sandboxed command can neither read, change nor rename it, even when the workspace is your home directory or its parent or contains the state directory (the directories above it are pinned so they cannot be renamed either). It refuses to start when `NEXUS_STATE_DIR` reaches the directory through a symlink inside the workspace, or when the workspace is the state directory itself. A command run without `--sandbox` has your rights and can rewrite goal state or access the receipt key. The signed receipt authenticates its bound manifest. Use `--sandbox` for work you do not trust.
 
 ### Reviewed batch plans
 
@@ -650,7 +676,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 | `/checkpoint diff <id>` | View file diff between current workspace and a checkpoint |
 | `/checkpoint prune [keep]` | Prune older checkpoints, retaining the latest N (default: 5) |
 | `/checkpoints` | List all saved workspace rollback snapshots |
-| `/undo` | Roll back workspace changes to the last checkpoint |
+| `/undo` | Restore the files that the last turn's file tools changed. Files changed by shell commands or by you are left alone |
 | `/diff` | Display colored syntax-highlighted git diff |
 | `/git` | Show uncommitted files and git status |
 | `/commit [msg]` | Generate or execute Conventional Commit from staged changes |
@@ -668,7 +694,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 | `/tokens` | Display visual BPE token accounting gauge and context breakdown |
 | `/onboard` | Scan workspace tech stack and generate customized `AGENTS.md` & diagram |
 | `/test [filter]` | Auto-detect and run test suite with compiler diagnostic parsing |
-| `/init` | Scaffold `AGENTS.md` project rules file |
+| `/init` | Create `AGENTS.md` in a trusted folder; `--preview` shows what would be created and `--rules` also adds rule files for development and tests |
 | `/model [name]` | Inspect or switch active model |
 | `/shell [bash\|zsh]` | Switch execution shell |
 | `/cd <path>` | Switch active workspace directory |
@@ -683,7 +709,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 
 Nexus Code provides high-performance tools executed via compiled native 64-bit Rust ELF, persistent JSON-RPC stdio daemon, and async Tokio runtime:
 
-1. **`read_file`**: Read file lines with line numbering and range slices, bounded to 8 MB.
+1. **`read_file`**: Read file lines with line numbering and range slices, bounded to 8 MB. A line read without `end_line` stops at 32 KiB and `next_start_line` says where to continue. A line that does not fit by itself returns an error that says how to read it by bytes. An explicit `end_line` returns the whole range.
 2. **`batch_read`**: Read multiple files in parallel in a single turn.
 3. **`file_tree`**: Render directory tree hierarchy respecting `.gitignore`.
 4. **`file_info`**: Inspect file size, permissions, line count, binary status, and modified timestamps.
@@ -756,12 +782,9 @@ Operation defaults can be set in the operator-owned `~/.config/nexus/config.json
 {
   "version": 1,
   "operationPolicy": {
-    "maxWaitMs": 43200000,
     "unknownResumeBudget": 2,
-    "maxRunsPerUnit": 25,
     "minWaitMs": 1000,
     "maxTotalTokens": 1000000,
-    "maxTotalActiveMs": 14400000,
     "maxInferenceCalls": 1000,
     "maxToolInvocationsPerUnit": 1000
   }
@@ -773,30 +796,21 @@ The file is read only from the operator's home directory; a repository-level `ne
 The equivalent environment settings are:
 
 ```sh
-NEXUS_OPERATION_MAX_WAIT_MS=43200000
 NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET=2
-NEXUS_OPERATION_MAX_RUNS_PER_UNIT=25
 NEXUS_OPERATION_MIN_WAIT_MS=1000
 NEXUS_OPERATION_MAX_TOTAL_TOKENS=1000000
-NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS=14400000
 NEXUS_OPERATION_MAX_INFERENCE_CALLS=1000
 NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT=1000
 ```
 
-These values configure the maximum time an operation waits without runnable work, the automatic replay budget after
-an unknown execution outcome, the per-unit run limit, and the minimum delay between wait wake-ups.
-`maxTotalTokens` limits cumulative reported usage plus conservative pre-dispatch estimates; estimates are reservations,
-not provider-reported usage. `maxTotalActiveMs` is a finite active wall-time limit in milliseconds (up to 259,200,000 ms,
-72 hours). `maxInferenceCalls` caps all provider submissions across operation units and resumes (up to 10,000).
-`maxToolInvocationsPerUnit` caps tool dispatches for each unit (from 1 to 10,000). This cap is operator-only: project
-operation specifications cannot set or raise it. If changed after an operation starts, use the audited
-`nexus operation budget <id> --max-tool-invocations-per-unit <n>` command.
-Values must be safe integers; wait values and the run limit must be positive, while the unknown-resume budget may be
-zero. Each wait value is capped at 2,147,483,647 ms, the maximum delay supported by Node.js timers, and the minimum
-wait may not exceed the maximum wait. Malformed or unsupported operator configuration in `~/.config/nexus/config.json` prevents client commands that load this file from starting, with a `Configuration error` naming the problem. `nexus doctor` and `nexus check` remain available for recovery guidance, as do `--help` and `--version` requests. Run `nexus doctor`, then fix or remove `~/.config/nexus/config.json` as directed.
-Project `.env` files cannot set these operator-owned values. A policy explicitly supplied in an operation
-specification can override scheduling defaults for that operation, subject to the same wait-interval consistency
-check; `maxToolInvocationsPerUnit` remains operator-only and is rejected in project specifications. Invalid
+Use the CLI or the operator's `[execution]` table for new time and turn limits. Legacy
+`maxWaitMs`, `maxRunsPerUnit` and `maxTotalActiveMs` settings in JSON or the environment are
+validated for compatibility and ignored as execution defaults. Existing operations retain saved policy.
+An explicit `nexus operation budget` amendment applies to the chosen operation.
+
+`unknownResumeBudget` governs replay after an unknown execution outcome. `minWaitMs` spaces wake-ups.
+`maxTotalTokens` limits reported usage plus conservative reservations. `maxInferenceCalls` caps
+provider submissions across units and resumes. `maxToolInvocationsPerUnit` is operator-only and is rejected in project specifications. Invalid
 effective settings are reported when an operation is created; a specification override can repair otherwise
 contradictory operator wait defaults for that operation. Already persisted operations keep their stored policy
 when resumed.
@@ -837,9 +851,10 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
   - replaces `$HOME` with an empty tmpfs (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/nexus` are not visible, also when the workspace is `$HOME`) and binds back, read-only, only toolchain directories (`~/.cargo`, `~/.rustup`, `~/.nvm`, `~/.local/bin`, `~/.npm`, `~/.cache/pip`, `~/go/pkg`, `PATH` entries under `$HOME`). Extend the list with `NEXUS_SANDBOX_HOME_READONLY` (comma-separated paths, operator environment or `config.env` only). Cargo credential files, `/run/user/<uid>` and the docker socket are hidden. `nexus doctor` prints the effective mounts.
   - starts commands with the scrubbed command environment only (see below);
   - has **no network by default**. Opt in with `--sandbox-network` or `NEXUS_SANDBOX_NETWORK=1` in the operator environment; `--yes` does not enable it, and `--read-only` is always offline. In review mode the approval prompt states whether the sandbox has network access.
+  - keeps **Git's settings and hooks read-only** (bwrap, Docker and Seatbelt): `.git/config`, `.git/hooks`, files the configuration includes from the workspace, and the same files of submodules and linked worktrees. Git runs programs these files name, and Nexus runs Git outside the sandbox. Commits, branches, merges and stashes still work in an ordinary checkout; in a linked worktree under Bubblewrap the repository's whole Git directory is read-only, so `git add` and `git commit` fail there too: run them in your own terminal, or let Nexus commit. `git config`, `git remote add`, `git submodule add` and the tracking part of `git push -u` do not; the result's `sandbox_note` says so. Run those in your own terminal, or use `git -c name=value` for one command. See [SANDBOX_PROFILES.md](SANDBOX_PROFILES.md#git-settings-and-hooks).
   - runs commands in a PID namespace with a fresh `/proc` (host processes are invisible) and kills them when the runner exits (`--unshare-pid`, `--die-with-parent`).
   - Docker (`--sandbox docker`): a digest-pinned image (`alpine:3.23@sha256:...`, constant `DOCKER_SANDBOX_IMAGE`; override with the operator setting `NEXUS_SANDBOX_DOCKER_IMAGE`, which must be `name@sha256:<64 hex>` or no container starts), run as your uid:gid with `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 512`, a read-only root and a 256 MB tmpfs `/tmp`, no network unless `--sandbox-network` / `NEXUS_SANDBOX_NETWORK=1`, the scrubbed environment only (`--env` per variable), and credential paths masked when the workspace is, contains or sits above `$HOME`. Commands that wrote outside the workspace and `/tmp`, relied on root, or used the network now fail in Docker mode.
-  - **Residual holes (documented, not closed by profiles):** broad host reads under write profiles (`/` is read-only bound outside masked HOME), writable workspace `.git`/ignored trees such as `node_modules`, readable toolchain directories under HOME, no seccomp filter under bwrap, commands run as the operator's user, and MCP servers/plugins are not sandboxed. `:network` adds unrestricted egress. `:read-only` keeps workspace contents readable. Under engine `auto` with no usable engine, the native worker can run unconfined while commands are refused.
+  - **Residual holes (documented, not closed by profiles):** broad host reads under write profiles (`/` is read-only bound outside masked HOME), writable ignored trees such as `node_modules` and the rest of the workspace `.git` (objects, refs, index), readable toolchain directories under HOME, system calls outside the seccomp deny list under bwrap, commands run as the operator's user, and MCP servers/plugins are not sandboxed. `:network` adds egress to the hosts the bwrap proxy allows. `:read-only` keeps workspace contents readable. Under engine `auto` with no usable engine, the native worker can run unconfined while commands are refused.
   - **Limits:** under `--sandbox`, files outside `$HOME` stay readable (the host root is bound read-only), for example other users' home directories and world-readable system files. The sandbox does not protect against a command you approve while the network opt-in is on.
   - **Named profiles:** `--sandbox :workspace`, `:read-only` and `:network` (optionally `bwrap:` / `docker:` first) name the settings above; they grant nothing and the effective one is shown by `nexus doctor`, `/status` and the TUI status line. Sandbox denial receipts and flight events carry the selected profile when known. See [SANDBOX_PROFILES.md](SANDBOX_PROFILES.md) for the mapping and residual holes.
 - **Command Environment Scrubbing**: `run_command` no longer inherits credentials from the Nexus process, with or without `--sandbox`. Variables set in `~/.config/nexus/config.env`, names that look like credentials (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `AWS_*`, `GH_TOKEN`, `SSH_AUTH_SOCK`, ...) and proxy URLs with embedded credentials are removed. To pass a variable through deliberately, list its name in `NEXUS_COMMAND_ENV_PASSTHROUGH` (comma-separated, trailing `*` for a prefix; operator environment or `config.env` only, never a project `.env`). Commands that relied on `SSH_AUTH_SOCK`, `GH_TOKEN` and similar must now opt in. **Limit:** without `--sandbox` the command runs as your user: it can still read your files (`~/.config/nexus/config.env`, `~/.ssh`) and its parent processes' environment through `/proc/<pid>/environ`. Use `--sandbox` to hide host processes and `$HOME`.
@@ -851,7 +866,7 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
   - Workspace plugins (`.nexus/plugins/`, `plugins/`).
   - Workspace skills (`skills/`, `.nexus/skills/`, `.claude/skills/`).
   - Workspace knowledge graph (`.nexus/knowledge.json`).
-  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). In an untrusted workspace:
+  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). Several Nexus processes can change the list at once without losing each other's changes. A list that cannot be read trusts nothing: `nexus trust` names the file and the problem, changes nothing and exits 1 until you fix or remove the file. In an untrusted workspace:
   - Project instructions are not injected into the agent prompt.
   - Workspace MCP servers and plugins are not loaded.
   - Workspace skills are not loaded into context; `/skills` lists them as "untrusted (not loaded)". Attempting to use `/skill <name>` or the `activate_skill` tool on an untrusted skill is refused with: `Skill '<name>' belongs to an untrusted workspace. Run 'nexus trust .' to trust this workspace.`.
@@ -892,7 +907,7 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
 
 ## 5. Detached background jobs
 
-The experimental Linux runner lets an unattended job continue after its submitting CLI exits. Jobs use a fresh worktree pinned to the submitted `HEAD`, bounded budgets and a deadline, and a stricter approval policy. The default is read-only; `--allow-worktree-write` is limited to the job's sandboxed worktree. Jobs never use auto-approval and are not merged automatically. A required decision leaves the job `BLOCKED` for you to inspect. Install and run the supervised service with `nexus runner install-unit` and `systemctl --user`; see [`RUNNER.md`](RUNNER.md) for setup, commands, recovery and limits.
+The experimental Linux runner lets an unattended job continue after its submitting CLI exits. Jobs use a fresh worktree pinned to the submitted `HEAD`, optional budgets and an optional deadline, and a stricter approval policy. The default is read-only; `--allow-worktree-write` is limited to the job's sandboxed worktree. Jobs never use auto-approval and are not merged automatically. A required decision leaves the job `BLOCKED` for you to inspect. Install and run the supervised service with `nexus runner install-unit` and `systemctl --user`; see [`RUNNER.md`](RUNNER.md) for setup, commands, recovery and limits.
 
 ### Schedules
 

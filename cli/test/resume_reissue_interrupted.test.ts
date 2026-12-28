@@ -92,9 +92,10 @@ test("I-EFFECT-3: an identical call after an interrupted one is refused, not re-
   assert.match(toolText, /interrupted with an unknown outcome/);
 });
 
-test("I-EFFECT-3: a different call after an interrupted one still runs", async () => {
-  const { lines } = await scenario("different");
-  assert.deepEqual(lines, ["ran", "other"]);
+test("I-EFFECT-3: a different mutation after an interrupted one is blocked until reconciled", async () => {
+  const { lines, toolText } = await scenario("different");
+  assert.deepEqual(lines, ["ran"]);
+  assert.match(toolText, /prior interrupted operation|durable operation start could not be recorded/i);
 });
 
 test("I-EFFECT-3: legacy interrupted records without an argument hash fail closed for the same tool", async () => {

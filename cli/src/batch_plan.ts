@@ -18,6 +18,7 @@ import { withStateStoreGuard } from "./core/state_store_guard.js";
 import { parseStrictJson } from "./core/strict_json.js";
 import { trustedGitArgs } from "./git.js";
 import { isPathWithin } from "./path_within.js";
+import { MAX_INTEGRATION_CHECKS, parseOperationVerificationChecks } from "./core/operation_verification.js";
 
 export const MAX_BATCH_PLAN_BYTES = 256 * 1024;
 const MAX_UNITS = 32;
@@ -173,7 +174,7 @@ function checks(label: string, value: unknown, workspace: string | undefined): P
       id: text(`${label}.id`, check.id, 64, UNIT_ID),
       command: prose(`${label}.command`, check.command, 1000),
       cwd: workspacePath(`${label}.cwd`, check.cwd, workspace, true),
-      expectation: prose(`${label}.expectation`, check.expectation),
+      expectation: prose(`${label}.expectation`, check.expectation, 500),
       timeoutSeconds: integer(`${label}.timeoutSeconds`, check.timeoutSeconds, 1, 300),
       required,
       ...(changedPaths ? { when: { changedPaths } } : {}),
@@ -293,6 +294,18 @@ function normalizeBatchPlan(value: unknown, root?: string): BatchPlan {
   if (!plan.checks.some((check) => check.required && !check.when)) throw new Error("plan needs a required final check");
   if (plan.units.some((unit) => unit.required && unit.mode === "write" && !unit.checks.some((check) => check.required && !check.when))) {
     throw new Error("required write units need at least one required check");
+  }
+  const translatedChecks = [
+    ...plan.checks.map((check) => ({ id: createHash("sha256").update(JSON.stringify([null, check.id])).digest("hex"), purpose: check.expectation, command: check.command, requirement: check.when ? "conditional" : check.required ? "required" : "advisory", cwd: check.cwd, timeoutMs: check.timeoutSeconds * 1000, ...(check.when ? { when: check.when } : {}) })),
+    ...plan.units.flatMap((unit) => unit.checks.map((check) => ({ id: createHash("sha256").update(JSON.stringify([unit.id, check.id])).digest("hex"), unitId: unit.id, purpose: check.expectation, command: check.command, requirement: check.when ? "conditional" : check.required ? "required" : "advisory", cwd: check.cwd, timeoutMs: check.timeoutSeconds * 1000, ...(check.when ? { when: check.when } : {}) }))),
+  ];
+  if (translatedChecks.length > MAX_INTEGRATION_CHECKS) {
+    throw new Error(`plan has ${translatedChecks.length} translated verification checks; the operation limit is ${MAX_INTEGRATION_CHECKS}`);
+  }
+  try {
+    parseOperationVerificationChecks(translatedChecks);
+  } catch (error) {
+    throw new Error(`plan contains a check that the operation runner cannot execute: ${error instanceof Error ? error.message : String(error)}`);
   }
   // Exercise the same structural contract without exposing a runnable spec or asking the scheduler to act.
   validateBatchSpec({
@@ -621,6 +634,17 @@ export class BatchPlanStore {
         acceptanceDigest: acceptance.digest,
       });
     });
+  }
+
+  /** True only when the durable admission record is bound to this exact acceptance. */
+  hasAdmission(acceptance: BatchPlanAcceptance): boolean {
+    const raw = readPrivateJson(this.file(acceptance.draft.id, "admission"), { label: "Batch plan admission" });
+    if (raw === undefined) return false;
+    const record = strictObject("batch plan admission", raw, ["version", "operationId", "acceptanceDigest"]);
+    if (record.version !== 1 || record.operationId !== acceptance.operationId || record.acceptanceDigest !== acceptance.digest) {
+      throw new Error("The approved plan admission record does not match its acceptance.");
+    }
+    return true;
   }
 
   /** Recheck a persisted decision before creating its worktree. Historical receipts remain readable after HEAD moves. */

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { RustCoreBridge } from "../src/tools.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-tool-deadline-"));
 
@@ -49,21 +50,39 @@ test("one-shot worker fallback is cancelled with its process group and reports u
   const bridge = bridgeWithHangingFallback(workspace);
   const controller = new AbortController();
   bridge.setTurnSignal(controller.signal);
-  const started = Date.now();
-  const timer = setTimeout(() => controller.abort(), 100);
+  // Cancel only once the worker has started and recorded its pids. A fixed delay races the two nested Node
+  // start-ups, which take several hundred milliseconds on a slow CPU. The safety timer only bounds a worker that never starts.
+  const pidFile = path.join(workspace, "worker-pids.json");
+  const workerRecordedPids = (): boolean => {
+    const text = onlyCodes(["ENOENT"], () => fs.readFileSync(pidFile, "utf8"), "");
+      return text.endsWith("]") && Array.isArray(JSON.parse(text));
+  };
+  let abortedAt = 0;
+  const abort = (): void => {
+    clearInterval(poll);
+    clearTimeout(safety);
+    if (abortedAt === 0) {
+      abortedAt = Date.now();
+      controller.abort();
+    }
+  };
+  const poll = setInterval(() => { if (workerRecordedPids()) abort(); }, 10);
+  const safety = setTimeout(abort, 20_000);
   try {
     const result = await bridge.executeTool("read_file", { path: "missing.txt" });
+    assert.ok(abortedAt > 0, "the test cancelled the turn after the worker recorded its pids");
     assert.equal(result.success, false);
     assert.equal(result.cancelled, true);
     assert.equal(result.outcomeUnknown, true);
     assert.match(result.error ?? "", /cancelled/);
-    assert.ok(Date.now() - started < 3000, "fallback must return promptly after turn cancellation");
+    assert.ok(Date.now() - abortedAt < 3000, "fallback must return promptly after turn cancellation");
     const pids = JSON.parse(fs.readFileSync(path.join(workspace, "worker-pids.json"), "utf8")) as number[];
     for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
       assert.equal(await waitForProcessExit(pid), true, `fallback process ${pid} must not survive cancellation`);
     }
   } finally {
-    clearTimeout(timer);
+    clearInterval(poll);
+    clearTimeout(safety);
     bridge.shutdown();
     fs.rmSync(workspace, { recursive: true, force: true });
   }

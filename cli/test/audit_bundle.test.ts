@@ -7,6 +7,7 @@
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import { AUDIT_LIMITS } from "../src/audit_contract.js";
@@ -764,4 +765,32 @@ describe("a hostile manifest", () => {
     assert.ok("result" in failed.document && failed.document.findings.every((finding) => finding.kind === "unreadable_entry"));
     assert.ok(!renderAuditVerifyText(failed.document).includes("INTACT BY HASH"));
   });
+});
+
+test("DR241 post-rename sync failure preserves the published bundle and refuses replacement", () => {
+  const parent = tempDir();
+  const out = path.join(parent, "published");
+  const sync = fs.fsyncSync;
+  let injected = false;
+  fs.fsyncSync = fd => {
+    if (fs.existsSync(path.join(out, "manifest.json"))) {
+      injected = true;
+      throw Object.assign(new Error("sync failed"), { code: "EIO" });
+    }
+    sync(fd);
+  };
+  try {
+    syncBuiltinESMExports();
+    assert.throws(() => writeAuditBundle(fixtureInput(), { out }), (error: Error) =>
+      error instanceof AuditBundleError && error.message.includes(out) && /published.*durability.*EIO/.test(error.message));
+  } finally {
+    fs.fsyncSync = sync;
+    syncBuiltinESMExports();
+  }
+  assert.ok(injected);
+  assert.deepEqual(fs.readdirSync(parent), ["published"]);
+  assert.equal(check(out).exit, "intact_unsigned");
+  const before = snapshot(out);
+  assert.throws(() => writeAuditBundle(fixtureInput(), { out }), /already exists/);
+  assert.deepEqual(snapshot(out), before);
 });

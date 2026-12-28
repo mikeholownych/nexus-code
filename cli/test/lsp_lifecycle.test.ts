@@ -20,6 +20,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LSP_MAX_DIAGNOSTICS, MAX_OPEN_DOCUMENTS, parseLspSharedServerLimit, type LspClient, type LspTimings } from "../src/lsp.js";
 import { FAKE, alive, countingFs, diag, eventually, handles, open, publish, type Opened } from "./helpers/lsp_scripted.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 const SERVER = process.execPath;
 /** Small stand-ins for the product's graces (2 s, 1 s, 2 s, 1 s). */
@@ -242,7 +243,7 @@ test("shared LSP admission survives Nexus parent death until its server supervis
     return worker;
   };
   const killGroup = (pid: number) => {
-    try { process.kill(-pid, "SIGKILL"); } catch {}
+    signalIfAlive(-pid, "SIGKILL");
   };
   try {
     const first = startWorker();
@@ -277,13 +278,13 @@ test("shared LSP admission survives Nexus parent death until its server supervis
   } finally {
     for (const worker of workers) {
       if (worker.child.exitCode === null && worker.child.signalCode === null) {
-        try { worker.child.stdin?.write("close\n"); } catch {}
+        worker.child.stdin?.write("close\n");
       }
     }
     for (const pid of supervisorPids) if (alive(pid)) killGroup(pid);
     for (const worker of workers) {
       if (worker.child.exitCode === null && worker.child.signalCode === null) {
-        try { worker.child.kill("SIGKILL"); } catch {}
+        worker.child.kill("SIGKILL");
       }
       worker.lines.close();
     }

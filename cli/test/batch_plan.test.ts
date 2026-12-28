@@ -74,7 +74,7 @@ test("persists a private draft, binds it to its workspace, and detects edits to 
   assert.deepEqual(new BatchPlanStore(workspace, state).read(draft.id), draft);
   assert.throws(() => store.read("../outside"), /draft id/);
   const other = fs.mkdirSync(path.join(root, "other"), { recursive: true })!;
-  assert.throws(() => new BatchPlanStore(other, state).read(draft.id));
+  assert.throws(() => new BatchPlanStore(other, state).read(draft.id), /batch plan draft was not found/);
   const [dir] = fs.readdirSync(state);
   const file = path.join(state, dir, `${draft.id}.json`);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);

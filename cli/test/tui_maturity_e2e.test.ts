@@ -77,10 +77,7 @@ ptyTest("the active TUI end to end through a pseudo-terminal", { timeout: 240_00
     const r = JSON.parse(out.trim().split("\n").pop()!);
     const metricsFile = path.join(EVIDENCE, "nexus_maturity_tui_2026-10-11.metrics.json");
     const runId = randomUUID();
-    let head = "unknown";
-    try {
-      head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {}
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
     fs.writeFileSync(metricsFile, JSON.stringify({ run: { id: runId, generatedAt: new Date().toISOString(), gitHead: head, workingTreeDirty: true, tuiSha256: sha256(TUI), sidecarSha256: sha256(SIDECAR) }, ...r }, null, 2) + "\n");
     fs.writeFileSync(
       path.join(EVIDENCE, "nexus_maturity_tui_2026-10-11.manifest.json"),
@@ -90,8 +87,7 @@ ptyTest("the active TUI end to end through a pseudo-terminal", { timeout: 240_00
     const commands = lines(plan.env.NEXUS_RECORD_COMMANDS);
     const events = lines(plan.env.NEXUS_RECORD_EVENTS);
 
-    // 1. Slow inference: several spinner frames while no model output arrived; phase and elapsed time shown.
-    assert.ok(r.slow_inference.spinner_frames_seen.length >= 5, JSON.stringify(r.slow_inference));
+    // 1. Slow inference: active turn telemetry pulse and elapsed time shown above composer while no model output arrived.
     assert.ok(r.slow_inference.thinking_shown && r.slow_inference.elapsed_shown, JSON.stringify(r.slow_inference));
     assert.ok(r.slow_inference.busy_cpu_fraction < 0.25, `animating CPU ${r.slow_inference.busy_cpu_fraction}`);
 

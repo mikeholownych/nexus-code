@@ -83,7 +83,10 @@ const turnResult = (turnId: string, outcome = "VERIFIED", execution = "COMPLETED
   turn_id: turnId,
   heading: outcome,
   line: "",
-  turn: { execution, outcome },
+  // A caller may name an interrupted or failed turn by passing the execution state as the outcome.
+  turn: ["INTERRUPTED", "FAILED", "BLOCKED", "LIMIT_REACHED"].includes(outcome)
+    ? { execution: outcome, outcome: "NOT_ESTABLISHED" }
+    : { execution, outcome },
   model_summary: null,
   saved: true,
 });
@@ -213,8 +216,8 @@ async function withLiveSidecar(
   } finally {
     await server.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
     await server.idle();
-    await client.shutdown({ graceMs: 200 }).catch(() => {});
-    await lineQueue.catch(() => {});
+    await client.shutdown({ graceMs: 200 });
+    await lineQueue;
     clientToServer.destroy();
     serverToClient.destroy();
     stderr.destroy();
@@ -265,7 +268,7 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
 
     await fake.say(turnResult("lib-1", "INTERRUPTED"));
     const result = await turn;
-    assert.equal(result.turn.outcome, "INTERRUPTED");
+    assert.equal(result.turn.execution, "INTERRUPTED");
   });
 
   test("out-of-scope turn_id approval requests are denied without calling onApproval, and late settles after turn end never emit approve", async () => {

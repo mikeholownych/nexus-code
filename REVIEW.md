@@ -24,6 +24,14 @@ For paths in the `security-boundary` lane, also check:
 - No secret reaches a log, receipt, error message or persisted record.
 - Raise as a question, not a blocker, when the PR does not link an accepted proposal.
 
+## Critical mutation evidence
+
+Check that each designated defect reaches the production enforcement path.
+Require a passing baseline and restored run, the intended assertion failure,
+source isolation and cleanup. Reject missing or surviving critical cases,
+weakened registries, optional CI steps and unsupported completion claims.
+Review exact-head evidence and the retrospective disposition independently.
+
 ## Never flag
 
 - The size or line count of a JSON file (catalogs, fixtures, schemas, manifests). Review its content for correctness, duplication and trust-boundary mistakes instead.

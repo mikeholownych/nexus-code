@@ -1,9 +1,11 @@
+import { firstChatModel } from "./model_catalog.js";
+import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
-import { LocalLlmClient, operatorSetting } from "./client.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, MemoryPromptProvenance, ModelRoutingRole, ToolCall, ToolDefinition } from "./types.js";
+import { createRoleClient, LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
@@ -25,7 +27,12 @@ import { ExecutionTracker, actionKind, combineState, ledgerStateIdentity, normal
 import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from "./parser.js";
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
-import { trustedProjectRules } from "./startup_trust.js";
+import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
+import { operatorConfigHome, reloadRulesConfigForWorkspace, savedServerSettings } from "./config.js";
+import { replaceServerSettings, sameServer, serverSettingsFor, withFastModelRoutes } from "./provider/server_settings.js";
+import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toWorkingState, type WorkingBlocker, type WorkingSet } from "./core/working_set.js";
+import { projectMemory, type FrozenMemoryPrefix, type MemoryProjection } from "./core/memory_admission.js";
+import { summarizeMemory, summarizeRules, type MemorySlotUse, type MemorySummaryCounts, type RulesSummaryCounts } from "./session_summaries.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -36,17 +43,24 @@ import { selectRelevantFewShots } from "./fewshots.js";
 import { FlightRecorder } from "./flight.js";
 import type { SandboxDenialEvent } from "./sandbox_events.js";
 import { WorktreeManager } from "./worktree.js";
+import { OwnedWorktreeExitSweep } from "./core/runtime_exit_sweep.js";
 import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
+import { git as hardenedGit } from "./worktrunk/git.js";
+import { workspaceChangedPaths } from "./git.js";
+import type { RulesConfig } from "./rules/config.js";
+import type { WorkflowStage } from "./rules/scope.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
+import { readWorktreeDestination, readWorktreeMergedTip, type WorktreeDestination } from "./core/state_schema.js";
 import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
+import { diagnosticLogEnabled } from "./diagnostic_log.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
-import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
+import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy, mcpGroupName, mcpGroupsTriggeredBy, mcpToolsNeedGroups, toolGroupOf } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
 import { credentialOriginOf, InferenceError, TokenCountError } from "./client.js";
 import { TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
@@ -55,16 +69,21 @@ import { comparableEndpoint, persistableEndpoint } from "./core/endpoint_identit
 import { SynthesizerEngine } from "./synthesizer.js";
 import { BrowserDriver } from "./browser.js";
 import { KnowledgeGraph } from "./knowledge.js";
-import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult } from "./core/state.js";
+import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult, isUnresolvedOperation, type InFlightOperationRecord, type OperationDecisionHistoryRecord } from "./core/state.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/durable_file.js";
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
-import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
-import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
+import { ScopedRules, ruleTarget } from "./core/scoped_rules.js";
+import type { RuleBaseline, RuleCheckOutcome } from "./core/rule_checks.js";
+import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
+import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount, type Advertisement } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
+import type { SessionApprovalSink } from "./core/denied_approvals.js";
+import { defaultSessionsDir } from "./session.js";
 import {
   EngineeringReviewStore,
   runIndependentEngineeringReview,
@@ -76,17 +95,18 @@ import { snapshotModel } from "./core/models_snapshot.js";
 import { ProviderRecoveryController, RecoveryCancelled, RecoveryClock, RecoveryHooks, RecoveryPolicy, realRecoveryClock, recoveryPolicyFromEnv, startupProblemWarning, startupEndpointProblems, type StartupEndpointProblem } from "./core/provider_recovery.js";
 import { LocalTraceRecorder, type SpanHandle, type TraceAttributes, type TraceStatus } from "./core/trace.js";
 import { ObjectiveLedger, SteeringConflict, LEDGER_VERSION, READ_OBJECTIVE_CAPABILITY, REQUIREMENTS_CAPABILITY, STEERING_PREFIX, createLedger, invalidateVerified, requirementDone, blockedRequirements, gatingRequirements, isNewObjective, ledgerNeedsPinning, openRequirements, priorAttempt, queueSteering, steeringNegations, recordSteeringConflict, resolveSteeringConflict, settleSteeringConflicts, recoveryInput, renderPinnedLedger, missingGatingRequirements, PINNED_LEDGER_PREFIX, renderRecoveryContext, trackingOf } from "./core/objective.js";
-import { maskToolOutputs, maskThresholdFromEnv, READ_TOOL_OUTPUT_CAPABILITY } from "./core/tool_output_mask.js";
+import { maskToolOutputs, maskPolicyFromEnv, selectOutputsToMask, READ_TOOL_OUTPUT_CAPABILITY } from "./core/tool_output_mask.js";
 import { ELIDED_FINDINGS_PREFIX, READ_FINDINGS_CAPABILITY, READ_ARCHIVE_CAPABILITY, readArchive, condenseFinding, elidedFindingsNote, findingId, incompleteOutputNotice, indexFinding, isCondensedFinding } from "./core/findings.js";
 import { FILE_EDIT_TOOLS, snapshot } from "./file_diff.js";
 import { TurnEvidence, TurnReason } from "./core/turn.js";
 import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
-import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
+import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, withObservationDelivery, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, newlyMaskedObservations, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
+import { commandGate } from "./core/verifier_check.js";
 import { splitSubcommands } from "./security.js";
 import {
   deriveTaskCompletionReport,
@@ -110,12 +130,183 @@ import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
 import { DuplicateReads, readFingerprint } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
-import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
+import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runCandidateRuleChecks, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
 export { DEFAULT_VERIFIER_TIMEOUT_SECS, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, foldVoluminousOutput } from "./core/agent_support.js";
 export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome } from "./core/agent_support.js";
 
 type SystemPromptSectionDefinition = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule" | "sourceRefs"> & { key: string; text: string };
 type SystemPromptSectionReference = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule"> & { segments: Array<{ start: number; end: number }> };
+
+/** The objective-wide step ceiling: unlimited unless the operator set one; a single segment without continuation. */
+function objectiveStepCeiling(config: HarnessConfig): number {
+  if (!config.continuation) return config.maxSteps;
+  return config.continuation.maxTotalSteps ?? Infinity;
+}
+
+/** The task checkout a session runs in; a task checkout also records the destination its work merges back into. */
+export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination> & { mergedTip?: string };
+
+/** Trimming starts before the 80% at which compaction does. */
+const TRIM_AT_PERCENT = 70;
+
+const MEMORY_PREFIX_HEADER = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+const MEMORY_PREFIX_MARKER = `\n${MEMORY_PREFIX_HEADER}\n`;
+// Fact ids use the canonical memory_v1 schema alphabet/length, not only generated hex ids.
+const MEMORY_FACT_LINE = /^- \[(?:global|project):[A-Za-z0-9_-]{1,128}\] \((?:architecture|build_env|user_correction|invariant|pitfall)(?:, pinned)?\) .+$/;
+const GENERATED_RULES_HEADER = /\n### (?:Project Instructions \(loaded from |Rules \()/;
+
+function promptDigestOf(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function isSafeOffset(value: unknown, length: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= length;
+}
+
+/**
+ * Parse a generated Prefix section starting at `start` (including its leading newline); returns its end or null.
+ * Strict mode validates every fact line against the canonical schema and rejects a partially valid mixed-ID span.
+ */
+function generatedMemorySectionEnd(content: string, start: number, strict = true): number | null {
+  if (start < 0 || content.slice(start, start + MEMORY_PREFIX_MARKER.length) !== MEMORY_PREFIX_MARKER) return null;
+  let cursor = start + MEMORY_PREFIX_MARKER.length;
+  let lines = 0;
+  for (;;) {
+    const newline = content.indexOf("\n", cursor);
+    if (newline < 0) return null;
+    const line = content.slice(cursor, newline);
+    const looksLikeFact = line.startsWith("- [global:") || line.startsWith("- [project:");
+    if (!looksLikeFact) break;
+    if (strict ? !MEMORY_FACT_LINE.test(line) : false) return null;
+    lines++;
+    cursor = newline + 1;
+  }
+  return lines > 0 ? cursor : null;
+}
+
+/** Validate saved provenance structurally (without the whole-prompt digest check). */
+function validProvenanceOffsets(value: unknown, content: string): MemoryPromptProvenance | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.promptDigest !== "string" || !/^[0-9a-f]{64}$/.test(candidate.promptDigest)) return null;
+  if (!isSafeOffset(candidate.memoryStart, content.length) || !isSafeOffset(candidate.memoryEnd, content.length) ||
+      !isSafeOffset(candidate.insertAt, content.length)) return null;
+  if (candidate.memoryStart > candidate.memoryEnd) return null;
+  if (candidate.memoryStart === candidate.memoryEnd) {
+    if (candidate.insertAt !== candidate.memoryStart) return null;
+  } else {
+    const end = generatedMemorySectionEnd(content, candidate.memoryStart);
+    if (end !== candidate.memoryEnd || candidate.insertAt !== candidate.memoryStart) return null;
+  }
+  return {
+    promptDigest: candidate.promptDigest,
+    memoryStart: candidate.memoryStart,
+    memoryEnd: candidate.memoryEnd,
+    insertAt: candidate.insertAt,
+  };
+}
+
+function validatedProvenance(value: unknown, content: string): MemoryPromptProvenance | null {
+  const proven = validProvenanceOffsets(value, content);
+  if (!proven || proven.promptDigest !== promptDigestOf(content)) return null;
+  return proven;
+}
+
+function withPromptProvenance(message: ChatMessage, content: string, provenance: MemoryPromptProvenance | undefined): ChatMessage {
+  const { memoryPromptProvenance: _previous, ...rest } = message;
+  return provenance ? { ...rest, content, memoryPromptProvenance: provenance } : { ...rest, content };
+}
+
+/** Tier-qualified fact rows rendered in a memory span, keyed by their canonical target. */
+function memoryFactRows(text: string): Map<string, string> {
+  const rows = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const match = /^- \[((?:global|project):[^\]]+)\] /.exec(line);
+    const target = match?.[1];
+    if (target) rows.set(target, line);
+  }
+  return rows;
+}
+
+/** Text of a message content value (string or structured text parts) for explicit target extraction. */
+function targetMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (!part || typeof part !== "object") return "";
+      const text = (part as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("\n");
+}
+
+/** Normalize a prompt token to a workspace-relative/absolute file path, or null when it is not a path reference. */
+function normalizeExplicitWorkspacePath(raw: string): string | null {
+  let value = raw.replace(/[.,;:!?]+$/u, "");
+  if (!value || value.startsWith("~") || value.includes("://")) return null;
+  while (value.startsWith("./")) value = value.slice(2);
+  if (value.endsWith("/")) value = value.slice(0, -1);
+  if (!value || value.startsWith("//")) return null;
+  const body = value.startsWith("/") ? value.slice(1) : value;
+  if (!body) return null;
+  const parts = body.split("/");
+  if (parts.length > 32 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return null;
+  if (parts.length > 1) return value;
+  return /^\.[A-Za-z0-9_-]+$/.test(body) || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(body) ? value : null;
+}
+
+function explicitPathTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/[A-Za-z0-9_./~-]+/g)) {
+    const normalized = normalizeExplicitWorkspacePath(match[0]);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Paths proven by a successful tool receipt; requested paths never activate scoped memory on their own. */
+function verifiedToolObservationPaths(name: string, args: Record<string, unknown>, result: string): string[] {
+  if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) return [];
+  const requested = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : typeof args.file === "string" ? args.file : undefined;
+  if (name === "batch_read") {
+    const parsed = parseJsonObject(result);
+    if (!parsed || !Array.isArray(parsed.files) || !Array.isArray(args.paths)) return [];
+    const requestedPaths = new Set(args.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0));
+    const observed: string[] = [];
+    for (const entry of parsed.files) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      if (record.success === true && typeof record.path === "string" && requestedPaths.has(record.path) && typeof record.content === "string") {
+        observed.push(record.path);
+      }
+    }
+    return observed;
+  }
+  if (!requested) return [];
+  const parsed = parseJsonObject(result);
+  if (!parsed || parsed.path !== requested) return [];
+  if (name === "read_file") return typeof parsed.content === "string" ? [requested] : [];
+  if (name === "file_info") return parsed.exists === true ? [requested] : [];
+  if (name === "outline_file") return typeof parsed.outline === "string" ? [requested] : [];
+  if (name === "write_file") return typeof parsed.status === "string" && typeof parsed.bytes_written === "number" ? [requested] : [];
+  if (name === "edit_file") return typeof parsed.replacements === "number" ? [requested] : [];
+  if (name === "delete_file") return parsed.status === "deleted" ? [requested] : [];
+  if (name === "patch_file") return typeof parsed.applied_hunks === "number" && typeof parsed.total_hunks === "number" ? [requested] : [];
+  return [];
+}
+
+/** Operator text for a running delegate; attached file context is kept apart from what the operator typed. */
+interface OperatorGuidance { id: string; text: string; attachmentContext: string }
 
 export class AutonomousAgent {
   private client: LocalLlmClient;
@@ -150,6 +341,13 @@ export class AutonomousAgent {
   private pluginManager: PluginManager;
   private securityManager: SecurityManager;
   private extensibilityInitialized: boolean = false;
+  /** A thrown startup attempt is terminal for this process until the managers are replaced. */
+  private extensibilityDegraded = false;
+  /** The turn already stopped waiting. Later turns must not wait again. */
+  private extensibilityJoinReleased = false;
+  private extensibilityGeneration = 0;
+  private extensibilityAttempt: Promise<void> | undefined;
+  private static readonly EXTENSIBILITY_JOIN_MS = 200;
   private activePlan: Array<{ name: string; status: string; detail?: string }> = [];
   private hasPendingModifications: boolean = false;
   /** Modified files tracked during the session/task for deliverable verification boundaries. */
@@ -171,11 +369,20 @@ export class AutonomousAgent {
   private recoveredOperation?: DurableTaskState["operation"];
   /** Last durable tool operation whose result has not been durably recorded yet. */
   private unresolvedOperation: NonNullable<DurableTaskState["currentOperation"]> | null = null;
+  /** Persisted unresolved operations, including the last-known record for interactive resume gating. */
+  private unresolvedOperations: InFlightOperationRecord[] = [];
+  /** Operator decisions that resolved or authorized an unresolved operation. */
+  private decisionHistory: OperationDecisionHistoryRecord[] = [];
+  /** Synthetic unresolved calls reconstructed from an unresulted assistant tool call while restoring. */
+  private lastUnsettledOperations: InFlightOperationRecord[] = [];
   /** A tool call interrupted before its result was durable; an identical replay needs an operator decision. */
   private interruptedCall?: { toolName: string; argsHash?: string };
   private extensionPosture?: { workspace: string; readOnly: boolean };
   /** Full-access intent captured at construction; effective only while the mode permits it and read-only is off. */
   private configuredFullAccess: boolean = false;
+  private hadDangerousBypass = false;
+  /** Set once this conversation's own record was read or a new one begun: an earlier task record then says nothing about it. */
+  private bypassHistoryKnown = false;
   /** Evidence from the verifier run that covers the current workspace changes. Cleared by any later mutation. */
   private verificationEvidence?: VerificationEvidence;
   private lastTypecheck?: TypecheckEvidence;
@@ -209,6 +416,14 @@ export class AutonomousAgent {
   private turnConvergenceUpTo?: number;
   private duplicateReads?: DuplicateReads;
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
+  /** Set when a rules configuration error was captured at config build; turns refuse before inference while /rules still works. */
+  private rulesStartupError?: RulesConfigurationError;
+  /** Rules whose `paths` match files this turn touched; rendered per request, never stored in history. */
+  private readonly scopedRules = new ScopedRules();
+  /** Rules that could require a check before the first change of this candidate. */
+  private ruleBaseline?: RuleBaseline;
+  private scopedRulesOmitted: readonly string[] = [];
+  private scopedRulesMutationSeq?: number;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
   /** Told after each durable progress write, so a host can keep its own session record in step. */
@@ -253,8 +468,13 @@ export class AutonomousAgent {
   private findingsShown = { reduced: 0, total: 0 };
   /** Whether the last durable record showed any finding only condensed, indexed or not at all. */
   private findingsCondensed = false;
-  /** Masking and its recovery tool are a per-agent opt-in captured at construction. */
-  private readonly toolOutputMaskThreshold = maskThresholdFromEnv();
+  /** When old tool results are masked in requests, captured at construction (core/tool_output_mask.ts). */
+  private readonly maskPolicy = maskPolicyFromEnv();
+  /** Results masked because the context window filled; their full text stays in the conversation or its archive. */
+  private readonly trimmedOutputs = new Set<string>();
+  /** Observations masked out of the requests and not read again, and the results already counted as such. */
+  private readonly maskedObservations = new Set<string>();
+  private readonly countedMasks = new Set<string>();
   private stepNoticeStep = 0;
   /** A response of this step was cut off after running this long; its first tool result says so (see submitGuardingLength). */
   private cutResponse: { step: number; seconds: number } | undefined;
@@ -282,6 +502,46 @@ export class AutonomousAgent {
   private providerRecoveryHooks?: Pick<RecoveryHooks<unknown>, "onFailure" | "shouldYield">;
   private steeringDecisions: Promise<void> = Promise.resolve();
   private conflictAborts = new Map<string, AbortController>();
+  private readonly delegatedSteerTargets = new Map<number, { child: AutonomousAgent; signal: AbortSignal }>();
+  private readonly childSteers: OperatorGuidance[] = [];
+  private readonly childSteerSeen = new Set<string>();
+  private childSteeringEnabled = false;
+  private childInputWaiter?: (answer: OperatorGuidance | null) => void;
+  /** Set when a delegate's loop has returned: guidance sent after that could never be delivered, so it is refused. */
+  private childRunEnded = false;
+
+  public registerDelegatedSteerTarget(dispatch: number, child: AutonomousAgent, signal: AbortSignal): void {
+    child.childSteeringEnabled = Boolean(this.observer?.onChildDetail);
+    this.delegatedSteerTargets.set(dispatch, { child, signal });
+  }
+
+  public unregisterDelegatedSteerTarget(dispatch: number): void {
+    this.delegatedSteerTargets.delete(dispatch);
+  }
+
+  public steerDelegatedChild(dispatch: number, id: string, text: string, attachmentContext = ""): "queued" | "deferred" | "rejected" | "duplicate" {
+    const target = this.delegatedSteerTargets.get(dispatch);
+    if (!target || target.signal.aborted || !text.trim() || text.length > 2000) return "rejected";
+    return target.child.queueChildSteering({ id, text, attachmentContext });
+  }
+
+  private queueChildSteering(guidance: OperatorGuidance): "queued" | "deferred" | "rejected" | "duplicate" {
+    if (!this.runningAsSubagent || this.childRunEnded) return "rejected";
+    if (this.childSteerSeen.has(guidance.id)) return "duplicate";
+    if (this.childSteerSeen.size >= 1024) return "rejected";
+    // An answer to a waiting question is not queued, so the queue limit does not apply to it.
+    if (this.childInputWaiter) {
+      this.childSteerSeen.add(guidance.id);
+      const resolve = this.childInputWaiter;
+      this.childInputWaiter = undefined;
+      resolve(guidance);
+      return "queued";
+    }
+    if (this.childSteers.length >= 2) return "rejected";
+    this.childSteerSeen.add(guidance.id);
+    this.childSteers.push(guidance);
+    return this.childSteers.length === 1 ? "queued" : "deferred";
+  }
   private activeTurn?: {
     controller: AbortController;
     phase: "idle" | "inference" | "provider_wait" | "tool" | "confirmation";
@@ -320,6 +580,7 @@ export class AutonomousAgent {
   private worktreeDelegatedTurnInProgress: boolean = false;
   private managedWorktreeWorkspaceSwitch: boolean = false;
   private flightRecorder?: FlightRecorder;
+  private approvalSink?: SessionApprovalSink;
   private traceRecorder?: LocalTraceRecorder;
   private traceSessionId?: string;
   private traceContextSessionId?: string;
@@ -327,11 +588,15 @@ export class AutonomousAgent {
   private activeTraceSpanId?: string;
   private activeCompactionTrace?: { span: SpanHandle; ended: boolean };
   private worktreeManager: WorktreeManager;
-  private activeWorktree?: { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" };
+  private activeWorktree?: ActiveWorktree;
+  private readonly exitSweep = new OwnedWorktreeExitSweep();
+  private exitSweepDone = false;
   private originalWorkspace?: string;
   private inheritedWorktreeScope?: { workspace: string; requireSandbox: true };
   private plannerClient: LocalLlmClient;
   private coderClient: LocalLlmClient;
+  private roleClients = new Map<ModelRoutingRole, LocalLlmClient>();
+  private activeInferenceRoute?: NonNullable<InferenceContextManifest["roleRoute"]>;
   private cognitiveRoutingEnabled: boolean = false;
   private activeTier: "planner" | "coder" = "planner";
   private tierStats = { plannerTurns: 0, coderTurns: 0 };
@@ -357,10 +622,35 @@ export class AutonomousAgent {
   private currentTaskId: string = "task-" + randomUUID().slice(0, 8);
   private sessionDiff: SessionDiffTracker;
   private sessionTurnSeq = 0;
+  private settledTurns = 0;
+  private pendingTurnMessage?: ChatMessage;
+  public getSettledTurns(): number { return this.settledTurns; }
+  /** Adopts the count of a saved session, so a resumed conversation continues it. */
+  public restoreSettledTurns(session: { settledTurns?: number; contextInventory?: { settledTurns?: number } } | null): void {
+    this.settledTurns = Number.isSafeInteger(session?.settledTurns) && session!.settledTurns! >= 0
+      ? session!.settledTurns! : session?.contextInventory?.settledTurns ?? 0;
+  }
+  private settlePendingTurn(): void {
+    if (this.pendingTurnMessage) { this.pendingTurnMessage.settledTurn = true; this.settledTurns++; }
+  }
   /** The operator's objective and acceptance requirements (core/objective.ts); undefined before the first turn. */
   private objective?: ObjectiveLedger;
   /** Context compactions committed since the conversation started (their originals are in the archive). */
   private compactions = 0;
+  /** M1: the session's recovery index, saved with the task state. */
+  private workingSet?: WorkingSet;
+  /** The index came from an earlier process, so the model is shown it even before a compaction. */
+  private workingSetRestored = false;
+  private lastRecordedFailureAt?: string;
+  private publishedWorkingRevision?: number;
+  /** This process wrote the workspace mirror, so the mirror is only a copy of `workingSet`. */
+  private workingMirrored = false;
+  /** Why the project-memory copy of the working state is out of date. */
+  private memoryMirrorProblem?: string;
+  /** What the last request carried. */
+  /** What the last request carried, with the prefix measurement it was made against. */
+  private lastMemoryProjection?: { readonly memory: MemoryProjection; readonly prefix: FrozenMemoryPrefix };
+  protected readonly childMemoryUse = new Map<number, MemorySlotUse>();
   /** Mutating tool calls so far (edits, writes, shell commands): a verifier failure is reused only while this is unchanged. */
   private mutationSeq = 0;
   /** Set when a workspace state identity proved too costly this turn; see workspaceStateIdentity. */
@@ -378,6 +668,26 @@ export class AutonomousAgent {
   private lastRequestCount?: RequestCount & { estimate: number; step: number; admitted?: AdmissionReport; workerDiffers?: boolean };
   private inferenceContextManifests: InferenceContextManifest[] = [];
   private inferenceContextSequence = 0;
+  /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
+  private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+  private memoryPrefixDigest = "";
+  /** Provenance of the last prompt assembled by buildSystemPrompt, attached to the system message when installed. */
+  private memoryPromptProvenance?: MemoryPromptProvenance;
+  /** Ordered optional-memory shedding applied on full-request overflow for the current turn. */
+  private memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean } = { recall: false, working: "full", prefix: false };
+  /** Marker/index of the current turn's operator submission so memory targets ignore earlier turns' messages. */
+  private memoryTurnStartMarker?: ChatMessage;
+  private memoryTurnStartIndex?: number;
+  /** Turn boundary offsets mapped onto compacted candidate/committed message arrays that no longer share indices. */
+  private memoryTurnBoundaries = new WeakMap<ChatMessage[], number>();
+  /** Branch lookup reused across request projections within one turn/admission pass until workspace mutation. */
+  private memoryBranchCache?: { workspace: string; mutationSeq: number; branch: string | null };
+  /** Verified file-observation paths from structured tool receipts, keyed by call ID (never the notice-wrapped text). */
+  private memoryToolObservationPaths = new Map<string, readonly string[]>();
+  /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
+  private lastRequestMemoryDigest = "none";
+  /** Exact shaped request bound by counting/admission and reused for dispatch and provider recovery retries. */
+  private admittedRequest?: { readonly messages: ChatMessage[]; readonly tools: ToolDefinition[]; readonly memoryDigest: string };
   /** Why capabilities must be re-read before the next request (a capacity rejection or a changed admission), if so. */
   private capabilitiesStale?: string;
   /** Measured/estimated ratio of the last counted request: admission estimates are scaled by it (0.5..4). */
@@ -414,11 +724,11 @@ export class AutonomousAgent {
   /** A shared objective-budget checkpoint failed; no delegated execution may continue on unpersisted allowance. */
   public objectiveBudgetPersistenceFailure?: string;
   /** Current turn's tool allowance; delegated helpers reserve from this same tracker before each dispatch. */
-  public activeToolInvocationBudget?: { tracker: ExecutionTracker; maximum: number; persist: () => boolean };
+  public activeToolInvocationBudget?: { tracker: ExecutionTracker; maximum?: number; persist: () => boolean };
   /** Parent-owned durable budget shared with this ephemeral helper for the duration of one delegation. */
   private sharedObjectiveBudget?: { ledger: ObjectiveLedger; persist: () => boolean };
   /** Parent-owned tool admission state shared with every in-turn delegated helper. */
-  private sharedToolInvocationBudget?: { tracker: ExecutionTracker; maximum: number; persist: () => boolean };
+  private sharedToolInvocationBudget?: { tracker: ExecutionTracker; maximum?: number; persist: () => boolean };
   /** A mid-turn progress save failed and no save has succeeded since (the notice is given once). */
   private progressSaveFailing = false;
   private sessionSaveFailing = false;
@@ -441,11 +751,12 @@ export class AutonomousAgent {
     canonicalDurableProvenance.set(this, new WeakMap());
     assertValidContinuationBudget(config.continuation);
     // Programmatic and test callers may omit this CLI-facing setting; retain the documented default.
-    if (config.maxSteps === undefined) config = { ...config, maxSteps: 30 };
+    if (config.maxSteps === undefined) config = { ...config, maxSteps: 30, continuation: config.continuation ?? DEFAULT_CONTINUATION };
     if (!Number.isSafeInteger(config.maxSteps) || config.maxSteps < 1 || config.maxSteps > MAX_CONTINUATION_STEPS) {
       throw new Error(`Invalid --max-steps value: expected an integer from 1 to ${MAX_CONTINUATION_STEPS}.`);
     }
     this.config = config;
+    this.hadDangerousBypass = Boolean(config.dangerouslyBypassApprovalsAndSandbox);
     this.surface = config.surface || "headless";
     this.primaryWorkspacePathIdentity = WorkspacePath.fromSelectedWorkspace(path.resolve(config.workspace || process.cwd()));
     this.workspacePathIdentity = this.primaryWorkspacePathIdentity;
@@ -519,8 +830,17 @@ export class AutonomousAgent {
       throw new Error("Subagent workspace does not match its inherited worktree authority.");
     }
     const ws = config.workspace || process.cwd();
-    this.client = new LocalLlmClient(config);
-    if (config.plannerModel || config.coderModel) {
+    for (const role of Object.keys(config.roleRoutes ?? {}) as ModelRoutingRole[]) {
+      const client = createRoleClient(config, role);
+      if (client) this.roleClients.set(role, client);
+    }
+    const agentRoute: Partial<Record<NonNullable<HarnessConfig["role"]>, ModelRoutingRole>> = {
+      researcher: "search", architect: "planning", implementer: "coding", tester: "coding", reviewer: "goal_review",
+    };
+    const selectedRole = config.role ? agentRoute[config.role] : undefined;
+    this.client = (selectedRole ? this.roleClients.get(selectedRole) : undefined) ?? new LocalLlmClient(config);
+    const hasCognitiveRole = !config.role && Boolean(config.plannerModel || config.coderModel || this.roleClients.has("planning") || this.roleClients.has("coding"));
+    if (hasCognitiveRole) {
       this.cognitiveRoutingEnabled = true;
       // Role binding: a role's own provider, else its own (legacy) endpoint, else the main connection's provider.
       const plannerConfig: HarnessConfig = {
@@ -531,6 +851,7 @@ export class AutonomousAgent {
         apiKey: config.plannerApiKey || config.apiKey,
         credentialOrigin: config.plannerApiKey ? credentialOriginOf(config.plannerEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
         taskClass: config.plannerTaskClass ?? config.taskClass,
+        ...serverSettingsFor(config, config.plannerEndpoint || config.endpoint),
       };
       const coderConfig: HarnessConfig = {
         ...config,
@@ -539,9 +860,10 @@ export class AutonomousAgent {
         endpoint: config.coderEndpoint || config.endpoint,
         apiKey: config.coderApiKey || config.apiKey,
         credentialOrigin: config.coderApiKey ? credentialOriginOf(config.coderEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
+        ...serverSettingsFor(config, config.coderEndpoint || config.endpoint),
       };
-      this.plannerClient = new LocalLlmClient(plannerConfig, { role: "planner" });
-      this.coderClient = new LocalLlmClient(coderConfig, { role: "coder" });
+      this.plannerClient = this.roleClients.get("planning") ?? (config.plannerModel ? new LocalLlmClient(plannerConfig, { role: "planner" }) : this.client);
+      this.coderClient = this.roleClients.get("coding") ?? (config.coderModel ? new LocalLlmClient(coderConfig, { role: "coder" }) : this.client);
     } else {
       this.plannerClient = this.client;
       this.coderClient = this.client;
@@ -564,7 +886,7 @@ export class AutonomousAgent {
     this.bridge.setVerifierTimeoutSecs(config.verifierTimeoutSecs);
     this.bridge.setAuthoritativeVerifierCommand(config.authoritativeVerifierCommand);
     this.securityManager = new SecurityManager(ws);
-    this.ui = new TerminalUI();
+    this.ui = new TerminalUI(this.surface);
     this.skillManager = new SkillManager(ws, { readOnly: initialReadOnly });
     this.mcpManager = new McpClientManager(ws, { readOnly: initialReadOnly });
     this.pluginManager = new PluginManager(ws, { readOnly: initialReadOnly });
@@ -738,7 +1060,7 @@ export class AutonomousAgent {
     }
     this.toolRegistry.register({ spec: READ_FINDINGS_CAPABILITY, binding: { kind: "native" }, offer: "always" });
     this.toolRegistry.register({ spec: READ_ARCHIVE_CAPABILITY, binding: { kind: "native" }, offer: "always" });
-    if (this.toolOutputMaskThreshold) this.toolRegistry.register({ spec: READ_TOOL_OUTPUT_CAPABILITY, binding: { kind: "native" }, offer: "mask" });
+    if (this.maskPolicy.mode !== "off") this.toolRegistry.register({ spec: READ_TOOL_OUTPUT_CAPABILITY, binding: { kind: "native" }, offer: "mask" });
     this.toolRegistry.register({ spec: ENABLE_TOOLS_CAPABILITY, binding: { kind: "native" }, offer: "until-all-groups" });
     this.setupSpineHandlers();
     this.loadCommandRules();
@@ -749,7 +1071,18 @@ export class AutonomousAgent {
     if (this.durable) {
       this.initTaskState();
     }
-    this.resetConversation();
+    try {
+      this.resetConversation();
+    } catch (error) {
+      // Constructor failures (for example RULES_CONTEXT_LIMIT while building the system prompt) must release the
+      // native bridge and extension clients before propagating.
+      this.integrator.close();
+      this.pluginManager.shutdown();
+      this.bridge.shutdown();
+      this.skillManager.stopWatcher();
+      this.mcpManager.shutdownAll();
+      throw error;
+    }
   }
 
   /** The current in-memory verifier baseline, if one is captured. */
@@ -887,6 +1220,67 @@ export class AutonomousAgent {
     return this.currentTaskId;
   }
 
+  /** The active or restored operation whose durable result is unknown/missing, if any. */
+  public getCurrentOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperations(): InFlightOperationRecord[] {
+    return this.unresolvedOperations.map((operation) => ({ ...operation }));
+  }
+
+  public getDecisionHistory(): OperationDecisionHistoryRecord[] {
+    return this.decisionHistory.map((entry) => ({ ...entry }));
+  }
+
+  public setUnresolvedOperation(operation: InFlightOperationRecord | null): void {
+    if (!operation || !isUnresolvedOperation(operation)) {
+      this.unresolvedOperation = null;
+      this.unresolvedOperations = [];
+      this.interruptedCall = undefined;
+      return;
+    }
+    this.unresolvedOperation = { ...operation };
+    this.unresolvedOperations = [{ ...operation }];
+    this.interruptedCall = {
+      toolName: typeof operation.toolName === "string" && operation.toolName ? operation.toolName : "*",
+      ...(typeof operation.argsHash === "string" && /^[0-9a-f]{64}$/i.test(operation.argsHash) ? { argsHash: operation.argsHash } : {}),
+    };
+  }
+
+  public syncDecisionHistory(decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined): void {
+    if (!Array.isArray(decisionHistory)) return;
+    const merged = new Map<string, OperationDecisionHistoryRecord>();
+    for (const entry of [...this.decisionHistory, ...decisionHistory]) {
+      if (entry && typeof entry.decisionId === "string" && entry.decisionId) merged.set(entry.decisionId, { ...entry });
+    }
+    this.decisionHistory = [...merged.values()];
+  }
+
+  private restoreUnresolvedOperation(
+    current: InFlightOperationRecord | null | undefined,
+    operations: readonly InFlightOperationRecord[] | undefined,
+    decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined,
+  ): void {
+    this.syncDecisionHistory(decisionHistory);
+    const listed = (operations ?? []).filter(isUnresolvedOperation).map((operation) => ({ ...operation }));
+    const primary = isUnresolvedOperation(current)
+      ? { ...current }
+      : listed.at(-1);
+    this.unresolvedOperation = primary ?? null;
+    this.unresolvedOperations = listed.length ? listed : primary ? [{ ...primary }] : [];
+    this.interruptedCall = primary
+      ? {
+          toolName: typeof primary.toolName === "string" && primary.toolName ? primary.toolName : "*",
+          ...(typeof primary.argsHash === "string" && /^[0-9a-f]{64}$/i.test(primary.argsHash) ? { argsHash: primary.argsHash } : {}),
+        }
+      : undefined;
+  }
+
   public setApprovalPolicy(policy: ApprovalPolicy): void {
     this.approvalPolicy = policy;
   }
@@ -903,17 +1297,24 @@ export class AutonomousAgent {
     this.approvedVerifiers.clear();
   }
 
-  public setApprovalMode(mode: ApprovalMode): void {
-    if (this.isolatedReviewer && mode !== "read-only") {
-      return;
+  public setApprovalMode(mode: ApprovalMode): boolean {
+    if (this.config.dangerouslyBypassApprovalsAndSandbox && mode === "review") {
+      const notice = "Review mode requires restarting without dangerous bypass.";
+      if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${notice}`);
+      else console.warn(`[nexus] ${notice}`);
+      return false;
     }
+    if (this.isolatedReviewer && mode !== "read-only") {
+      return false;
+    }
+    const previousReadOnly = this.isReadOnly();
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
     // stays as it is and the operator is told which policy decided; the call being approved is not affected.
     const clamp = clampRuntimeApprovalMode(this.bridge?.getSecurityManager().getEffectivePolicy() ?? managedPolicy(), this.config.approvalMode ?? "review", mode, "A request for approval mode 'auto'");
     if (clamp.notice) {
       if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${clamp.notice}`);
       else console.warn(`[nexus] ${clamp.notice}`);
-      return;
+      return false;
     }
     // Read-only selected at runtime is a mode choice, not an explicit launch invariant: record that so a later
     // /mode auto or /mode review can deliberately leave it, exactly like --mode read-only.
@@ -927,8 +1328,10 @@ export class AutonomousAgent {
     this.config.readOnly = configuredReadOnly;
     this.config.fullAccess = mode === "auto" ? this.configuredFullAccess : false;
     this.applyReadOnlyAuthority(this.checkpointReadOnlyFallback || configuredReadOnly);
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     this.clearApprovedEgressOrigins();
     this.clearApprovedVerifiers();
+    return true;
   }
 
   /** Read-only configured by an explicit launch or by a deliberate mode choice (not the transient fallback). */
@@ -965,7 +1368,7 @@ export class AutonomousAgent {
       this.pluginManager = new PluginManager(workspace, { readOnly });
       if (this.flightRecorder) this.pluginManager.setFlightRecorder(this.flightRecorder);
     }
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.extensionPosture = { workspace, readOnly };
   }
 
@@ -981,18 +1384,35 @@ export class AutonomousAgent {
 
   /** Restrict this session to read-only authority when its workspace cannot be safely checkpointed. */
   public setCheckpointReadOnlyFallback(enabled: boolean): void {
+    const previousReadOnly = this.isReadOnly();
     this.checkpointReadOnlyFallback = enabled;
     this.applyReadOnlyAuthority(this.readOnlyForMode(this.config.approvalMode ?? "review"));
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     if (enabled) {
       this.clearApprovedEgressOrigins();
       this.clearApprovedVerifiers();
     }
   }
 
+  /** Effective read-only changes alter memory trust; rebuild the stored prompt so no project prefix survives. */
+  private refreshSystemPromptAfterAuthorityChange(previousReadOnly: boolean): void {
+    if (this.isReadOnly() === previousReadOnly) return;
+    const first = this.messages?.[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
+  }
+
   public isReadOnly(): boolean {
     // An explicit launch is authoritative; a mode-selected read-only posture is enforced until the operator
     // deliberately changes the mode, and the checkpoint fallback is authoritative for the current turn.
     return this.readOnlyForMode(this.config.approvalMode ?? "review");
+  }
+
+  /** What a record of this conversation says about a bypass. `earlier` is the task's record so far. */
+  public bypassMarker(earlier?: { sandbox_mode?: string }): { sandbox_mode?: "dangerously_bypassed"; approvals_bypassed?: true } {
+    if (!this.bypassHistoryKnown && earlier?.sandbox_mode === "dangerously_bypassed") this.hadDangerousBypass = true;
+    return this.hadDangerousBypass || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true } : {};
   }
 
   private initTaskState(): void {
@@ -1007,6 +1427,7 @@ export class AutonomousAgent {
         workspacePath: this.workspacePathIdentity.value,
         workspace: this.workspacePathIdentity.value,
         model: this.config.model,
+        ...this.bypassMarker(),
         endpoint: persistableEndpoint(this.config.endpoint),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1021,6 +1442,53 @@ export class AutonomousAgent {
     } catch (err: any) {
       this.reportPersistenceFailure("init", err);
     }
+  }
+
+  /** The session the host saves this conversation under; a headless task is its own session. */
+  private workingSessionId(): string {
+    return this.approvalSink?.sessionId ?? this.currentTaskId;
+  }
+
+  /** Rebuilds the session's recovery index from what the agent already tracks; it adds no authority of its own. */
+  private refreshWorkingSet(): WorkingSet {
+    const evidence = this.verificationEvidence;
+    const failed = evidence && (evidence.status === "FAILED" || evidence.status === "TIMED_OUT") ? evidence : undefined;
+    const failedCheck = failed?.ruleChecks?.checks.find((check) => check.status !== "PASSED")?.command ?? failed?.command ?? "verifier";
+    const failure = failed ? `${failedCheck} ${failed.status === "TIMED_OUT" ? "timed out" : "failed"}` : undefined;
+    const blockers: WorkingBlocker[] = [
+      ...this.unresolvedOperations.map((operation) => ({ kind: "interrupted_effect" as const, detail: `${operation.toolName} has no recorded result` })),
+      ...(this.workingSet?.blockers.filter((item) => item.kind === "stale_proof" && evidence?.status !== "PASSED") ?? []),
+      ...(failure ? [{ kind: "failed_check" as const, detail: failure }] : []),
+    ];
+    const next = this.activePlan.find((phase) => phase.status === "in_progress") ?? this.activePlan.find((phase) => phase.status === "pending");
+    const tracker = this.getSessionDiffTracker();
+    const set = advanceWorkingSet(this.workingSet, {
+      sessionId: this.workingSessionId(),
+      branch: this.memoryBranchCache?.branch ?? this.workingSet?.branch ?? null,
+      stage: this.config.rulesStage ?? "dev",
+      outstandingRequirementIds: (this.objective?.requirements ?? []).filter((requirement) => requirement.status !== "verified").map((requirement) => requirement.id),
+      changedPaths: tracker.getTrackedPaths().map((file) => ({ file, at: tracker.getRecord(file)?.operations.at(-1)?.timestamp ?? "" })).sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)).map((item) => item.file),
+      invariants: evidence?.status === "PASSED" && evidence.command && evidence.candidateId ? [{ id: invariantId(evidence.command), candidateId: evidence.candidateId }] : [],
+      blockers,
+      nextAction: next?.name ?? null,
+      ...(failure && failed!.at !== this.lastRecordedFailureAt ? { newFailure: failure } : {}),
+    });
+    this.lastRecordedFailureAt = failed?.at;
+    this.workingSet = set;
+    return set;
+  }
+
+  /** Refreshes the project-memory files derived from the saved working set. They are a convenience: a failure is reported, not fatal. */
+  private publishWorkingMemory(turn?: TurnResult): void {
+    if (!this.workingSet || this.depth > 0 || this.isolatedReviewer || this.config.dryRun || this.isReadOnly()) return;
+    if (!turn && this.publishedWorkingRevision === this.workingSet.revision || !isWorkspaceTrusted(this.config.workspace)) return;
+    this.publishedWorkingRevision = this.workingSet.revision;
+    const mirror = publishWorkingMemory({
+      workspace: this.config.workspace, homeDir: operatorConfigHome(), set: turn ? { ...this.workingSet, branch: this.memoryBranchContext() ?? null } : this.workingSet, goal: this.objective?.objective,
+      ...(turn ? { settled: { outcome: turn.outcome, now: new Date() } } : {}),
+    });
+    this.memoryMirrorProblem = mirror.problem;
+    this.workingMirrored ||= mirror.written;
   }
 
   public getInitialStatePersistenceFailure(): string | undefined {
@@ -1040,6 +1508,7 @@ export class AutonomousAgent {
       workspacePath: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       workspace: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       model: this.config.model,
+      ...this.bypassMarker(),
       endpoint: persistableEndpoint(this.config.endpoint),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1055,12 +1524,16 @@ export class AutonomousAgent {
             createdAt: new Date().toISOString(),
             kind: this.activeWorktree.kind ?? "task",
             bindingVersion: WORKTREE_BINDING_VERSION,
+            ...readWorktreeDestination(this.activeWorktree),
+            ...(this.activeWorktree.mergedTip ? { mergedTip: this.activeWorktree.mergedTip } : {}),
           }
         : null,
       candidateId: this.activeValidationReceipt?.candidateId || null,
       validationReceipts: this.activeValidationReceipt ? [this.activeValidationReceipt] : [],
       messages: this.messages,
       currentOperation: this.unresolvedOperation,
+      unresolvedOperations: this.unresolvedOperations.length ? this.unresolvedOperations : undefined,
+      decisionHistory: this.decisionHistory.length ? this.decisionHistory : undefined,
       inferenceContextManifests: this.inferenceContextManifests,
       unverifiedChangesPending: this.hasPendingModifications,
       verificationConfigAttempts: this.bridge.getSecurityManager().getVerificationAttempts(),
@@ -1071,6 +1544,7 @@ export class AutonomousAgent {
       providerRecovery: this.activeProviderRecovery,
       objective: this.objective ?? null,
       findings: this.getFindings(),
+      ...(this.durable ? { workingSet: this.refreshWorkingSet() } : {}),
       history: this.getHistoryCompleteness(),
       changeBaseline: this.changeBaseline
         ? {
@@ -1105,17 +1579,29 @@ export class AutonomousAgent {
         const existing = this.stateManager.loadTaskState(this.currentTaskId);
         state.milestones = existing.milestones || [];
         state.createdAt = existing.createdAt;
+        Object.assign(state, this.bypassMarker(existing));
         if (!state.validationReceipts.length && existing.validationReceipts) {
           state.validationReceipts = existing.validationReceipts;
         }
         if (state.changeBaseline === undefined && existing.changeBaseline !== undefined) {
           state.changeBaseline = existing.changeBaseline;
         }
+        // Operator reconciliations and operation/decision history survive every checkpoint, compaction and restart.
+        if (existing.lastNoEffectReconciliation !== undefined) {
+          state.lastNoEffectReconciliation = existing.lastNoEffectReconciliation;
+        }
+        if (existing.operationHistory !== undefined) {
+          state.operationHistory = [...existing.operationHistory];
+        }
+        if (existing.decisionHistory !== undefined) {
+          state.decisionHistory = [...existing.decisionHistory];
+        }
       } catch {}
     }
 
     if (!this.durable) return state;
     this.stateManager.saveTaskState(state);
+    this.publishWorkingMemory(turn);
     return state;
   }
 
@@ -1123,6 +1609,9 @@ export class AutonomousAgent {
     taskId: string,
     options: TaskRecoveryOptions = {}
   ): Promise<TaskRecoveryResult> {
+    // Receipt authority is task- and candidate-specific. Drop it before any
+    // recovery attempt, including a record with no receipt list.
+    this.activeValidationReceipt = undefined;
     const recoveryResult = this.stateManager.recoverTaskState(taskId, {
       expectedWorkspace: this.config.workspace,
       candidateTracker: this.candidateTracker,
@@ -1137,42 +1626,33 @@ export class AutonomousAgent {
 
     const state = recoveryResult.state;
     this.currentTaskId = state.taskId;
-    // Switch to the recorded worktree before restoring the recovered envelope: setWorkspace() resets the
-    // conversation, so restoring first would silently drop the messages, objective, archive and findings that
-    // recovery just read from disk. The binding is authoritative only after the state manager validated it.
-    if (state.worktreeBinding && recoveryResult.worktreeStatus === "consistent") {
-      this.activeWorktree = {
-        taskId: state.worktreeBinding.taskId,
-        worktreePath: state.worktreeBinding.worktreePath,
-        branch: state.worktreeBinding.branch,
-        kind: state.worktreeBinding.kind ?? "task",
-      };
-      // Remember the checkout the task was resumed from so /merge and /discard can return there.
-      this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
-      this.switchWorktreeWorkspace(state.worktreeBinding.worktreePath);
-    }
+    // Enter a validated binding before restoring the conversation: setWorkspace
+    // resets messages, so the order is part of session recovery correctness.
+    this.restoreSessionWorktree(recoveryResult);
+    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || state.sandbox_mode === "dangerously_bypassed");
+    this.bypassHistoryKnown = true;
     this.activePlan = state.activePlan || [];
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(state.messages || []);
+    this.rehydratePersistedCompactionProvenance(state.compactionProvenance);
     this.restoreFindings(state.findings);
+    this.workingSet = restoreWorkingSet(state.workingSet, this.workingSessionId());
+    this.workingSetRestored = this.workingSet !== undefined;
     this.objective = state.objective ?? undefined;
     // A ledger written by an earlier version lacks newer tracking fields (recovery, coverage): complete it now, before
     // anything renders the pinned ledger or estimates a request.
     if (this.objective?.execution) this.objective.execution = normalizeTracking(this.objective.execution);
+    this.restoreMemoryPrefix();
     this.activeProviderRecovery = state.providerRecovery ?? null;
     this.recoveredOperation = state.operation;
     const interruptedOp = recoveryResult.interruptedOperation
       ?? (state.currentOperation?.status === "interrupted" ? state.currentOperation : undefined);
-    this.unresolvedOperation = state.currentOperation ?? null;
-    this.interruptedCall = interruptedOp
-      ? {
-          toolName: typeof interruptedOp.toolName === "string" && interruptedOp.toolName ? interruptedOp.toolName : "*",
-          ...(typeof interruptedOp.argsHash === "string" && /^[0-9a-f]{64}$/i.test(interruptedOp.argsHash)
-            ? { argsHash: interruptedOp.argsHash }
-            : {}),
-        }
-      : undefined;
+    this.restoreUnresolvedOperation(
+      state.currentOperation ?? interruptedOp,
+      state.unresolvedOperations ?? (interruptedOp ? [interruptedOp] : []),
+      state.decisionHistory,
+    );
     this.rememberResumedProviderWait(state.lastTurn);
     this.adoptRecordedModel(state.model, state.endpoint);
     // Durable task state is writable by the same local user who can run candidate
@@ -1184,6 +1664,7 @@ export class AutonomousAgent {
     this.typecheckBaselineUnavailableAfterResume = true;
     this.bridge.getConcurrencyCoordinator().resetBaselinesOnResume();
     this.preTaskChanged = undefined;
+    this.ruleBaseline = undefined;
     this.untrustedRecoveredBaseline = state.changeBaseline ?? undefined;
     this.recheckOnResume();
     this.restoreHistory(state.history);
@@ -1192,6 +1673,9 @@ export class AutonomousAgent {
     this.restoreArchive(archived.messages);
     this.recoveryArchiveNotice = describeArchiveRead(archived);
     this.settleUnrecordedToolCalls();
+    if (!this.unresolvedOperation && this.lastUnsettledOperations.length) {
+      this.restoreUnresolvedOperation(this.lastUnsettledOperations.at(-1), this.lastUnsettledOperations, state.decisionHistory);
+    }
     // Resumed work is the same unit: what compaction removed before the restart is still not in context.
     this.carriedRemovedObservations = unreacquiredRemovals(this.messages);
     // Durable task fields and the ordinary candidate hash are writable by the same local identity as candidate
@@ -1214,10 +1698,7 @@ export class AutonomousAgent {
     // verifier independence after recovery.
     this.persistProgress({ unverifiedChangesPending: true });
 
-    if (state.validationReceipts && state.validationReceipts.length > 0) {
-      const activeReceipt = state.validationReceipts.find((r) => r.status === "PASSED");
-      this.activeValidationReceipt = activeReceipt;
-    }
+    this.activeValidationReceipt = recoveryResult.activeValidationReceipt;
 
     return recoveryResult;
   }
@@ -1248,6 +1729,7 @@ export class AutonomousAgent {
 
   public setSurface(surface: string): void {
     this.surface = surface;
+    this.ui.setSurface(surface);
   }
 
   public getSurface(): string {
@@ -1273,12 +1755,8 @@ export class AutonomousAgent {
     for (const definition of this.pluginManager.getCustomToolDefinitions()) add(definition, { kind: "plugin" });
   }
 
+  /** Slash commands and an explicit reload wait for the one attempt. A turn uses joinExtensibility. */
   public async initExtensibility(): Promise<void> {
-    if (this.disableExtensions) {
-      this.toolRegistry.unregisterExtensions();
-      this.extensibilityInitialized = true;
-      return;
-    }
     if (this.extensibilityInitialized) {
       // MCP servers and plugins can be added while the REPL is running. Refresh
       // the execution registry before each turn so newly advertised tools are
@@ -1286,24 +1764,105 @@ export class AutonomousAgent {
       this.syncExtensionCapabilities();
       return;
     }
+    await this.ensureExtensibilityAttempt();
+  }
+
+  /**
+   * The turn may spend at most 200ms waiting for plugins and MCP. The same attempt keeps running
+   * and is not started again.
+   */
+  public async joinExtensibility(budgetMs = AutonomousAgent.EXTENSIBILITY_JOIN_MS): Promise<void> {
+    if (this.disableExtensions || this.extensibilityInitialized) {
+      await this.initExtensibility();
+      return;
+    }
+    if (this.extensibilityDegraded || this.extensibilityJoinReleased) return;
+    const attempt = this.ensureExtensibilityAttempt();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      // Referenced on purpose. An unref'd timer does not keep the event loop
+      // alive, so a headless turn waiting on a hung connect exits before the
+      // budget elapses and the model call never starts.
+      timer = setTimeout(() => resolve("timeout"), budgetMs);
+    });
+    const winner = await Promise.race([attempt.then(() => "done" as const, () => "done" as const), timedOut]);
+    if (timer) clearTimeout(timer);
+    if (winner === "timeout") {
+      this.extensibilityJoinReleased = true;
+      const name = this.mcpManager.connectingServerName();
+      if (name) {
+        this.mcpManager.markJoinTimeout(name);
+        this.emitExtensibilityNotice(`MCP server ${name} did not connect (still connecting after ${budgetMs}ms). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
+      }
+    }
+  }
+
+  private resetExtensibilityAttempt(): void {
+    this.extensibilityGeneration += 1;
+    this.extensibilityInitialized = false;
+    this.extensibilityDegraded = false;
+    this.extensibilityJoinReleased = false;
+    this.extensibilityAttempt = undefined;
+  }
+
+  private ensureExtensibilityAttempt(): Promise<void> {
+    if (this.disableExtensions) {
+      this.toolRegistry.unregisterExtensions();
+      this.extensibilityInitialized = true;
+      return Promise.resolve();
+    }
+    if (this.extensibilityInitialized || this.extensibilityDegraded) return Promise.resolve();
+    if (!this.extensibilityAttempt) {
+      const generation = this.extensibilityGeneration;
+      this.extensibilityAttempt = this.runExtensibilityAttempt(generation);
+    }
+    return this.extensibilityAttempt;
+  }
+
+  private async runExtensibilityAttempt(generation: number): Promise<void> {
     try {
       await this.pluginManager.loadPlugins();
       await this.mcpManager.loadAndConnect();
+      if (generation !== this.extensibilityGeneration) return;
       this.syncExtensionCapabilities();
       this.extensibilityInitialized = true;
+      this.emitStartupProblems();
       const readOnly = this.isReadOnly();
       const skipped = untrustedWorkspaceExtensions(this.config.workspace, readOnly);
-      if (skipped.length && this.depth === 0) {
+      if (skipped.length) {
         const names = skipped.map((file) => path.relative(this.config.workspace, file)).join(", ");
         const text = readOnly
           ? `Workspace MCP servers and plugins are not loaded in read-only mode (${names}).`
           : `Workspace MCP servers and plugins are not loaded because this workspace is not trusted (${names}). Run \`nexus trust\` in it to allow them.`;
-        if (this.observer?.onNotice) this.observer.onNotice(text);
-        else console.warn(pc.yellow(text));
+        this.emitExtensibilityNotice(text);
       }
-    } catch {
-      // Ignore background extensibility init errors
+      if (this.extensibilityJoinReleased) {
+        const names = this.mcpManager.connectedServerNames();
+        if (names.length) this.emitExtensibilityNotice(`MCP server ${names.join(", ")} connected. Tools from it are available on the next turn.`);
+      }
+    } catch (err) {
+      if (generation !== this.extensibilityGeneration) return;
+      this.extensibilityDegraded = true;
+      const detail = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
+      this.emitExtensibilityNotice(`MCP server startup did not connect (${detail}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
     }
+  }
+
+  private emitStartupProblems(): void {
+    const { config, connects } = this.mcpManager.drainStartupProblems();
+    const lines = [
+      ...config,
+      ...connects.map((item) => `MCP server ${item.name} did not connect (${item.error}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`),
+    ];
+    if (!lines.length) return;
+    const fix = config.length ? " Fix the listed configuration entries." : "";
+    this.emitExtensibilityNotice(`${lines.join(" ")}${fix}`);
+  }
+
+  private emitExtensibilityNotice(text: string): void {
+    if (this.depth !== 0) return;
+    if (this.observer?.onNotice) this.observer.onNotice(text);
+    else console.warn(pc.yellow(text));
   }
 
   public getSkillManager(): SkillManager {
@@ -1336,27 +1895,91 @@ export class AutonomousAgent {
     return this.worktreeManager;
   }
 
-  public getActiveWorktree(): { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } | undefined {
+  public getActiveWorktree(): ActiveWorktree | undefined {
     return this.activeWorktree;
   }
 
+  /** Apply only a worktree binding that the durable state manager validated during recovery. */
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
+  }
+
+  /**
+   * Merges the task checkout into the destination it was created for. The head, ref and checkout recorded at creation
+   * (and persisted in the durable binding) are rechecked first: a destination that has only advanced needs
+   * `allowDestinationAdvance`, the operator's decision to merge onto it; a binding that never recorded a destination
+   * needs the same decision, because there is nothing to compare. A different branch or checkout is never merged into.
+   */
   public mergeActiveWorktree(
     commitMessage?: string,
-    receipt?: ValidationReceipt
-  ): { success: boolean; taskId?: string; branch?: string; commitsMerged: number; error?: string } {
+    receipt?: ValidationReceipt,
+    options?: { allowDestinationAdvance?: boolean }
+  ): { success: boolean; taskId?: string; branch?: string; commitsMerged: number; code?: string; error?: string; cleanup?: { complete: false; error: string } } {
     if (!this.activeWorktree) {
       return { success: false, commitsMerged: 0, error: "No active worktree" };
     }
     if (this.activeWorktree.kind === "named") {
       return { success: false, commitsMerged: 0, error: "This is a named worktree: merge it with `nexus worktree merge` (it needs a recorded verification) from inside it." };
     }
+    const destination = readWorktreeDestination(this.activeWorktree);
+    if (!destination && !options?.allowDestinationAdvance &&
+        // A cleanup retry of a merge that already landed has no destination to check: but only while the checkout still
+        // holds exactly what was merged. New work needs the operator's decision again.
+        !(this.activeWorktree.mergedTip && this.worktreeManager.holdsOnlyMergedTip(this.activeWorktree.taskId, this.activeWorktree.mergedTip))) {
+      return {
+        success: false,
+        taskId: this.activeWorktree.taskId,
+        branch: this.activeWorktree.branch,
+        commitsMerged: 0,
+        code: "DESTINATION_UNRECORDED",
+        error: `DESTINATION_UNRECORDED: Worktree '${this.activeWorktree.taskId}' was created before its merge destination was recorded, so movement of the destination cannot be detected. Review the destination, then merge with \`/worktree merge --advance\` to accept it; nothing was changed.`,
+      };
+    }
     const receiptToUse = receipt || this.activeValidationReceipt;
     const res = this.worktreeManager.mergeWorktree(
       this.activeWorktree.taskId,
       commitMessage,
       receiptToUse,
-      this.candidateTracker
+      this.candidateTracker,
+      {
+        ...(destination ? {
+          expectedDestinationHead: destination.destinationHead,
+          expectedDestinationRef: destination.destinationRef,
+          expectedDestinationCheckout: destination.destinationCheckout,
+        } : {}),
+        ...(options?.allowDestinationAdvance ? { allowDestinationAdvance: true } : {}),
+        ...(this.activeWorktree.mergedTip ? { alreadyMergedTip: this.activeWorktree.mergedTip } : {}),
+      }
     );
+    if (res.success && res.cleanup) {
+      // The merge landed but the checkout or branch could not be removed. Stay bound to it, durably, with the merged
+      // commit recorded: a retry only finishes the cleanup, and the checkout is never an unreachable orphan.
+      this.activeWorktree = { ...this.activeWorktree, mergedTip: res.mergedTip };
+      let note = `Changes were merged; removing the task checkout failed: ${res.cleanup.error}. Run the merge again after resolving it to finish cleanup; nothing will be merged twice.`;
+      if (this.durable) {
+        try {
+          this.checkpointDurableState("worktree merged; cleanup pending");
+        } catch (error) {
+          note += ` The pending cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+      console.warn(pc.yellow(`⚠️ ${note}`));
+      return { success: true, taskId: res.taskId, branch: res.branch, commitsMerged: res.commitsMerged, cleanup: res.cleanup, error: note };
+    }
     if (res.success && this.originalWorkspace) {
       const originalWorkspace = this.originalWorkspace;
       this.activeWorktree = undefined;
@@ -1401,7 +2024,7 @@ export class AutonomousAgent {
     }
 
     const res = this.worktreeManager.discardWorktree(activeWorktree.taskId);
-    if (res.success) return res;
+    if (res.success || res.checkoutRemoved) return res;
 
     // The worktree remains live after a refused discard. Restore its binding in memory and on disk.
     this.activeWorktree = activeWorktree;
@@ -1445,6 +2068,17 @@ export class AutonomousAgent {
     return this.cognitiveRoutingEnabled;
   }
 
+  /** A role route is resolved once from operator configuration and never falls through to another role. */
+  public getRoleClient(role: ModelRoutingRole): LocalLlmClient | undefined {
+    return this.roleClients.get(role);
+  }
+
+  /** Effective operator route metadata for status surfaces. Credentials and headers are intentionally omitted. */
+  public getEffectiveRoleRoutes(): Array<{ role: ModelRoutingRole; provider?: string; model: string; revision?: string }> {
+    return (Object.entries(this.config.roleRoutes ?? {}) as Array<[ModelRoutingRole, NonNullable<HarnessConfig["roleRoutes"]>[ModelRoutingRole]]>)
+      .flatMap(([role, route]) => route ? [{ role, provider: route.provider, model: route.model, revision: route.revision }] : []);
+  }
+
   public selectCognitiveClient(step: number, recentMessages: ChatMessage[]): { client: LocalLlmClient; tier: "planner" | "coder" } {
     if (!this.cognitiveRoutingEnabled) {
       return { client: this.client, tier: "planner" };
@@ -1481,7 +2115,49 @@ export class AutonomousAgent {
     this.integrator.observe(event);
   }
 
+  public sweepWorktreesOnExit(activeTurn = false, queuedFollowUp = false): string[] {
+    if (this.exitSweepDone) return [];
+    this.exitSweepDone = true;
+    const wt = this.activeWorktree;
+    if (!wt) return [];
+    const operation = this.getUnresolvedOperation();
+    return this.exitSweep.sweep([{
+      binding: { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() },
+      activeTurn: activeTurn || Boolean(this.activeTurn), queuedFollowUp,
+      ...(operation ? { operationId: operation.invocationId } : {}),
+      release: () => this.releaseWorktreeBindingForExit(),
+    }]);
+  }
+
+  /** Clears the session's worktree binding before its checkout is removed, so a resume never points at a deleted path. */
+  private releaseWorktreeBindingForExit(): () => void {
+    const activeWorktree = this.activeWorktree;
+    const originalWorkspace = this.originalWorkspace;
+    if (!activeWorktree || !originalWorkspace) throw new Error("the worktree's original workspace is unavailable");
+    const restore = () => {
+      this.activeWorktree = activeWorktree;
+      this.originalWorkspace = originalWorkspace;
+      this.switchWorktreeWorkspace(activeWorktree.worktreePath);
+    };
+    this.activeWorktree = undefined;
+    this.originalWorkspace = undefined;
+    this.switchWorktreeWorkspace(originalWorkspace);
+    if (this.durable) {
+      try {
+        this.checkpointDurableState("worktree binding cleared before exit sweep");
+      } catch (error) {
+        restore();
+        throw error;
+      }
+    }
+    return () => {
+      restore();
+      if (this.durable) this.checkpointDurableState("worktree binding restored after exit sweep refusal");
+    };
+  }
+
   public shutdown(): void {
+    for (const notice of this.sweepWorktreesOnExit()) console.warn(notice);
     this.integrator.close();
     if (!this.sessionEnding) {
       this.sessionEnding = true;
@@ -1536,10 +2212,50 @@ export class AutonomousAgent {
     };
   }
 
+  /** The group that offers a tool: a built-in group, or its MCP server's. */
+  public groupOfTool(name: string): string | undefined {
+    const server = this.mcpManager.getToolServer(name)?.serverName;
+    return toolGroupOf(name) ?? (server === undefined ? undefined : mcpGroupName(server));
+  }
+
+  /** Groups the operator's request turns on, including MCP servers it names. */
+  public groupsRequestedBy(text: string): string[] {
+    return [...groupsTriggeredBy(text), ...mcpGroupsTriggeredBy(text, this.mcpServerTools().keys())];
+  }
+
+  /** Connected MCP tools (qualified names) by server. */
+  public mcpServerTools(): Map<string, string[]> {
+    const servers = new Map<string, string[]>();
+    if (this.disableExtensions) return servers;
+    for (const { function: { name } } of this.mcpManager.getToolDefinitions()) {
+      const server = this.mcpManager.getToolServer(name)!.serverName;
+      servers.set(server, [...(servers.get(server) ?? []), name]);
+    }
+    return servers;
+  }
+
   /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
   private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
     const owner = !this.isolatedReviewer && (this.depth === 0 || this.role === "implementer" || this.role === "tester");
     const posture = this.getCapabilityPosture();
+    const admits = (name: string): boolean => {
+      if (posture.roleAllows && !posture.roleAllows(name)) return false;
+      const cap = this.capabilityRegistry.getByToolName(name);
+      if (!cap) return !posture.readOnly;
+      return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
+    };
+    let mcpTools = this.disableExtensions ? [] : this.mcpManager.getToolDefinitions().filter((tool) => admits(tool.function.name));
+    const hiddenMcpGroups = new Map<string, string[]>();
+    // An agent without enable_tools (a role or delegated allow-list) could never reach a hidden tool, so it gets them all.
+    if (admits("enable_tools") && mcpToolsNeedGroups(mcpTools, this.contextLimit())) {
+      mcpTools = mcpTools.filter((tool) => {
+        const group = this.groupOfTool(tool.function.name);
+        if (!group || enabled.has(group)) return true;
+        const ownName = tool.function.name.slice(`mcp__${this.mcpManager.getToolServer(tool.function.name)!.serverName}__`.length);
+        hiddenMcpGroups.set(group, [...(hiddenMcpGroups.get(group) ?? []), ownName]);
+        return false;
+      });
+    }
     return this.toolRegistry.modelTools({
       enabledGroups: enabled,
       hasSkills: !this.disableExtensions && (this.skillManager?.listSkills().length ?? 0) > 0,
@@ -1547,15 +2263,11 @@ export class AutonomousAgent {
       // read, but offered anyway the model spent a step on each (eval debug-logs trace).
       offerObjective: owner && Boolean(this.objective),
       offerRequirements: !this.isolatedReviewer && this.offersRequirements(),
-      // Keep the retrieval capability out of normal requests unless masking is enabled.
-      maskOutput: Boolean(this.toolOutputMaskThreshold),
-      extensions: this.disableExtensions ? [] : [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
-      admits: (name) => {
-        if (posture.roleAllows && !posture.roleAllows(name)) return false;
-        const cap = this.capabilityRegistry.getByToolName(name);
-        if (!cap) return !posture.readOnly;
-        return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
-      },
+      // Keep the retrieval capability out of requests that have nothing to retrieve.
+      maskOutput: this.maskPolicy.mode === "always" || this.trimmedOutputs.size > 0,
+      extensions: this.disableExtensions ? [] : [...mcpTools, ...this.pluginManager.getCustomToolDefinitions()],
+      hiddenMcpGroups,
+      admits,
     });
   }
 
@@ -1604,7 +2316,7 @@ export class AutonomousAgent {
     const reserves = this.getContextReserves();
     // Include the groups this prompt will enable inside the turn, so a prompt that triggers a tool group is not
     // estimated without that group's schema.
-    const enabled = new Set([...this.enabledToolGroups, ...groupsTriggeredBy(content)]);
+    const enabled = new Set([...this.enabledToolGroups, ...this.groupsRequestedBy(content)]);
     const estimatedPromptTokens = this.scaledBudget(messages, contextLimit, this.effectiveTools(enabled)).totalActiveTokens;
     return {
       estimatedPromptTokens,
@@ -1692,19 +2404,71 @@ export class AutonomousAgent {
     this.findingsCondensed = recorded.some((state) => state.reduced);
   }
 
+  private rehydratePersistedCompactionProvenance(
+    record: DurableTaskState["compactionProvenance"] | undefined,
+  ): void {
+    this.compactionProvenance = record ?? undefined;
+    const summaryContent = record?.summaryContent;
+    const canonicalPrefix = "[Structured Context Memory - durable task state]\n";
+    if (!record || typeof summaryContent !== "string" || !summaryContent.startsWith(canonicalPrefix)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(summaryContent.slice(canonicalPrefix.length));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+    const candidate = parsed as {
+      version?: unknown;
+      notes?: unknown;
+      currentPlanStates?: unknown;
+      retainedObservations?: unknown;
+    };
+    if (candidate.version !== 2 || !Array.isArray(candidate.notes)) return;
+    const notes = candidate.notes.filter((entry): entry is string => typeof entry === "string");
+    const planStates = Array.isArray(candidate.currentPlanStates)
+      ? (candidate.currentPlanStates as DurablePlanState[])
+      : [];
+    const retainedObservations = Array.isArray(candidate.retainedObservations)
+      ? candidate.retainedObservations.filter(
+          (entry): entry is [number, string] => Array.isArray(entry) && Number.isInteger(entry[0]) && typeof entry[1] === "string",
+        )
+      : [];
+    const provenance: CanonicalDurableProvenance = {
+      recordId: record.recordId,
+      predecessorIds: Array.isArray(record.predecessorIds) ? [...record.predecessorIds] : [],
+      supersededPlanStateIds: Array.isArray(record.supersededPlanStateIds) ? [...record.supersededPlanStateIds] : [],
+      notes,
+      planStates,
+      content: summaryContent,
+      retainedObservations,
+    };
+    const store = canonicalDurableProvenance.get(this);
+    if (!store) return;
+    this.messages.forEach((msg, index) => {
+      if (index > 0 && msg.role === "system" && msg.content === summaryContent) {
+        store.set(msg, provenance);
+      }
+    });
+  }
+
   public restoreSession(
     msgs: ChatMessage[],
     unverifiedChangesPending?: boolean,
     objective?: ObjectiveLedger | null,
     findings?: readonly string[] | null,
-    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests">,
+    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests" | "compactionProvenance" | "currentOperation" | "unresolvedOperations" | "decisionHistory" | "operationHistory" | "workingSet">,
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
+    this.memoryToolObservationPaths.clear();
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
+    this.rehydratePersistedCompactionProvenance(recovery?.compactionProvenance);
     this.restoreFindings(findings);
+    this.workingSet = restoreWorkingSet(recovery?.workingSet, this.workingSessionId());
+    this.workingSetRestored = this.workingSet !== undefined;
     this.objective = objective ?? undefined;
     this.typecheckBaseline.clear();
     this.typecheckBaselineUnavailableAfterResume = true;
@@ -1714,9 +2478,19 @@ export class AutonomousAgent {
       // to the model as still pending and applied at the first step of the next turn.
       this.objective.continuation = { ...this.objective.continuation, segments: 1, lastProgressStep: 0 };
     }
+    this.restoreMemoryPrefix();
     this.settleUnrecordedToolCalls();
+    const recoveredCurrent = isUnresolvedOperation(recovery?.currentOperation) ? recovery?.currentOperation : undefined;
+    const recoveredList = (recovery?.unresolvedOperations ?? []).filter(isUnresolvedOperation);
+    this.restoreUnresolvedOperation(
+      recoveredCurrent ?? recoveredList.at(-1) ?? this.lastUnsettledOperations.at(-1),
+      recoveredList.length ? recoveredList : this.lastUnsettledOperations,
+      recovery?.decisionHistory,
+    );
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
     this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
+    const routeChanged = revalidateInferenceContextRoutes(this.inferenceContextManifests, this.config.roleRoutes ?? {});
+    if (routeChanged && this.objective) invalidateContextEvidence(this.objective, "operator model route changed while the session was paused; prior context evidence requires revalidation");
     this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
     this.recoveredOperation = recovery?.operation;
     this.untrustedRecoveredBaseline = recovery?.changeBaseline ?? undefined;
@@ -1799,7 +2573,7 @@ export class AutonomousAgent {
   }
 
   /** Whether a passing, covering run of the discovered `command` is independent evidence of the change. */
-  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
+  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
     return verifierDefinitionAtCaptureImpl.call(this, command, trustedDeliverables);
   }
 
@@ -1847,6 +2621,8 @@ export class AutonomousAgent {
   private persistProgress(progress: { commandRuleDecisions?: boolean; verificationConfigAttempts?: boolean; messages?: boolean; unverifiedChangesPending?: boolean; changeBaseline?: ChangeBaseline | null; inferenceContextManifests?: boolean }): boolean {
     if (!this.durable || this.restoringConversation) return true;
     let saved = true;
+    // Each durable save closes the active interval so a crash cannot leave unaccounted time against an explicit limit.
+    if (this.objective?.execution?.taskActiveSinceMs !== undefined) trackingOf(this.objective).checkpointTaskElapsed();
     try {
       if (this.stateManager && !this.stateManager.hasTaskState(this.currentTaskId)) this.checkpointDurableState();
       else this.stateManager?.recordProgress(this.currentTaskId, {
@@ -1854,6 +2630,7 @@ export class AutonomousAgent {
         ...(progress.messages ? {
           messages: this.messages,
           findings: this.getFindings(),
+          workingSet: this.refreshWorkingSet(),
           objective: this.objective ?? null,
           unverifiedChangesPending: this.hasPendingModifications,
           changeBaseline: this.changeBaseline
@@ -1982,6 +2759,7 @@ export class AutonomousAgent {
    * that its outcome is unknown. Returns the tools of those calls.
    */
   private settleUnrecordedToolCalls(): string[] {
+    this.lastUnsettledOperations = [];
     let last = -1;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       if (this.messages[i].role === "assistant" && this.messages[i].tool_calls?.length) {
@@ -2000,6 +2778,22 @@ export class AutonomousAgent {
         name: call.function.name,
         content: "No result was recorded for this call: Nexus stopped before it finished or before its result was saved. Its effects, if any, are unknown; check them before relying on them.",
       });
+      if (this.mayWrite(call.function.name)) {
+        let parsedArgs: unknown = call.function.arguments;
+        if (typeof call.function.arguments === "string") {
+          try { parsedArgs = JSON.parse(call.function.arguments); }
+          catch { parsedArgs = { raw: call.function.arguments }; }
+        }
+        this.lastUnsettledOperations.push({
+          invocationId: call.id,
+          toolName: call.function.name,
+          argsSummary: String(call.function.arguments ?? "").slice(0, 200),
+          ...(argsFingerprint(call.function.name, parsedArgs) ? { argsHash: argsFingerprint(call.function.name, parsedArgs) } : {}),
+          startedAt: new Date().toISOString(),
+          status: "interrupted",
+          outcomeUnknown: true,
+        });
+      }
     }
     return unsettled.map((call) => call.function.name);
   }
@@ -2013,7 +2807,46 @@ export class AutonomousAgent {
     return toolName === "spawn_subagent" || !capability || changesWorkspace(capability);
   }
 
+  /** Counts for the rules and memory lines of an attached interface; undefined where they are not known. */
+  public getRulesSummary(): RulesSummaryCounts | undefined {
+    if (!this.rulesApply()) return undefined;
+    try {
+      return summarizeRules(this.scopedRules.describe(this.rulesInput()));
+    } catch (error) {
+      if (process.env.NEXUS_DEBUG === "1") console.log(`[rules] summary unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+
+  public getMemorySummary(): MemorySummaryCounts | undefined {
+    return this.lastMemoryProjection && summarizeMemory(this.lastMemoryProjection.memory, this.lastMemoryProjection.prefix, this.memoryMirrorProblem !== undefined);
+  }
+
+  /** Memory admitted for the delegated children that are running, by dispatch number. */
+  public getChildMemoryUse(dispatch: number): MemorySlotUse | undefined {
+    return this.childMemoryUse.get(dispatch);
+  }
+
+  /** Why the workspace copy of the working memory is out of date, when it is. */
+  public getMemoryMirrorProblem(): string | undefined {
+    return this.memoryMirrorProblem;
+  }
+
   public resetConversation(): void {
+    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox);
+    this.bypassHistoryKnown = true;
+    this.maskedObservations.clear();
+    this.trimmedOutputs.clear();
+    this.countedMasks.clear();
+    this.workingSet = undefined;
+    this.workingSetRestored = false;
+    this.publishedWorkingRevision = undefined;
+    this.lastMemoryProjection = undefined;
+    this.lastRecordedFailureAt = undefined;
+    this.scopedRules.resetCandidate();
+    this.ruleBaseline = undefined;
+    this.settledTurns = 0;
+    this.pendingTurnMessage = undefined;
     this.resumedProviderWaits = [];
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -2043,12 +2876,11 @@ export class AutonomousAgent {
     this.committedCompactions = [];
     this.compactionProvenance = undefined;
     this.archiveForReading = [];
-    this.messages = [
-      {
-        role: "system",
-        content: this.buildSystemPrompt(),
-      },
-    ];
+    this.admittedRequest = undefined;
+    this.resetMemoryShedding();
+    this.memoryToolObservationPaths.clear();
+    const systemPrompt = this.buildSystemPrompt();
+    this.messages = [withPromptProvenance({ role: "system", content: systemPrompt }, systemPrompt, this.memoryPromptProvenance)];
     this.restoreFindings(undefined);
   }
 
@@ -2069,6 +2901,30 @@ export class AutonomousAgent {
 
   public setObserver(observer: AgentObserver | undefined): void {
     this.observer = observer;
+  }
+
+  public addObserver(observer: AgentObserver | undefined): void {
+    if (!observer) return;
+    const previous = this.observer;
+    if (!previous) {
+      this.observer = observer;
+      return;
+    }
+    const combined: Record<string, unknown> = { ...previous };
+    for (const [key, next] of Object.entries(observer)) {
+      const current = combined[key];
+      combined[key] = typeof current === "function" && typeof next === "function"
+        ? (...args: unknown[]) => {
+            current.apply(previous, args);
+            next.apply(observer, args);
+          }
+        : next;
+    }
+    this.observer = combined as AgentObserver;
+  }
+
+  public getObserver(): AgentObserver | undefined {
+    return this.observer;
   }
 
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
@@ -2178,6 +3034,7 @@ export class AutonomousAgent {
         : [this.primaryWorkspacePathIdentity, this.workspacePathIdentity]
     );
     this.config.workspace = newWorkspace;
+    reloadRulesConfigForWorkspace(this.config);
     this.bridge = this.carryVerificationAttempts(new RustCoreBridge(
       this.config.workspace,
       this.config.shell,
@@ -2200,7 +3057,7 @@ export class AutonomousAgent {
     this.sessionDiff.setWorkspace(newWorkspace);
     this.engineeringReviewStore?.setWorkspace(newWorkspace);
     this.bridge.getConcurrencyCoordinator().setSessionId(this.sessionDiff.getSessionId());
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.setupSpineHandlers();
     this.resetConversation();
   }
@@ -2276,6 +3133,12 @@ export class AutonomousAgent {
     authorizedDisclosureOrigins?: string[];
   }): void {
     const previous = this.client;
+    const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
+    // Limits, timeouts and pins belong to a server: the target gets its own, or none.
+    const current = serverSettingsFor(this.config, target.endpoint);
+    const saved = savedServerSettings(target.provider, target.endpoint);
+    // The saved settings hold no pin, so one that this session set for the server is kept.
+    const serverSettings = saved ? { ...saved, tlsPinnedFingerprint256: current.tlsPinnedFingerprint256 } : current;
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
@@ -2284,12 +3147,30 @@ export class AutonomousAgent {
       credentialOrigin: target.credentialOrigin,
       authorizedDisclosureOrigins: target.authorizedDisclosureOrigins ?? this.config.authorizedDisclosureOrigins,
       fallbackEndpoints: target.provider ? undefined : this.config.fallbackEndpoints,
+      roleRoutes: undefined,
     });
+    replaceServerSettings(this.config, serverSettings);
     const next = new LocalLlmClient(this.config, { boundary: previous.getBoundary(), taskId: previous.getTaskId(), sessionId: previous.getSessionId() });
     this.client = next;
+    this.roleClients.clear();
+    if (hadRoleRoutes && this.objective) invalidateContextEvidence(this.objective, "inference route changed during the session; prior context evidence requires revalidation");
     this.plannerClient = next;
     this.coderClient = next;
     this.cognitiveRoutingEnabled = false;
+    this.bindFastModel();
+  }
+
+  /** Runs the roles that the operator left free on the gateway's fast model, or on the main one when it has none. */
+  private bindFastModel(): void {
+    const before = this.config.roleRoutes;
+    const routes = withFastModelRoutes(before, this.config, this.config.fastModel);
+    this.config.roleRoutes = Object.keys(routes).length ? routes : undefined;
+    for (const role of new Set([...Object.keys(before ?? {}), ...Object.keys(routes)]) as Set<ModelRoutingRole>) {
+      if (this.roleClients.has(role) && routes[role]?.revision === before?.[role]?.revision) continue;
+      const client = createRoleClient(this.config, role);
+      if (client) this.roleClients.set(role, client);
+      else this.roleClients.delete(role);
+    }
   }
 
   public setModel(newModel: string): void {
@@ -2343,6 +3224,12 @@ export class AutonomousAgent {
       requirements: reviewCtx.requirements,
       validation: reviewCtx.validation,
     });
+    if (scope === "session") {
+      try {
+        const feedback = listHunkFeedback(this.config.workspace, this.sessionDiff);
+        snapshot.hunkFeedback = { ...feedback, anchors: feedback.anchors.map(({ id, path, index }) => ({ id, path, index })) };
+      } catch { /* Hunk actions require a provable Git candidate and protected journal. */ }
+    }
     const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
     if (engineeringReview) {
       snapshot.engineeringReview = engineeringReview;
@@ -2352,7 +3239,33 @@ export class AutonomousAgent {
         } catch {}
       }
     }
+    if (options.writeArtifact && snapshot.snapshotPath) {
+      writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+    }
     return snapshot;
+  }
+
+  /** Invalidate current proof after an approved hunk write, including when undo restores old bytes. */
+  public noteHunkMutation(): void {
+    this.mutationSeq++;
+    if (this.objective) {
+      invalidateVerified(this.objective, "Hunk edit changed the workspace");
+      invalidateValidationChecks(this.objective, "Hunk edit changed the workspace");
+      invalidateContextEvidence(this.objective, "Hunk edit changed the workspace");
+    }
+    this.setUnverifiedChanges(true);
+    this.verificationEvidence = undefined;
+    this.activeValidationReceipt = undefined;
+    this.candidateTracker.invalidateReceipts("Hunk edit changed the workspace");
+    reloadRulesConfigForWorkspace(this.config);
+    const reserves = this.getContextReserves();
+    const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+      ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
+    });
+    if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
 
   /** Run an independent, read-only, policy-isolated engineering review over the current change. */
@@ -2404,6 +3317,12 @@ export class AutonomousAgent {
   /** Bind the durable session diff ledger to the active session ID and sessions directory. */
   public bindSessionDiff(sessionId: string, sessionsDir?: string): void {
     if (sessionsDir) this.sessionsDirOverride = sessionsDir;
+    const resolvedDir = sessionsDir ?? this.sessionsDirOverride ?? defaultSessionsDir();
+    this.approvalSink = {
+      sessionId,
+      sessionsDir: resolvedDir,
+      seq: this.approvalSink?.sessionId === sessionId ? this.approvalSink.seq : 0,
+    };
     this.sessionDiff.rebind(sessionId, sessionsDir);
     this.engineeringReviewStore?.rebind(sessionId, sessionsDir);
     this.bridge.getConcurrencyCoordinator().setSessionId(sessionId, sessionsDir);
@@ -2796,6 +3715,9 @@ export class AutonomousAgent {
   public restoreConversation(
     session: {
       messages: ChatMessage[];
+      sandbox_mode?: "dangerously_bypassed";
+      settledTurns?: number;
+      contextInventory?: { settledTurns?: number };
       unverifiedChangesPending?: boolean;
       objective?: ObjectiveLedger | null;
       findings?: readonly string[] | null;
@@ -2803,7 +3725,11 @@ export class AutonomousAgent {
       providerRecovery?: DurableTaskState["providerRecovery"];
       operation?: DurableTaskState["operation"];
       changeBaseline?: DurableTaskState["changeBaseline"];
+      currentOperation?: DurableTaskState["currentOperation"];
+      unresolvedOperations?: DurableTaskState["unresolvedOperations"];
+      decisionHistory?: DurableTaskState["decisionHistory"];
       lastTurn?: TurnResult | null;
+      workingSet?: DurableTaskState["workingSet"];
       verificationConfigAttempts?: DurableTaskState["verificationConfigAttempts"];
       commandRuleDecisions?: DurableTaskState["commandRuleDecisions"];
       model?: string;
@@ -2811,10 +3737,13 @@ export class AutonomousAgent {
     },
     readArchive: (committed?: ReadonlySet<string>) => ArchiveRead<ChatMessage>,
   ): string | undefined {
+    this.restoreSettledTurns(session);
     // Nothing is saved until the whole record is restored: a save part-way (restoreSession marks changes pending)
     // would write the session record without its last turn, history or model, poorer than the one being restored.
     this.restoringConversation = true;
     try {
+      this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || session.sandbox_mode === "dangerously_bypassed");
+      this.bypassHistoryKnown = true;
       this.rememberResumedProviderWait(session.lastTurn);
       this.adoptRecordedModel(session.model, session.endpoint);
       const committedIds: string[] = Array.isArray(session.history?.committedCompactions) ? session.history.committedCompactions.filter((id: unknown): id is string => typeof id === "string") : [];
@@ -3044,20 +3973,622 @@ export class AutonomousAgent {
    */
   private requestMessages(source: ChatMessage[] = this.messages): ChatMessage[] {
     // CX-4: old tool results the model already acted on are masked last, so presence checks above see the stored ones.
-    return maskToolOutputs(this.requestMessagesUnmasked(source), this.toolOutputMaskThreshold);
+    return this.maskOldOutputs(this.requestMessagesUnmasked(source));
+  }
+
+  private maskOldOutputs(messages: ChatMessage[]): ChatMessage[] {
+    return maskToolOutputs(messages, this.maskPolicy.mode === "always" ? this.maskPolicy.tokens : undefined, this.trimmedOutputs);
+  }
+
+  /**
+   * C1: when the next request nears the window, masks the oldest large results the model has acted on, before the
+   * compaction ladder has to summarise anything. No model call; every masked result is read back exactly by its id.
+   */
+  private trimUnderPressure(step: number, requestId: string, contextLimit: number, reserves: { completion: number; toolResponse: number }): void {
+    if (this.maskPolicy.mode !== "pressure" || !isContextPressureHigh(this.requestMessages(), this.getEffectiveTools(), contextLimit, TRIM_AT_PERCENT, reserves.completion, reserves.toolResponse, 1000)) return;
+    const target = (contextLimit - reserves.completion - reserves.toolResponse) / 2;
+    const before = this.scaledBudget(this.messages, contextLimit).totalActiveTokens;
+    const selected = selectOutputsToMask(this.messages, before - target, contextLimit, this.trimmedOutputs);
+    if (!selected.length) return;
+    for (const key of selected) this.trimmedOutputs.add(key);
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=outputs_trimmed trimmed=${selected.length} estimated_tokens_before=${before} estimated_tokens=${this.scaledBudget(this.messages, contextLimit).totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
+  }
+
+  private rulesInput(): { workspace: string; homeDir: string; trusted: boolean; stage: WorkflowStage; config?: RulesConfig; availableInputTokens: number } {
+    const reserves = this.getContextReserves();
+    return {
+      workspace: this.config.workspace,
+      homeDir: operatorConfigHome(),
+      trusted: isWorkspaceTrusted(this.config.workspace),
+      stage: this.config.rulesStage ?? "dev",
+      ...(this.config.rules ? { config: this.config.rules } : {}),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+    };
+  }
+
+  /** Why an edit is held until the model has seen the rules that cover its file, or undefined when it may run. */
+  public editHeldForRules(toolName: string, args: Record<string, unknown>): string | undefined {
+    if (!this.rulesApply()) return undefined;
+    return this.scopedRules.holdEdit(toolName, args, this.config.workspace, () => this.rulesInput());
+  }
+
+  private rulesApply(): boolean {
+    return !this.isolatedReviewer && this.isolatedSystemPrompt === undefined && !this.config.rulesConfigError;
+  }
+
+  /** Files a command changed without naming them: rules that cover them apply from the next request. */
+  private noteChangedRuleTargets(): void {
+    if (this.scopedRulesMutationSeq === this.mutationSeq) return;
+    if (this.preTaskChanged && this.mutationSeq > 0) {
+      const changed = workspaceChangedPaths(this.config.workspace).filter((file) => !this.preTaskChanged!.has(file));
+      this.scopedRules.note(changed.flatMap((file) => ruleTarget(this.config.workspace, file) ?? []));
+    }
+    this.scopedRulesMutationSeq = this.mutationSeq;
+  }
+
+  /** The path-scoped rules section for a request built from `messages`, or null when no touched file is covered. */
+  private scopedRulesSection(messages: readonly ChatMessage[], turnStart: number): string | null {
+    if (!this.rulesApply()) return null;
+    this.scopedRules.note(this.memoryTargetsFromMessages(messages, turnStart));
+    try {
+      this.noteChangedRuleTargets();
+    } catch (error) {
+      // Not a Git checkout, or Git refused: the tools' own targets still select rules, and verification reports the gap.
+      if (process.env.NEXUS_DEBUG === "1") console.log(`[rules] changed files unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      this.scopedRulesMutationSeq = this.mutationSeq;
+    }
+    const section = this.scopedRules.project(this.rulesInput());
+    this.scopedRulesOmitted = section.omittedMandatory;
+    return section.text;
   }
 
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
-    const messages = labelSummaryBlocks(source);
+    // Resolve the turn boundary on the source array before labelSummaryBlocks may clone it.
+    const sourceTurnStartIndex = this.memoryTurnStartFor(source);
+    // Refresh the actual source first message before summary labelling copies the array.
+    this.revalidateMemoryPrefixForRequest(source);
+    let messages = labelSummaryBlocks(source);
+    let memoryDigest = this.memoryPrefixDigest || "none";
+    const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
+    // Extract targets and the Working anchor before generated projections are inserted: indices refer to the source.
+    const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages, sourceTurnStartIndex) : [];
+    const sourceTurnStart = memoryEligible ? sourceTurnStartIndex : messages.length;
+    let ledgerOffset = 0;
+    let ledgerPinned = false;
+    const scopedRules = messages.length > 0 ? this.scopedRulesSection(messages, sourceTurnStartIndex) : null;
+    if (scopedRules) memoryDigest = `${memoryDigest}|rules:${createHash("sha256").update(scopedRules).digest("hex")}`;
+    const rulesDigest = memoryDigest;
     const ledger = this.objective;
-    if (!ledger || !this.durable || messages.length === 0) return messages;
-    const inContext = this.objectiveInContext(messages);
-    if (!ledgerNeedsPinning(ledger, inContext)) return messages;
-    // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
-    const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
-    const { presentCalls } = observationPresence(messages);
-    const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
-    return [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+    if (ledger && this.durable && messages.length > 0) {
+      const inContext = this.objectiveInContext(messages);
+      if (ledgerNeedsPinning(ledger, inContext)) {
+        // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
+        const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
+        const { presentCalls } = observationPresence(messages);
+        const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
+        messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+        ledgerOffset = 1;
+        ledgerPinned = true;
+      }
+    }
+    if (scopedRules) {
+      messages = [messages[0], { role: "system", content: scopedRules }, ...messages.slice(1)];
+      ledgerOffset++;
+    }
+    if (!memoryEligible) {
+      this.lastRequestMemoryDigest = memoryDigest;
+      return messages;
+    }
+    try {
+      const trusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
+      const branch = trusted && !this.memoryShedding.recall ? this.memoryBranchContext() : undefined;
+      // Slot sizing uses the conservative one-token-per-byte fallback here; route-aware slot sizing before admission
+      // remains a documented follow-up (full-request route counting still enforces the final ceiling).
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted,
+        sessionId: this.workingSessionId(),
+        targets: memoryTargets,
+        branch,
+        frozenPrefix: this.memoryPrefixEpoch,
+        // Until something was condensed or restored, the conversation itself still shows all of this.
+        working: this.workingSet && (this.compactions > 0 || this.workingSetRestored)
+          ? { state: toWorkingState(this.workingSet, ledgerPinned ? undefined : ledger?.objective), mirrored: this.workingMirrored }
+          : this.workingMirrored ? null : undefined,
+        memoryPolicy: {
+          omitPrefix: this.memoryShedding.prefix,
+          omitRecall: this.memoryShedding.recall,
+          working: this.memoryShedding.working,
+        },
+      });
+      this.lastMemoryProjection = { memory: projection, prefix: this.memoryPrefixEpoch };
+      memoryDigest = `${rulesDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
+      // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
+      // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
+      const memoryPrelude: ChatMessage[] = [];
+      if (projection.prefix) memoryPrelude.push({ role: "system", content: projection.prefix.text });
+      if (projection.recall) memoryPrelude.push({ role: "system", content: projection.recall.text });
+      if (memoryPrelude.length) messages = [messages[0], ...memoryPrelude, ...messages.slice(1)];
+      if (projection.working) {
+        // Working belongs before the turn's first operator message (or autonomous boundary), after projections.
+        const shifted = sourceTurnStart > 0 ? sourceTurnStart + ledgerOffset + memoryPrelude.length : -1;
+        const at = shifted >= 0 && shifted <= messages.length ? shifted : messages.length;
+        messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
+      }
+    } catch {
+      this.lastMemoryProjection = undefined;
+      memoryDigest = `${rulesDigest}|error`;
+      // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
+    }
+    this.lastRequestMemoryDigest = memoryDigest;
+    return messages;
+  }
+
+  /** Start index of the current turn's operator/tool messages in a request source. */
+  private memoryTurnStartFor(messages: readonly ChatMessage[]): number {
+    const mapped = this.memoryTurnBoundaries.get(messages as ChatMessage[]);
+    if (mapped !== undefined && mapped >= 0 && mapped <= messages.length) return mapped;
+    const marker = this.memoryTurnStartMarker;
+    if (marker) {
+      const at = messages.indexOf(marker);
+      if (at >= 0) return at;
+    }
+    if (this.activeTurn && this.memoryTurnStartIndex !== undefined && this.memoryTurnStartIndex >= 0 &&
+        this.memoryTurnStartIndex <= messages.length && messages.length === this.messages.length) {
+      return this.memoryTurnStartIndex;
+    }
+    // Outside a tracked turn (direct shaping/tests/resumed history): the latest operator submission starts the
+    // current turn; earlier tool calls and prompts belong to previous turns.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === "user" && message.harness === undefined) return i;
+    }
+    return 0;
+  }
+
+  /**
+   * Workspace-relative paths from operator deliverables, explicit paths in the current operator request, and
+   * successful file tool observations in the current turn; bounded and sorted. Historical turns never contribute.
+   */
+  private memoryTargetsFromMessages(messages: readonly ChatMessage[], turnStartOverride?: number): string[] {
+    const workspace = path.resolve(this.config.workspace);
+    const targets = new Set<string>();
+    const addTarget = (raw: unknown): void => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspace, raw);
+      const rel = path.relative(workspace, resolved);
+      // Reject the parent segment and descendants outside the workspace, but keep ordinary names like "..notes.md".
+      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return;
+      const normalized = rel.split(path.sep).join("/");
+      if (normalized.split("/").some((part) => part === "" || part === "." || part === "..") || /[\u0000-\u001f\u007f]/.test(normalized)) return;
+      targets.add(normalized);
+    };
+    for (const target of this.config.trustedDeliverableFiles ?? []) addTarget(target);
+    const turnStart = turnStartOverride ?? this.memoryTurnStartFor(messages);
+    const currentTurn = messages.slice(turnStart);
+    for (const message of currentTurn) {
+      if (message.role !== "user" || message.harness !== undefined) continue;
+      for (const token of explicitPathTokens(targetMessageText(message.content))) addTarget(token);
+    }
+    const results = new Map<string, string>();
+    for (const message of currentTurn) {
+      if (message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string") {
+        results.set(message.tool_call_id, message.content);
+      }
+    }
+    const fileTools = new Set(["read_file", "write_file", "edit_file", "patch_file", "delete_file", "file_info", "outline_file", "batch_read"]);
+    for (const message of currentTurn) {
+      if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) {
+        const name = call.function?.name;
+        if (!name || !fileTools.has(name)) continue;
+        if (typeof call.id !== "string") continue;
+        const result = results.get(call.id);
+        if (result === undefined) continue;
+        if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) continue;
+        const observed = this.memoryToolObservationPaths.get(call.id);
+        if (observed !== undefined) {
+          for (const target of observed) addTarget(target);
+          continue;
+        }
+        let args: Record<string, unknown>;
+        try {
+          const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          args = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        for (const path of verifiedToolObservationPaths(name, args, result)) addTarget(path);
+      }
+    }
+    return [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 64);
+  }
+
+  /** Record verified observation paths from the structured success receipt before presentation notes wrap it. */
+  private rememberToolObservationPaths(call: ToolCall, receipt: ExecutionReceipt): void {
+    this.memoryToolObservationPaths.delete(call.id);
+    if (!receipt.success) return;
+    let args: Record<string, unknown> | undefined;
+    try {
+      const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+    } catch {
+      args = undefined;
+    }
+    const paths = args ? verifiedToolObservationPaths(call.function.name, args, receipt.output) : [];
+    this.memoryToolObservationPaths.set(call.id, paths);
+    while (this.memoryToolObservationPaths.size > 256) {
+      const oldest = this.memoryToolObservationPaths.keys().next().value;
+      if (oldest === undefined) break;
+      this.memoryToolObservationPaths.delete(oldest);
+    }
+  }
+
+  /** Current branch for scoped digest recall; detached/unavailable is null and never guessed from task state. */
+  private memoryBranchContext(): string | null {
+    const workspace = path.resolve(this.config.workspace);
+    const cached = this.memoryBranchCache;
+    if (this.activeTurn && cached && cached.workspace === workspace && cached.mutationSeq === this.mutationSeq) return cached.branch;
+    let branch: string | null = null;
+    try {
+      const result = hardenedGit(this.config.workspace, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+      const name = result.status === 0 ? result.stdout.trim() : "";
+      if (name && name !== "HEAD") branch = name;
+      else {
+        const symbolic = hardenedGit(this.config.workspace, ["symbolic-ref", "--short", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+        const short = symbolic.status === 0 ? symbolic.stdout.trim() : "";
+        branch = short && short !== "HEAD" ? short : null;
+      }
+    } catch {
+      branch = null;
+    }
+    if (this.activeTurn) this.memoryBranchCache = { workspace, mutationSeq: this.mutationSeq, branch };
+    return branch;
+  }
+
+  /** Fresh startup-Prefix snapshot from the current stores/authority; used for build, revalidation and restore. */
+  private currentMemoryPrefix(): { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null {
+    if (this.depth > 0 || this.isolatedReviewer || this.memoryShedding.prefix) return null;
+    try {
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
+        sessionId: this.currentTaskId,
+        targets: this.memoryTargetsFromMessages([]),
+        prefixOnly: true,
+      });
+      const prefix = projection.prefix;
+      if (!prefix) return null;
+      return {
+        text: prefix.text,
+        factIds: [...prefix.factIds],
+        factTargets: [...prefix.factTargets],
+        tokens: prefix.tokens,
+        bytes: prefix.bytes,
+        digest: createHash("sha256").update(prefix.text).digest("hex"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Revalidate the frozen Prefix epoch before shaping each request. An external store change is reported as drift,
+   * never by rebuilding the whole system prompt: rules, skills and knowledge must stay byte-stable for the epoch.
+   * Only a destructive change (a frozen fact deleted or superseded) is patched in place, at the verified memory
+   * span, so stale Prefix bytes cannot reach the provider. Explicit `/memory` refresh, reset and resume rebuild.
+   */
+  private revalidateMemoryPrefixForRequest(messages: ChatMessage[]): void {
+    const first = messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
+        !first.content.includes("### Operating Rules:")) return;
+    const fresh = this.currentMemoryPrefix();
+    const freshDigest = fresh?.digest ?? "";
+    // Check the actual message being shaped, not only the agent-wide digest: a compaction candidate may still hold an
+    // older system message after another session refreshed the live conversation's Prefix.
+    const existingProvenance = validatedProvenance(first.memoryPromptProvenance, first.content);
+    const spanText = existingProvenance && existingProvenance.memoryStart < existingProvenance.memoryEnd
+      ? first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)
+      : "";
+    if (existingProvenance) {
+      // No memory in the prompt is the empty digest, as in `freshDigest`; hashing "" reported drift on every request.
+      const current = spanText ? createHash("sha256").update(spanText).digest("hex") : "";
+      if (current === freshDigest) return;
+    } else if (freshDigest === this.memoryPrefixDigest) return;
+
+    const freshTargets = new Set<string>([...(fresh?.factIds ?? []), ...(fresh?.factTargets ? [...fresh.factTargets] : [])]);
+    const removed = [...this.memoryPrefixEpoch.factIds, ...(this.memoryPrefixEpoch.factTargets ? [...this.memoryPrefixEpoch.factTargets] : [])].filter((id) => !freshTargets.has(id));
+    // Compare the candidate's verified rows, not the shared epoch: the live message may have advanced that epoch
+    // while a compaction summary was in flight. A deleted row or a same-ID correction is destructive; a genuine
+    // addition leaves the frozen bytes untouched. Stale Prefix bytes must never be committed or sent to the provider.
+    const freshRows = fresh ? memoryFactRows(fresh.text) : new Map<string, string>();
+    const destructive = existingProvenance
+      ? [...memoryFactRows(spanText)].some(([target, row]) => freshRows.get(target) !== row)
+      : removed.length > 0 || !fresh;
+    if (destructive) {
+      if (existingProvenance) {
+        // Patch the candidate's verified memory span too: a compaction candidate may not be the live first message.
+        // Never rebuild the whole prompt here: rules, skills and knowledge must stay byte-stable for the epoch.
+        messages[0] = this.patchMemorySpanInCandidate(first, existingProvenance, fresh);
+      } else {
+        // A restored/legacy prompt has no verified memory span. A revoked fact must not survive until reset, so this
+        // destructive drift alone rebuilds; non-destructive additions above stay byte-stable.
+        const content = this.buildSystemPrompt();
+        const provenance = this.memoryPromptProvenance;
+        const patched = withPromptProvenance(first, content, provenance);
+        messages[0] = patched;
+        const stored = this.messages[0];
+        if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content && stored !== first) {
+          this.messages[0] = withPromptProvenance(stored, content, provenance);
+        }
+      }
+    }
+    if (diagnosticLogEnabled()) {
+      console.log(`[context_memory] state=memory_prefix_drift destructive=${destructive ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
+    }
+  }
+
+  private nextMemoryShedStage(): "recall" | "working_compact" | "working_omit" | "prefix" | null {
+    if (!this.memoryShedding.recall) return "recall";
+    if (this.memoryShedding.working === "full") return "working_compact";
+    if (this.memoryShedding.working === "compact") return "working_omit";
+    if (!this.memoryShedding.prefix) return "prefix";
+    return null;
+  }
+
+  /** Apply the next ordered optional-memory reduction when a full request does not fit the active window. */
+  private shedNextMemoryStage(step: number, requestId: string, reason: string): boolean {
+    const stage = this.nextMemoryShedStage();
+    if (!stage) return false;
+    if (stage === "recall") this.memoryShedding.recall = true;
+    else if (stage === "working_compact") this.memoryShedding.working = "compact";
+    else if (stage === "working_omit") this.memoryShedding.working = "omit";
+    else {
+      this.memoryShedding.prefix = true;
+      const first = this.messages?.[0];
+      if (first && first.role === "system" && typeof first.content === "string" && this.isolatedSystemPrompt === undefined &&
+          first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") &&
+          first.content.includes("### Operating Rules:")) {
+        const content = this.buildSystemPrompt();
+        this.installSystemPromptContent(first, content);
+      } else {
+        this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+        this.memoryPrefixDigest = "";
+      }
+    }
+    if (diagnosticLogEnabled()) {
+      console.log(`[context_memory] step=${step} request_id=${requestId} state=memory_shed slot=${stage} reason=${reason}`);
+    }
+    return true;
+  }
+
+  /** Bound counting/dispatch messages; recovery retries reuse the admitted projection without re-reading live stores. */
+  public admittedSubmissionMessages(fallback?: ChatMessage[]): ChatMessage[] {
+    if (this.admittedRequest) return this.admittedRequest.messages;
+    return fallback ?? this.requestMessages(this.messages);
+  }
+
+  public admittedSubmissionTools(): ToolDefinition[] {
+    if (this.admittedRequest) return this.admittedRequest.tools;
+    return this.getEffectiveTools();
+  }
+
+  private resetMemoryShedding(): void {
+    this.memoryShedding = { recall: false, working: "full", prefix: false };
+  }
+
+  /**
+   * A restored prompt can carry memory captured in another session before deletions, trust or read-only changes.
+   * Regenerate Nexus system prompts from current stores/authority before the first resumed request and bind the
+   * frozen Prefix epoch to the regenerated bytes. Saved provenance locates the verified memory span exactly; older
+   * records without it use a conservative reconstruction path that never mistakes quoted rule text for the section.
+   */
+  private restoreMemoryPrefix(): void {
+    this.admittedRequest = undefined;
+    this.memoryToolObservationPaths.clear();
+    this.resetMemoryShedding();
+    const first = this.messages?.[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) {
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
+    if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
+        !first.content.includes("### Operating Rules:")) {
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
+    const fresh = this.currentMemoryPrefix();
+    const saved = validatedProvenance(first.memoryPromptProvenance, first.content);
+    if (saved) {
+      this.applyMemoryPrefixRestore(first, saved.memoryStart, saved.memoryEnd, saved.insertAt, fresh);
+      return;
+    }
+    this.restoreLegacyMemoryPrefix(first, fresh);
+  }
+
+  /** Build the current rule block and generated tail used to verify or place a legacy Prefix section. */
+  private legacyPromptParts(): { rulesSection: string; generatedTail: string } {
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
+    let projectRules: string | null = null;
+    if (!this.config.rulesConfigError) {
+      try {
+        const rulesStartup = resolveTrustedProjectRules(this.config.workspace, undefined, {
+          ...(this.config.rules ? { rules: this.config.rules } : {}),
+          readOnly: Boolean(this.config.readOnly),
+          availableInputTokens,
+          ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
+        });
+        if (!rulesStartup.contextLimitReached) projectRules = rulesStartup.prompt;
+      } catch {
+        projectRules = null;
+      }
+    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
+    const skillsSection = this.skillManager ? `\n${catalog}` : "";
+    const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
+    return { rulesSection, generatedTail: `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}` };
+  }
+
+  /**
+   * Legacy records without provenance: verify the Prefix only at the boundary the current rule block or generated
+   * tail proves. Markers inside saved rules are never treated as generated memory; an unverifiable span is rebuilt
+   * from current authorized state so stale bytes cannot survive.
+   */
+  private restoreLegacyMemoryPrefix(
+    first: ChatMessage,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const content = String(first.content ?? "");
+    const { rulesSection, generatedTail } = this.legacyPromptParts();
+    if (rulesSection) {
+      const rulesAt = content.indexOf(rulesSection);
+      if (rulesAt >= 0) {
+        const boundary = rulesAt + rulesSection.length;
+        if (content.slice(boundary) === generatedTail) {
+          this.applyMemoryPrefixRestore(first, boundary, boundary, boundary, fresh);
+          return;
+        }
+        if (content.startsWith(MEMORY_PREFIX_MARKER, boundary)) {
+          const end = generatedMemorySectionEnd(content, boundary);
+          if (end !== null && content.slice(end) === generatedTail) {
+            this.applyMemoryPrefixRestore(first, boundary, end, boundary, fresh);
+            return;
+          }
+        }
+        this.rebuildRestoredSystemPrompt(first);
+        return;
+      }
+    }
+    const savedHasRules = GENERATED_RULES_HEADER.test(content);
+    if (!savedHasRules && generatedTail && content.endsWith(generatedTail)) {
+      const tailStart = content.length - generatedTail.length;
+      const markerAt = tailStart > 0 ? content.lastIndexOf(MEMORY_PREFIX_MARKER, tailStart - 1) : -1;
+      if (markerAt < 0) {
+        this.applyMemoryPrefixRestore(first, tailStart, tailStart, tailStart, fresh);
+        return;
+      }
+      const end = generatedMemorySectionEnd(content, markerAt);
+      if (end === tailStart) {
+        this.applyMemoryPrefixRestore(first, markerAt, tailStart, markerAt, fresh);
+        return;
+      }
+    }
+    this.rebuildRestoredSystemPrompt(first);
+  }
+
+  /** Rebuild the complete generated prompt from current authorized state and install its provenance. */
+  private rebuildRestoredSystemPrompt(first: ChatMessage): void {
+    const rebuilt = this.buildSystemPrompt();
+    const provenance = this.memoryPromptProvenance;
+    this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
+  }
+
+  /** Compute a verified memory-span patch without installing it, so compaction candidates can be patched in place. */
+  private composeMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): { content: string; provenance: MemoryPromptProvenance } {
+    const original = String(first.content ?? "");
+    const hasOld = memoryStart < memoryEnd;
+    const section = fresh ? `\n${fresh.text}\n` : "";
+    let content = original;
+    const targetAt = hasOld ? memoryStart : insertAt;
+    if (fresh) {
+      const unchanged = hasOld && original.slice(memoryStart, memoryEnd) === section;
+      if (!unchanged) {
+        content = hasOld
+          ? original.slice(0, memoryStart) + section + original.slice(memoryEnd)
+          : original.slice(0, insertAt) + section + original.slice(insertAt);
+      }
+      if (content.slice(targetAt, targetAt + section.length) !== section) {
+        throw new Error("Generated memory section verification failed in restored prompt");
+      }
+    } else if (hasOld) {
+      content = original.slice(0, memoryStart) + original.slice(memoryEnd);
+    }
+    return {
+      content,
+      provenance: {
+        promptDigest: promptDigestOf(content),
+        memoryStart: targetAt,
+        memoryEnd: fresh ? targetAt + section.length : targetAt,
+        insertAt: targetAt,
+      },
+    };
+  }
+
+  /** Bind a computed Prefix patch and install it on the live conversation's first system message. */
+  private applyMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const { content, provenance } = this.composeMemoryPrefixRestore(first, memoryStart, memoryEnd, insertAt, fresh);
+    this.memoryPromptProvenance = provenance;
+    if (content !== String(first.content ?? "") || first.memoryPromptProvenance?.promptDigest !== provenance.promptDigest ||
+        first.memoryPromptProvenance.memoryStart !== provenance.memoryStart || first.memoryPromptProvenance.memoryEnd !== provenance.memoryEnd ||
+        first.memoryPromptProvenance.insertAt !== provenance.insertAt) {
+      this.messages[0] = withPromptProvenance(first, content, provenance);
+    }
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+  }
+
+  /** Patch a possibly-cloned system message at a verified memory span and mirror it onto the live first message. */
+  private patchMemorySpanInCandidate(
+    first: ChatMessage,
+    provenance: MemoryPromptProvenance,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): ChatMessage {
+    const patched = this.composeMemoryPrefixRestore(first, provenance.memoryStart, provenance.memoryEnd, provenance.insertAt, fresh);
+    this.memoryPromptProvenance = patched.provenance;
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+    const stored = this.messages[0];
+    if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content) {
+      this.messages[0] = withPromptProvenance(stored, patched.content, patched.provenance);
+    }
+    return withPromptProvenance(first, patched.content, patched.provenance);
+  }
+
+  /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
+  public refreshMemoryPromptSection(): void {
+    const first = this.messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
+  }
+
+  /** Install a freshly built system prompt together with matching provenance; stale metadata is never copied. */
+  private installSystemPromptContent(first: ChatMessage, content: string): void {
+    const provenance = this.memoryPromptProvenance?.promptDigest === promptDigestOf(content) ? this.memoryPromptProvenance : undefined;
+    this.memoryPromptProvenance = provenance;
+    this.messages[0] = withPromptProvenance(first, content, provenance);
+  }
+
+  /** Carry saved provenance across an edit after the memory span (skill catalog resizing), refreshing its digest. */
+  private adjustedSystemPromptProvenance(first: ChatMessage, content: string): void {
+    const previous = first.memoryPromptProvenance ?? this.memoryPromptProvenance;
+    const offsets = validProvenanceOffsets(previous, content);
+    this.memoryPromptProvenance = offsets ? { ...offsets, promptDigest: promptDigestOf(content) } : undefined;
   }
 
   /** User messages the pinned ledger already carries (the objective and steering); compaction does not repeat them. */
@@ -3234,7 +4765,20 @@ export class AutonomousAgent {
 
   /** The window of the worker that rejected this turn's request for capacity, for the rest of the turn (cleared at the next turn). */
   private rejectedWindow?: number;
-  public noteRejectedWindow(window: number | undefined): void { this.rejectedWindow = window; }
+  /** Safe target prompt budget (~80% of fallback ceiling) when compacting for a smaller fallback worker in a heterogeneous pool. */
+  private rejectedFallbackTargetTokens?: number;
+  public noteRejectedWindow(window: number | undefined, opts?: { availableFallbackContext?: number }): void {
+    this.rejectedWindow = window;
+    if (window === undefined || opts?.availableFallbackContext === undefined) {
+      this.rejectedFallbackTargetTokens = undefined;
+      return;
+    }
+    const reserves = this.getContextReserves();
+    this.rejectedFallbackTargetTokens = Math.min(
+      Math.floor(window * 0.80),
+      Math.max(0, window - reserves.completion - reserves.toolResponse),
+    );
+  }
   public rejectedContextWindow(): number | undefined { return this.rejectedWindow; }
 
   /**
@@ -3306,7 +4850,7 @@ export class AutonomousAgent {
     if (admitted.contextLimit && admitted.contextLimit !== (typeof advertisedContext === "number" ? advertisedContext : this.contextLimit())) {
       this.capabilitiesStale = `admitted on ${admitted.workerId ?? "a worker"} with context ${admitted.contextLimit} (advertised: ${advertisedContext ?? "none"})`;
     }
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+    if (diagnosticLogEnabled()) {
       console.log(`[token_count] step=${step} admitted source=${admitted.source ?? "none"} prompt_tokens=${admitted.promptTokens ?? "?"} worker=${admitted.workerId ?? "?"} pool=${admitted.pool ?? "?"} limits_version=${admitted.limitsVersion ?? "?"} context_limit=${admitted.contextLimit ?? "?"}${counted ? ` counted_source=${counted.source} counted_tokens=${counted.promptTokens} counted_worker=${counted.workerId ?? "?"}` : ""}${workerDiffers ? " worker_differs=true" : ""}${admitted.clamped ? " clamped=true" : ""}`);
     }
   }
@@ -3321,6 +4865,56 @@ export class AutonomousAgent {
     if (provider || contextLimit !== undefined || model === "local-model" ||
         endpoint !== operatorSetting("LOCAL_LLM_ENDPOINT")) return;
     await this.refreshCapabilities(this.client, "startup", false, AbortSignal.timeout(2_000));
+  }
+
+  /** Runs one auxiliary role's request under that route's limits, then restores the limits of the active route. */
+  private async withRoleCapabilities<T>(client: LocalLlmClient, reason: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    const active = { capabilities: this.capabilities, key: this.capabilitiesKey, checkedAt: this.capabilitiesCheckedAt };
+    await this.refreshCapabilities(client, reason, false, signal);
+    try {
+      return await run();
+    } finally {
+      this.capabilities = active.capabilities;
+      this.capabilitiesKey = active.key;
+      this.capabilitiesCheckedAt = active.checkedAt;
+    }
+  }
+
+  /**
+   * Apply a refreshed `/.well-known/nexus-provider.json` manifest to the live client and
+   * cached provider capabilities (updating compaction `contextLimit`, `outputAllowance`, and durability timeouts).
+   */
+  public applyProviderManifest(
+    manifest: import("./core/provider_capabilities.js").ManifestCapabilitySource & {
+      durabilityHints?: import("./provider/discovery.js").NexusProviderDurabilityHints;
+    },
+  ): void {
+    this.config.fastModel = manifest.profiles.fast?.model;
+    this.bindFastModel();
+    let advertised: Advertisement | undefined;
+    for (const client of new Set([this.client, this.plannerClient, this.coderClient, ...this.roleClients.values()])) {
+      if (!sameServer(client.getActiveEndpoint?.() ?? this.config.endpoint, this.config.endpoint)) continue;
+      const limits = client.applyProviderManifest?.(manifest);
+      if (client === this.client) advertised = limits;
+    }
+    if (!advertised) return;
+    const limits = resolveLimits(
+      advertised,
+      this.config.contextLimit,
+      this.config.completionReserveTokens,
+      this.referenceLimits(),
+    );
+    this.capabilities = {
+      model: this.client.getModel(),
+      observedAt: new Date().toISOString(),
+      discovery: "supported",
+      advertised,
+      tokenCounting: advertised.tokenize ? "supported" : "unsupported",
+      ...limits,
+    };
+    this.capabilitiesKey = `${this.client.getActiveEndpoint?.() ?? ""}|${this.client.getModel()}`;
+    this.capabilitiesCheckedAt = Date.now();
+    this.client.setOutputAllowance?.(limits.outputAllowance);
   }
 
   /**
@@ -3367,7 +4961,7 @@ export class AutonomousAgent {
     client.setOutputAllowance?.(next.outputAllowance);
     if (changed && reason !== "startup") {
       const line = `[provider_capabilities] reason=${reason} model=${next.model} ${describeCapabilities(next)}`;
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(line);
+      if (diagnosticLogEnabled()) console.log(line);
       if (current && this.capabilitiesKey === key && this.activeTurn) {
         const text = `Provider limits changed (${reason}): ${describeCapabilities(next)}.`;
         if (this.observer?.onNotice) this.observer.onNotice(text);
@@ -3383,11 +4977,15 @@ export class AutonomousAgent {
    */
   private async measureAdmission(client: LocalLlmClient, step: number, requestId: string, signal?: AbortSignal): Promise<void> {
     const strict = Boolean(this.config.strictTokenCount);
+    let memoryRetries = 0;
+    let estimateRetries = 0;
     for (let round = 0; ; round++) {
       const limit = this.contextLimit();
       const reserves = this.getContextReserves();
       const messages = this.requestMessages(this.messages);
+      const memoryDigest = this.lastRequestMemoryDigest;
       const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
       const estimate = calculateContextBudget(messages, tools, limit).totalActiveTokens;
       const caps = this.capabilities;
       let count: RequestCount | undefined;
@@ -3409,11 +5007,11 @@ export class AutonomousAgent {
           this.tokenCountingState = "supported";
           this.tokenCountingDetail = undefined;
           if (caps) caps.tokenCounting = "supported";
-        } catch (err: any) {
+        } catch (err) {
           if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
           const kind = err instanceof TokenCountError ? err.kind : "unavailable";
           this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
-          this.tokenCountingDetail = `${kind}: ${String(err?.message ?? err).slice(0, 160)}`;
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
           this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
           if (caps) {
             caps.tokenCounting = this.tokenCountingState;
@@ -3426,16 +5024,47 @@ export class AutonomousAgent {
             : `request counting ${this.tokenCountingDetail}`;
         }
       }
+      // A live memory or tool change after admission (or during asynchronous counting) invalidates the counted
+      // pair: re-admit and re-measure the fresh projection instead of binding an unchecked payload.
+      this.requestMessages(this.messages);
+      const memoryChangedAfterCount = this.lastRequestMemoryDigest !== memoryDigest;
+      const toolsChangedAfterCount = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChangedAfterCount || toolsChangedAfterCount) {
+        if (memoryRetries++ >= 3) {
+          throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory or tools changed repeatedly during admission" });
+        }
+        this.admittedRequest = undefined;
+        await this.admitWithFindings(client, step, requestId, signal);
+        round = -1;
+        continue;
+      }
       const source: CountSource = count?.source ?? "client_estimate";
       const tokens = count?.promptTokens ?? estimate;
+      const promptCeiling = this.rejectedFallbackTargetTokens;
+      const promptEstimate = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const fitsAdmission = (promptTokens: number): boolean =>
+        isContextAdmissible(promptTokens, limit, reserves.completion, reserves.toolResponse)
+        && (promptCeiling === undefined || promptTokens <= promptCeiling);
       this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(count?.limitsVersion ? { limitsVersion: count.limitsVersion } : {}), ...(count?.contextLength ? { contextLength: count.contextLength } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      if (diagnosticLogEnabled()) {
         console.log(`[token_count] step=${step} request_id=${requestId} source=${source} prompt_tokens=${tokens} client_estimate=${estimate} context_limit=${limit} (${caps?.contextSource ?? "client_default"}) output_allowance=${reserves.completion} (${caps?.outputSource ?? "client_default"}) tool_headroom_policy=${reserves.toolResponse}${count?.workerId ? ` worker=${count.workerId}` : ""}${count?.limitsVersion ? ` limits_version=${count.limitsVersion}` : ""}${unmeasured ? ` unmeasured="${unmeasured}"` : ""}`);
       }
       if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
         throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
       }
-      if (!count) return;
+      if (!count) {
+        if (fitsAdmission(promptEstimate)) {
+          this.admittedRequest = { messages, tools, memoryDigest };
+          return;
+        }
+        if (this.shedNextMemoryStage(step, requestId, "estimate_overflow") || estimateRetries++ < 2) {
+          this.admittedRequest = undefined;
+          await this.admitWithFindings(client, step, requestId, signal);
+          round = -1;
+          continue;
+        }
+        throw new ContextBudgetError(promptEstimate, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
+      }
       // The counted worker reports a different capacity than the provider advertised: refresh before relying on either.
       // (Compared with the advertised capacity, not the limit in effect, which an operator may have set lower.)
       const advertisedContext = caps?.advertised?.contextLength;
@@ -3444,13 +5073,24 @@ export class AutonomousAgent {
         continue;
       }
       if (estimate > 0) this.estimateScale = Math.min(4, Math.max(0.5, count.promptTokens / estimate));
-      if (isContextAdmissible(count.promptTokens, limit, reserves.completion, reserves.toolResponse)) return;
-      if (round >= 2) throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      if (fitsAdmission(count.promptTokens)) {
+        this.admittedRequest = { messages, tools, memoryDigest };
+        return;
+      }
+      if (round >= 2) {
+        if (this.shedNextMemoryStage(step, requestId, "measured_overflow")) {
+          this.admittedRequest = undefined;
+          await this.admitWithFindings(client, step, requestId, signal);
+          round = -1;
+          continue;
+        }
+        throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      }
       // Measured over budget: admit again with estimates calibrated to the measurement (compacting further).
+      this.admittedRequest = undefined;
       await this.admitWithFindings(client, step, requestId, signal);
     }
   }
-
 
   /**
    * @param unseen tool results in `messages` the model has not been shown yet (default: those after the last
@@ -3459,6 +5099,7 @@ export class AutonomousAgent {
   private summarizeDiscardedHistory(messages: ChatMessage[], detailBudgetChars: number, unseen: ReadonlySet<ChatMessage> = new Set(this.unseenToolResults(messages).map((index) => messages[index]))): CanonicalDurableSummary {
     const filesRead = new Set<string>();
     const filesModified = new Set<string>();
+    const uncertainOperations = new Set<string>();
     const commandsExecuted: string[] = [];
     const reconstructibleCalls = new Map<string, { name: string; serializedArgs: string }>();
     const callKeys = new Map<string, string>();
@@ -3478,6 +5119,11 @@ export class AutonomousAgent {
     // Call order of each path's latest write and each observation's latest call: a source changed after it was observed.
     const lastWrite = new Map<string, number>();
     const lastCall = new Map<string, number>();
+    // A write counts as made only once its own result shows it succeeded: a denied, refused, failed or unanswered call changed nothing,
+    // while an unknown or unsettled mutating outcome is recorded explicitly under Uncertain / unverified operations.
+    const pendingMutations = new Map<string, { tool: string; target: string; rawCommand?: string; writesFile: boolean; order: number }>();
+    const mutatingTools = new Set(["write_file", "edit_file", "patch_file", "delete_file", "run_command", "spawn_subagent", "manage_knowledge"]);
+    const fileWriteTools = new Set(["write_file", "edit_file", "patch_file"]);
     let callOrder = 0;
     const toolCallCounts = new Map<string, number>();
     const toolResultCounts = new Map<string, number>();
@@ -3606,11 +5252,26 @@ export class AutonomousAgent {
           }
           if (["read_file", "file_info"].includes(name) && args.path) filesRead.add(String(args.path));
           if (name === "batch_read" && Array.isArray(args.paths)) args.paths.forEach((value: string) => filesRead.add(String(value)));
-          if (["write_file", "edit_file", "patch_file"].includes(name) && args.path) {
-            filesModified.add(String(args.path));
-            lastWrite.set(String(args.path), callOrder);
+          if (mutatingTools.has(name)) {
+            const rawTarget = fileWriteTools.has(name) || name === "delete_file"
+              ? String(args.path ?? args.file_path ?? args.target_file ?? "").trim()
+              : name === "run_command"
+                ? String(args.command ?? "").replace(/\s+/g, " ").trim().slice(0, 120)
+                : name === "spawn_subagent"
+                  ? String(args.profile ?? "subagent").trim()
+                  : String(args.action ?? "knowledge").trim();
+            if (id && toolCallCounts.get(id) === 1) {
+              pendingMutations.set(id, {
+                tool: name,
+                target: rawTarget,
+                ...(name === "run_command" && args.command ? { rawCommand: String(args.command) } : {}),
+                writesFile: fileWriteTools.has(name),
+                order: callOrder,
+              });
+            } else {
+              uncertainOperations.add(`${name}${rawTarget ? ` ${rawTarget}` : ""} (ambiguous tool_call_id — outcome unverified)`);
+            }
           }
-          if (name === "run_command" && args.command) commandsExecuted.push(String(args.command));
         }
       }
       if (message.role === "assistant" && contentText) {
@@ -3621,10 +5282,43 @@ export class AutonomousAgent {
         const key = id ? callKeys.get(id) : undefined;
         // A step's notices were for that step: a durable note keeps only what the tool returned.
         const outputText = withoutStepNotices(contentText);
+        const pendingMutation = id ? pendingMutations.get(id) : undefined;
+        const isUnknownOutcome =
+          outputText.startsWith("No result was recorded for this call:")
+          || outputText.startsWith("Operator reconciliation:")
+          || /\bOUTCOME UNKNOWN\b/i.test(outputText)
+          || /\boutcome (?:is |remains |may be )?unknown\b/i.test(outputText)
+          || /\beffects?,? if any,? (?:are|may be) unknown\b/i.test(outputText)
+          || /\bcould not be durably recorded\b/i.test(outputText)
+          || /\bfiles may have changed\b/i.test(outputText)
+          || /\bexecution=UNKNOWN\b/.test(outputText)
+          || (outputText.startsWith("Error executing ") && /\b(?:timed out|exceeded its deadline|EPIPE|worker exited|transport dropped|connection reset|socket hang up|ECONNRESET)\b/i.test(outputText));
+        const isDeniedOrNotExecuted =
+          outputText.startsWith(RECOVERY_REFUSAL_PREFIX)
+          || outputText.startsWith("Not executed:")
+          || outputText.startsWith("Cancelled by operator before execution.")
+          || (outputText.startsWith("Error executing ") && /\b(?:Execution was rejected by the user|User cancelled execution|requires operator approval|matches one interrupted with an unknown outcome)\b/i.test(outputText));
+        const isFailed = isDeniedOrNotExecuted || outputText.startsWith("Error executing ");
+        if (id && pendingMutation) {
+          pendingMutations.delete(id);
+          if (isUnknownOutcome) {
+            uncertainOperations.add(`${pendingMutation.tool}${pendingMutation.target ? ` ${pendingMutation.target}` : ""} (outcome unknown — unverified)`);
+          } else if (!isFailed) {
+            if (pendingMutation.writesFile && pendingMutation.target) {
+              filesModified.add(pendingMutation.target);
+              lastWrite.set(pendingMutation.target, pendingMutation.order);
+            }
+            if (pendingMutation.tool === "run_command" && pendingMutation.rawCommand) {
+              commandsExecuted.push(pendingMutation.rawCommand);
+            }
+          } else if (pendingMutation.tool === "run_command" && !isDeniedOrNotExecuted && pendingMutation.rawCommand) {
+            commandsExecuted.push(pendingMutation.rawCommand);
+          }
+        }
         if (key) (unseen.has(message) ? unseenKeys : seenKeys).add(key);
         if (key && isTruncatedObservation(message)) {
           partialObservations.add(key);
-        } else if (key && outputText.length && !outputText.startsWith("Error executing ")) {
+        } else if (key && outputText.length && !isFailed && !isUnknownOutcome) {
           carriesObservation(`Earlier ${message.name || "tool"} output: ${outputText}`, key);
         }
         const reconstructibleCall = id ? reconstructibleCalls.get(id) : undefined;
@@ -3634,6 +5328,9 @@ export class AutonomousAgent {
         }
         if (outputText.length) addDurableNote(`Earlier ${message.name || "tool"} output: ${outputText}`);
       }
+    }
+    for (const unsettled of pendingMutations.values()) {
+      uncertainOperations.add(`${unsettled.tool}${unsettled.target ? ` ${unsettled.target}` : ""} (unsettled — no recorded tool result)`);
     }
 
     // One version of each finding, oldest first: the copy this conversation keeps over a condensed or indexed copy an
@@ -3726,6 +5423,7 @@ export class AutonomousAgent {
     const freshSections: Array<[string, string[]]> = [
       ["Earlier task requests", priorTasks],
       ["Modified files", Array.from(filesModified)],
+      ["Uncertain / unverified operations", Array.from(uncertainOperations)],
       ["Inspected files", Array.from(filesRead)],
       ["Recent commands", commandsExecuted],
     ];
@@ -3858,6 +5556,7 @@ export class AutonomousAgent {
    * characters in total (shortest kept whole first), each cut marked as truncated and counted as removed.
    */
   private compactionCandidate(source: ChatMessage[], recentToolTurns: number, detailBudgetChars: number, unseenOutputChars?: number): { messages: ChatMessage[]; removedObservations: string[] } {
+    const sourceBoundary = this.memoryTurnStartFor(source);
     const system = source[0];
     // The operator's latest request; a note Nexus wrote after it (skill note, recovery, notice) is not the request.
     const currentUserIndex = source.map((message, index) => message.role === "user" && !isHarnessNote(message) ? index : -1).filter((index) => index >= 0).at(-1);
@@ -3886,9 +5585,16 @@ export class AutonomousAgent {
     const summary = this.summarizeDiscardedHistory(messagesToSummarize.map(({ message }) => message), detailBudgetChars, new Set(this.unseenToolResults(source).map((index) => source[index])));
     const compacted: ChatMessage[] = [system];
     if (messagesToSummarize.length) {
-      const summaryMessage: ChatMessage = { role: "system", content: summary.content };
-      canonicalDurableProvenance.get(this)?.set(summaryMessage, summary.provenance);
-      compacted.push(summaryMessage);
+      const existingSingle = messagesToSummarize.length === 1 ? messagesToSummarize[0].message : undefined;
+      const existingProv = existingSingle ? canonicalDurableProvenance.get(this)?.get(existingSingle) : undefined;
+      if (existingSingle && existingProv && existingSingle.content === summary.content) {
+        canonicalDurableProvenance.get(this)?.set(existingSingle, summary.provenance);
+        compacted.push(existingSingle);
+      } else {
+        const summaryMessage: ChatMessage = { role: "system", content: summary.content };
+        canonicalDurableProvenance.get(this)?.set(summaryMessage, summary.provenance);
+        compacted.push(summaryMessage);
+      }
     }
     const selected = new Map<number, ChatMessage>();
     for (const item of retained) selected.set(item.index, item.message);
@@ -3905,10 +5611,21 @@ export class AutonomousAgent {
       unseen.forEach(({ index, text }, position) => {
         const share = Math.min(text.length, Math.floor(remaining / (unseen.length - position)));
         remaining -= share;
-        if (share < text.length) selected.set(index, { ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` });
+        if (share < text.length) selected.set(index, withObservationDelivery({ ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` }, false));
       });
     }
-    for (const [index, message] of Array.from(selected.entries()).sort((left, right) => left[0] - right[0])) compacted.push(message);
+    const orderedSelected = Array.from(selected.entries()).sort((left, right) => left[0] - right[0]);
+    let compactedBoundary = compacted.length + orderedSelected.length;
+    let boundaryPlaced = false;
+    for (const [index, message] of orderedSelected) {
+      if (!boundaryPlaced && index >= sourceBoundary) {
+        compactedBoundary = compacted.length;
+        boundaryPlaced = true;
+      }
+      compacted.push(message);
+    }
+    if (!boundaryPlaced) compactedBoundary = compacted.length;
+    this.memoryTurnBoundaries.set(compacted, compactedBoundary);
     const { present: kept, truncated } = observationPresence(compacted);
     const removed = messagesToSummarize.length ? summary.removedObservations.filter((key) => !kept.has(key)) : [];
     for (const key of truncated) if (!removed.includes(key)) removed.push(key);
@@ -3969,6 +5686,13 @@ export class AutonomousAgent {
    * came from; nothing is recorded when the call fails or returns nothing. Returns whether anything was recorded.
    */
   private async recordFindings(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
+    // Search extraction is a distinct optional route; an unconfigured role keeps the established caller route.
+    const searchClient = this.roleClients.get("search");
+    if (!searchClient) return this.recordFindingsWith(client, step, source, removed, signal);
+    return this.withRoleCapabilities(searchClient, "search role", signal, () => this.recordFindingsWith(searchClient, step, source, removed, signal));
+  }
+
+  private async recordFindingsWith(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
     const wanted = new Set(removed.filter((key) => !this.distilledObservations.has(key)));
     const unseen = new Set(this.unseenToolResults(source));
     const callKeys = new Map<string, string>();
@@ -4037,7 +5761,7 @@ export class AutonomousAgent {
       } catch {
         text = "";
       }
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      if (diagnosticLogEnabled()) {
         console.log(`[context_findings] step=${step} observations=${group.length} recorded=${text ? "yes" : "no"} chars=${text.length}`);
       }
       if (!text) continue;
@@ -4077,9 +5801,15 @@ export class AutonomousAgent {
    * take: the same request would run as long and fail the same way. Every later submission of the step says what
    * happened and asks for less at once, and once one completes, so does the step's first tool result.
    */
-  private async submitGuardingLength<T>(guard: { step: number; cutAfterMs: number }, messages: ChatMessage[], send: (messages: ChatMessage[]) => Promise<T>): Promise<T> {
+  private async submitGuardingLength<T>(
+    guard: { step: number; cutAfterMs: number },
+    messages: ChatMessage[],
+    send: (messages: ChatMessage[]) => Promise<T>,
+    recheckAmended?: (request: ChatMessage[]) => Promise<ChatMessage[]>,
+  ): Promise<T> {
     const seconds = Math.round(guard.cutAfterMs / 1000);
-    const request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    let request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    if (guard.cutAfterMs && recheckAmended) request = await recheckAmended(request);
     const manifest = this.captureInferenceContextRequest(request, guard.step);
     const started = this.recoveryClock.now();
     try {
@@ -4093,6 +5823,113 @@ export class AutonomousAgent {
       this.settleInferenceContextRequest(manifest.id, "unknown_effect");
       throw err;
     }
+  }
+
+  /**
+   * Before each recovery attempt (including retries after provider waits), verify the admitted projection still reflects
+   * live memory. A differing projection invalidates the bound payload and runs admission/measurement again.
+   */
+  private async refreshAdmittedRequestForRecovery(
+    client: LocalLlmClient,
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<{ messages: ChatMessage[]; tools: ToolDefinition[] }> {
+    const bound = this.admittedRequest;
+    if (bound) {
+      this.requestMessages(this.messages);
+      const tools = this.getEffectiveTools();
+      if (this.lastRequestMemoryDigest === bound.memoryDigest && JSON.stringify(tools) === JSON.stringify(bound.tools)) {
+        return { messages: bound.messages, tools: bound.tools };
+      }
+    }
+    this.admittedRequest = undefined;
+    await this.admitWithFindings(client, step, requestId, signal);
+    await this.measureAdmission(client, step, requestId, signal);
+    return { messages: this.admittedSubmissionMessages(), tools: this.admittedSubmissionTools() };
+  }
+
+  /**
+   * A recovery retry with the length-guard notice appended is a different request. Recheck its count/estimate and
+   * admission ceiling; when over budget, shed optional memory and re-admit before resending the amended payload.
+   */
+  private async recheckAmendedRecoveryRequest(
+    client: LocalLlmClient,
+    request: ChatMessage[],
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<ChatMessage[]> {
+    const strict = Boolean(this.config.strictTokenCount);
+    const notice = request[request.length - 1]!;
+    let current = request;
+    let lastTokens = 0;
+    let lastSource: CountSource = "client_estimate";
+    let lastUnmeasured: string | undefined;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const limit = this.contextLimit();
+      const reserves = this.getContextReserves();
+      const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
+      const boundMemoryDigest = this.admittedRequest?.memoryDigest;
+      const estimate = calculateContextBudget(current, tools, limit).totalActiveTokens;
+      const scaled = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const caps = this.capabilities;
+      const canTokenize = Boolean(caps?.advertised?.tokenize || caps?.advertised?.via === "llamacpp" || caps?.advertised?.via === "vllm");
+      let count: RequestCount | undefined;
+      let unmeasured: string | undefined;
+      if (!canTokenize) {
+        unmeasured = "the connection advertises no request counting";
+      } else if (this.tokenCountingState === "unavailable" && Date.now() < this.tokenCountingCooldownUntil) {
+        unmeasured = `request counting unavailable (${this.tokenCountingDetail ?? "no detail"})`;
+      } else if (this.tokenCountingState === "unsupported") {
+        unmeasured = "request counting unsupported";
+      } else {
+        try {
+          count = await client.countRequestTokens(current, tools, requestId, signal);
+          this.tokenCountingState = "supported";
+          if (caps) caps.tokenCounting = "supported";
+        } catch (err) {
+          if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
+          const kind = err instanceof TokenCountError ? err.kind : "unavailable";
+          this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
+          this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
+          if (caps) caps.tokenCounting = this.tokenCountingState;
+          unmeasured = `request counting ${this.tokenCountingDetail}`;
+        }
+      }
+      // Revalidate after every asynchronous count attempt, including rejection/estimate fallback.
+      this.requestMessages(this.messages);
+      const memoryChanged = boundMemoryDigest === undefined ? this.admittedRequest === undefined : this.lastRequestMemoryDigest !== boundMemoryDigest;
+      const toolsChanged = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChanged || toolsChanged) {
+        const fresh = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
+        current = [...fresh.messages, notice];
+        continue;
+      }
+      const source: CountSource = count?.source ?? "client_estimate";
+      const tokens = count?.promptTokens ?? scaled;
+      lastTokens = tokens; lastSource = source; lastUnmeasured = unmeasured;
+      this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
+      if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
+      }
+      const ceiling = this.rejectedFallbackTargetTokens;
+      const fits = isContextAdmissible(tokens, limit, reserves.completion, reserves.toolResponse)
+        && (ceiling === undefined || tokens <= ceiling);
+      if (fits) return current;
+      if (!this.shedNextMemoryStage(step, requestId, "recovery_amended_overflow")) {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
+      }
+      this.admittedRequest = undefined;
+      await this.admitWithFindings(client, step, requestId, signal);
+      await this.measureAdmission(client, step, requestId, signal);
+      current = [...this.admittedSubmissionMessages(), notice];
+    }
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    throw new ContextBudgetError(lastTokens, reserves.completion, reserves.toolResponse, limit, { source: lastSource, ...(lastUnmeasured ? { unmeasured: lastUnmeasured } : {}) });
   }
 
   /** Record only source references and measurements for the exact arrays passed to an adapter. */
@@ -4112,6 +5949,7 @@ export class AutonomousAgent {
       outputAllowance: reserves.completion,
       outputAllowanceSource: this.capabilities?.outputSource ?? (this.config.completionReserveTokens ? "operator" : "client_default_or_unknown"),
       toolResponseReserve: reserves.toolResponse,
+      ...(this.activeInferenceRoute ? { roleRoute: this.activeInferenceRoute } : {}),
     });
     this.inferenceContextManifests = retainInferenceContextManifest(this.inferenceContextManifests, manifest);
     if (!this.persistInferenceContextManifests()) {
@@ -4202,12 +6040,31 @@ export class AutonomousAgent {
 
   /** Returns the observations the accepted compaction removed (none when no compaction was needed). */
   private admitContext(step: number, requestId: string): string[] {
+    this.admittedRequest = undefined;
     const contextLimit = this.contextLimit();
     const reserves = this.getContextReserves();
+    const targetPromptCeiling = this.rejectedFallbackTargetTokens;
+    const fitsTarget = (promptTokens: number): boolean =>
+      isContextAdmissible(promptTokens, contextLimit, reserves.completion, reserves.toolResponse)
+      && (targetPromptCeiling === undefined || promptTokens <= targetPromptCeiling);
     const original = this.messages;
+    this.trimUnderPressure(step, requestId, contextLimit, reserves);
+    // A result the request no longer shows may be read again, whichever rule masked it.
+    const shown = this.maskOldOutputs(original);
+    if (shown !== original) {
+      this.duplicateReads?.release(new Set(original.flatMap((message, index) => shown[index] !== message && message.tool_call_id ? [message.tool_call_id] : [])));
+      // Like a compacted result, a masked one can only be recalled until it is read again.
+      for (const key of newlyMaskedObservations(original, shown, this.countedMasks)) {
+        this.maskedObservations.add(key);
+        this.turnRemovedObservations.add(key);
+      }
+    }
     let budget = this.scaledBudget(original, contextLimit);
+    while (!fitsTarget(budget.totalActiveTokens) && this.shedNextMemoryStage(step, requestId, "full_request_overflow")) {
+      budget = this.scaledBudget(this.messages, contextLimit);
+    }
     const initialTokens = budget.totalActiveTokens;
-    const initiallyAdmissible = isContextAdmissible(initialTokens, contextLimit, reserves.completion, reserves.toolResponse);
+    const initiallyAdmissible = fitsTarget(initialTokens);
     let compacted = false;
     let compactionAttempts = 0;
     const maxCompactionAttempts = 5;
@@ -4226,9 +6083,9 @@ export class AutonomousAgent {
     // an operator `/compact`.
     while (lastPassShrank && compactionAttempts < maxCompactionAttempts &&
            (compactionAttempts === 0
-             ? (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse) ||
+             ? (!fitsTarget(budget.totalActiveTokens) ||
                 (pressureCompactionAllowed && isContextPressureHigh(this.requestMessages(original), this.getEffectiveTools(), contextLimit, 80, reserves.completion, reserves.toolResponse, 1000)))
-             : !isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse))) {
+             : !fitsTarget(budget.totalActiveTokens))) {
       compacted = true;
       if (compactionAttempts === 0) this.activity("compacting");
       compactionAttempts++;
@@ -4240,17 +6097,20 @@ export class AutonomousAgent {
       const detailBudgetList = compactionAttempts >= 2 ? [3000, 1200, 400, 0] : [6000, 3000, 1200, 400, 0];
       const accept = (candidate: { messages: ChatMessage[]; removedObservations: string[] }, truncatedUnseen = false): boolean => {
         const candidateBudget = this.scaledBudget(candidate.messages, contextLimit);
-        if (!isContextAdmissible(candidateBudget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)) return false;
+        if (!fitsTarget(candidateBudget.totalActiveTokens)) return false;
         this.messages = candidate.messages;
         for (const key of candidate.removedObservations) this.turnRemovedObservations.add(key);
         removedNow.push(...candidate.removedObservations);
         budget = candidateBudget;
-        if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+        if (diagnosticLogEnabled()) {
           console.log(`[context_admission] step=${step} request_id=${requestId} state=auto_compacted attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}${truncatedUnseen ? " unseen_output=truncated" : ""}`);
         }
         return true;
       };
       const unseen = this.unseenToolResults(original);
+      const effectivePromptCap = targetPromptCeiling !== undefined
+        ? Math.min(contextLimit - reserves.completion - reserves.toolResponse, targetPromptCeiling)
+        : contextLimit - reserves.completion - reserves.toolResponse;
       for (const recentTurns of recentTurnsList) {
         // Summarizing away results the model has not seen yet makes it repeat the same calls; keep them, truncated, first.
         if (recentTurns === 0 && unseen.length) {
@@ -4258,7 +6118,7 @@ export class AutonomousAgent {
           const tokensPerChar = unseenText.length ? Math.max(countTokens(unseenText) / unseenText.length, 0.05) : 1;
           for (const detailBudgetChars of detailBudgetList) {
             const floor = this.compactionCandidate(original, 1, detailBudgetChars, 0);
-            const room = contextLimit - reserves.completion - reserves.toolResponse - this.scaledBudget(floor.messages, contextLimit).totalActiveTokens;
+            const room = effectivePromptCap - this.scaledBudget(floor.messages, contextLimit).totalActiveTokens;
             if (room <= 0) continue;
             for (let chars = Math.floor(room / tokensPerChar), tries = 0; tries < 4 && !accepted; chars = Math.floor(chars * 0.75), tries++) {
               accepted = accept(this.compactionCandidate(original, 1, detailBudgetChars, chars), true);
@@ -4275,9 +6135,12 @@ export class AutonomousAgent {
         }
         if (accepted) break;
       }
+      if (!accepted && targetPromptCeiling !== undefined) {
+        accepted = accept(this.compactionCandidate(original, 0, 0));
+      }
       if (!accepted) {
         budget = this.scaledBudget(this.messages, contextLimit);
-        if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=compaction_insufficient attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
+        if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=compaction_insufficient attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
         lastPassShrank = false;
         break;
       }
@@ -4289,15 +6152,17 @@ export class AutonomousAgent {
       this.pendingCompaction = { original, beforeTokens: initialTokens, afterTokens: budget.totalActiveTokens, pressureOnly: initiallyAdmissible };
     }
 
-    if (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)) {
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
+    if (!fitsTarget(budget.totalActiveTokens)) {
+      if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
       throw new ContextBudgetError(budget.totalActiveTokens, reserves.completion, reserves.toolResponse, contextLimit);
     }
 
     // Whatever the ladder did, the request must still carry every gating requirement, or it is not sent.
     this.assertLedgerRetained(this.messages);
+    if (this.scopedRulesOmitted.length) throw new RulesContextLimitError(this.scopedRulesOmitted.map((source) => `${source} applies to a file this turn touches and does not fit`));
+    this.scopedRules.admitted();
 
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=admitted estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
+    if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=admitted estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
     return Array.from(new Set(removedNow));
   }
 
@@ -4357,6 +6222,7 @@ export class AutonomousAgent {
     compacted: ChatMessage[],
     meta: { trigger: "auto" | "manual" | "manual_llm"; step: number; beforeTokens: number; afterTokens: number; pressureOnly: boolean; summary?: string },
   ): CompactionOutcome {
+    this.revalidateMemoryPrefixForRequest(compacted);
     const kept = new Set(compacted);
     const replaced = original.filter((message, index) => index > 0 && !kept.has(message) && message.role !== "system");
     const id = `c${this.compactions + 1}-${randomUUID().slice(0, 8)}`;
@@ -4368,6 +6234,11 @@ export class AutonomousAgent {
       id, trigger: meta.trigger, durable, archived: replaced.length, beforeTokens: meta.beforeTokens, afterTokens: meta.afterTokens, records, message,
     });
     if (!replaced.length) {
+      // A pass may only refresh generated system records (e.g. re-budgeted durable notes) without removing a
+      // conversation message; publish that refreshed view so admission and dispatch see the fitting revision.
+      if (compacted !== original && compacted.some((message, index) => message !== original[index] || message.content !== original[index]?.content)) {
+        this.messages = compacted;
+      }
       // Nothing earlier could be removed: no compaction (no id, no archive lines). Under pressure alone, that is
       // still thrash evidence: the same attempt would recur every step without reducing anything.
       if (tracker && meta.pressureOnly) {
@@ -4410,11 +6281,15 @@ export class AutonomousAgent {
     this.committedCompactions.push(id);
     this.archiveForReading.push(...replaced);
     if (this.archiveForReading.length > ARCHIVE_FOR_READING) this.archiveForReading.splice(0, this.archiveForReading.length - ARCHIVE_FOR_READING);
+    const insertedSummary = compacted.find(
+      (m, idx) => idx > 0 && m.role === "system" && typeof m.content === "string" && m.content.startsWith("[Structured Context Memory - durable task state]\n"),
+    );
+    const resolvedSummaryContent = meta.summary ?? (typeof insertedSummary?.content === "string" ? insertedSummary.content : undefined);
     this.compactionProvenance = {
       recordId: id,
       predecessorIds: this.committedCompactions.slice(-17, -1),
       supersededPlanStateIds: [],
-      ...(meta.summary ? { summaryContent: meta.summary } : {}),
+      ...(resolvedSummaryContent ? { summaryContent: resolvedSummaryContent } : {}),
     };
     const event = tracker?.compaction({ id, step: tracker.data.cumulativeSteps, trigger: meta.trigger, beforeTokens: meta.beforeTokens, afterTokens: meta.afterTokens, archivedMessages: replaced.length, committed: true }, window, meta.pressureOnly);
     if (event?.lowYield && tracker && tracker.data.lowYieldCompactions >= LOW_YIELD_COMPACTIONS_BEFORE_HOLD) {
@@ -4542,6 +6417,14 @@ export class AutonomousAgent {
     }
   }
 
+  private replaceCompactedSummaryIfEdited(compacted: ChatMessage[], original: ChatMessage[], summaryText: string): void {
+    const trimmed = summaryText.trim();
+    const summaryIndex = compacted.findIndex((message) => message.role === "system" && message !== original[0]);
+    if (summaryIndex >= 0 && compacted[summaryIndex].content !== trimmed) {
+      compacted[summaryIndex] = { role: "system", content: trimmed };
+    }
+  }
+
   private async compactNowImpl(useLlm: boolean, signal?: AbortSignal, step = 0): Promise<{ ok: boolean; durable: boolean; message: string; outcome?: CompactionOutcome }> {
     if (this.messages.length <= 2) {
       return { ok: true, durable: true, message: "Conversation is already compact." };
@@ -4550,11 +6433,14 @@ export class AutonomousAgent {
     const compacted = this.compactedMessages(original, 1, 6000);
     const retainedMessages = new Set(compacted);
     const discarded = original.filter((message, index) => index > 0 && !retainedMessages.has(message));
-    if (!discarded.length) return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    if (!discarded.length) {
+      const lost = this.ledgerMissingFrom(original);
+      if (lost.length) return { ok: false, durable: false, message: `Not compacted: the request would no longer carry gating requirement(s) ${lost.join(", ")}; the conversation is unchanged.` };
+      return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
-
-    if (useLlm) {
+    const summarize = async (summaryClient: LocalLlmClient): Promise<{ cancelled: boolean }> => {
       try {
         const llmPrompt: ChatMessage[] = [
           {
@@ -4573,7 +6459,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
+        const res = await this.submitGenAiRequest(summaryClient, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => summaryClient.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -4584,14 +6470,22 @@ export class AutonomousAgent {
         }
       } catch (err: any) {
         this.messages = original;
-        if (signal?.aborted) return { ok: false, durable: false, message: "Compaction cancelled before it was committed; the conversation is unchanged." };
+        if (signal?.aborted) return { cancelled: true };
         llmNote = ` The model summary failed (${redactSecrets(String(err?.message ?? err)).slice(0, 160)}); the deterministic summary was used.`;
       }
+      return { cancelled: false };
+    };
+    if (useLlm) {
+      // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
+      const memoryClient = this.roleClients.get("memory");
+      const { cancelled } = memoryClient
+        ? await this.withRoleCapabilities(memoryClient, "memory role", signal, () => summarize(memoryClient))
+        : await summarize(this.client);
+      if (cancelled) return { ok: false, durable: false, message: "Compaction cancelled before it was committed; the conversation is unchanged." };
     }
     if (this.messages !== original) return { ok: false, durable: false, message: "The conversation changed while the summary was prepared; not compacted." };
 
-    const summaryIndex = compacted.findIndex((message) => message.role === "system" && message !== original[0]);
-    if (summaryIndex >= 0) compacted[summaryIndex] = { role: "system", content: summaryText.trim() };
+    this.replaceCompactedSummaryIfEdited(compacted, original, summaryText);
     const lost = this.ledgerMissingFrom(compacted);
     if (lost.length) return { ok: false, durable: false, message: `Not compacted: the request would no longer carry gating requirement(s) ${lost.join(", ")}; the conversation is unchanged.${llmNote}` };
     const limit = this.contextLimit();
@@ -4690,7 +6584,9 @@ export class AutonomousAgent {
       const span = findCatalogSpan(first.content);
       if (!span || span.end - span.start <= budget) return;
       const text = this.skillManager.getPromptSection(budget);
-      this.messages[0] = { ...first, content: first.content.slice(0, span.start) + text + first.content.slice(span.end) };
+      const content = first.content.slice(0, span.start) + text + first.content.slice(span.end);
+      this.adjustedSystemPromptProvenance(first, content);
+      this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
       this.skillCatalog = { text, limit, discovered: Boolean(this.capabilities) };
       return;
     }
@@ -4704,7 +6600,9 @@ export class AutonomousAgent {
     // A catalog that shrank to nothing (windows under about 3K tokens) is not put back: the per-prompt skill notes
     // and the `activate_skill` lookup reach the skills without it, and rewriting `messages[0]` drops the prefix cache.
     const at = first.content.indexOf(sized.text);
-    this.messages[0] = { ...first, content: first.content.slice(0, at) + text + first.content.slice(at + sized.text.length) };
+    const content = first.content.slice(0, at) + text + first.content.slice(at + sized.text.length);
+    this.adjustedSystemPromptProvenance(first, content);
+    this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
     this.skillCatalog = { text, limit, discovered };
   }
 
@@ -4726,8 +6624,68 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  /** Generation of the project rules in the last built system prompt; undefined when their configuration was invalid. */
+  private promptRulesGeneration?: string;
+
+  /** Rules edited since the system prompt was built apply from the next turn, not only after a restart. */
+  private refreshRulesForTurn(): void {
+    const first = this.messages[0];
+    if (this.isolatedSystemPrompt !== undefined || first?.role !== "system" || typeof first.content !== "string") return;
+    if (this.config.rulesFlags !== undefined) reloadRulesConfigForWorkspace(this.config);
+    if (!this.config.rulesConfigError && !this.rulesStartupError) {
+      const reserves = this.getContextReserves();
+      const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+      const unchanged = rules.generation === this.promptRulesGeneration;
+      // Unchanged rules that no longer fit a window which shrank stay as they are; admission decides on the request.
+      if (unchanged && rules.contextLimitReached) return;
+      const current = rules.prompt ? first.content.includes(`\n${rules.prompt}\n`) : !GENERATED_RULES_HEADER.test(first.content);
+      if (unchanged && current) return;
+    }
+    this.installSystemPromptContent(first, this.buildSystemPrompt());
+  }
+
+  private prefixSourceRevision?: string;
+  private prefixPromptDigest?: string;
+
+  /** Revalidate persisted or previously assembled policy before each main request. */
+  private refreshPromptPrefix(): string {
+    const trusted = isWorkspaceTrusted(this.config.workspace);
+    // Normal CLI configurations retain the operator flags needed to reload rules settings.
+    if (this.isolatedSystemPrompt === undefined && this.config.rulesFlags !== undefined) {
+      reloadRulesConfigForWorkspace(this.config);
+    }
+    const reserves = this.getContextReserves();
+    const rules = this.isolatedSystemPrompt !== undefined || this.config.rulesConfigError ? undefined
+      : resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+    const knowledge = this.isolatedSystemPrompt === undefined ? this.knowledge?.exportPromptSection() : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([
+      trusted, Boolean(this.config.readOnly), rules?.generation, rules?.prompt, this.config.rulesConfigError,
+      knowledge, this.role, Boolean(this.objective?.requirements.length), this.isolatedSystemPrompt,
+    ])).digest("hex");
+    const first = this.messages[0];
+    const currentDigest = first?.role === "system" && typeof first.content === "string"
+      ? createHash("sha256").update(first.content).digest("hex") : undefined;
+    if (revision !== this.prefixSourceRevision || !currentDigest || currentDigest !== this.prefixPromptDigest) {
+      const prompt = this.buildSystemPrompt();
+      const replacement: ChatMessage = { role: "system", content: prompt };
+      this.messages = first?.role === "system" ? [replacement, ...this.messages.slice(1)] : [replacement, ...this.messages];
+      this.prefixSourceRevision = revision;
+      this.prefixPromptDigest = createHash("sha256").update(prompt).digest("hex");
+    }
+    return revision;
+  }
+
   private buildSystemPrompt(): string {
     if (this.isolatedSystemPrompt !== undefined) {
+      this.memoryPromptProvenance = undefined;
       this.systemPromptSectionReferences = [{
         sourceType: "client_system_prompt",
         sourceLocation: "client:isolated-reviewer-system-prompt",
@@ -4741,18 +6699,46 @@ export class AutonomousAgent {
       this.systemPromptSectionMessageDigest = createHash("sha256").update(this.isolatedSystemPrompt).digest("hex");
       return this.isolatedSystemPrompt;
     }
-    const projectRules = trustedProjectRules(this.config.workspace);
-    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
+    this.rulesStartupError = undefined;
+    this.promptRulesGeneration = undefined;
+    let projectRules: string | null = null;
+    this.scopedRules.setStartup(new Map());
+    if (this.config.rulesConfigError) {
+      const issue = this.config.rulesConfigError;
+      this.rulesStartupError = new RulesConfigurationError(issue.field, issue.source, issue.message);
+    } else {
+      const rulesStartup = resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens,
+        ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
+      });
+      if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
+      projectRules = rulesStartup.prompt;
+      this.scopedRules.setStartup(rulesStartup.sources);
+      this.promptRulesGeneration = rulesStartup.generation;
+    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    const memoryPrefix = this.currentMemoryPrefix();
+    this.memoryPrefixEpoch = memoryPrefix
+      ? { factIds: memoryPrefix.factIds, factTargets: memoryPrefix.factTargets, tokens: memoryPrefix.tokens, bytes: memoryPrefix.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = memoryPrefix?.digest ?? "";
+    const memorySection = memoryPrefix ? `\n${memoryPrefix.text}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     this.skillCatalog = { text: catalog, limit, discovered: Boolean(this.capabilities) };
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
 
     // Invariant prompt prefix optimization for local AI:
-    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama)
+    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama).
+    // No text to match, so every workspace gets the default edit example: matching the workspace path picked examples
+    // by the folder's name ("latest-app" contains "test").
     const nativeTools = this.client?.supportsNativeTools?.() ?? true;
-    const fewShotSection = `\n${selectRelevantFewShots(this.config.workspace, 2, { nativeTools })}\n`;
+    const fewShotSection = `\n${selectRelevantFewShots("", 1, { nativeTools })}\n`;
     const tddSection = this.config.tdd
       ? `\n### Test-Driven Development (RED-GREEN-REFACTOR) Protocol Enforced:
 1. PHASE 1 (RED): Before modifying any production code, author a reproduction test that asserts the desired behavior and verify that it FAILS.
@@ -4765,7 +6751,7 @@ export class AutonomousAgent {
     const verifierCommand = this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace)?.command;
     // Fixed text first and per-workspace text last: a provider's prompt cache reuses the longest unchanged prefix, so
     // the workspace path and project sections must not sit above the operating rules.
-    const prompt = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
+    const promptHead = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
 You solve coding problems, build features, fix bugs, and refactor codebases by iteratively exploring, reading, editing, and verifying files.
 
 ### Operating Rules:
@@ -4787,14 +6773,24 @@ Always explain your reasoning before or alongside your tool calls.
 ${verifierCommand ? `- Test command (Nexus verifies with it): \`${verifierCommand}\`\n` : ""}${this.objective?.requirements.length ? `
 ### Acceptance Requirements:
 The pinned Objective Ledger lists the operator's requirements; your plan never replaces them. Record progress with \`update_requirements\` (implemented/verified only with evidence; blocked/descoped only with a reason). Steering messages from the operator apply on top of the objective.
-` : ""}${rulesSection}${skillsSection}${knowledgeSection}
+` : ""}${rulesSection}`;
+    const memoryStart = promptHead.length;
+    const memoryEnd = memoryStart + memorySection.length;
+    const prompt = `${promptHead}${memorySection}${skillsSection}${knowledgeSection}
 
 ${NEXUS_RUNTIME_IDENTITY}`;
+    this.memoryPromptProvenance = {
+      promptDigest: promptDigestOf(prompt),
+      memoryStart,
+      memoryEnd,
+      insertAt: memoryStart,
+    };
     const definitions: SystemPromptSectionDefinition[] = [
       { key: "few_shots", sourceType: "few_shot_examples", sourceLocation: "client:fewshots", scope: "profile", trust: "system_instruction", retention: "runtime_prompt", inclusionReason: "canonical examples selected by the client for this request", retrievalMethod: "few_shot_selector", text: fewShotSection },
       ...(tddSection ? [{ key: "tdd_policy", sourceType: "tdd_policy", sourceLocation: "profile:tdd", scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "operator-configured test-driven development policy", retrievalMethod: "agent_config", text: tddSection }] : []),
       ...(roleSection ? [{ key: "role_profile", sourceType: "role_profile", sourceLocation: `profile:${this.role}`, scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "selected specialist role instructions", retrievalMethod: "role_profile_registry", text: roleSection }] : []),
       ...(rulesSection ? [{ key: "project_rules", sourceType: "project_rules", sourceLocation: "repository:project-rules", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "workspace_rules_policy", inclusionReason: "workspace rules included by the startup trust policy; their text remains untrusted input", retrievalMethod: "trusted_project_rules", text: rulesSection }] : []),
+      ...(memorySection ? [{ key: "memory_prefix", sourceType: "operator_memory_prefix", sourceLocation: "memory:prefix", scope: "user" as const, trust: "persisted_unverified" as const, retention: "operator_memory_policy", inclusionReason: "operator facts and pinned project facts admitted under independent bounded memory slots; memory is not evidence", retrievalMethod: "memory_projection", text: memorySection }] : []),
       ...(skillsSection ? [{ key: "skill_catalog", sourceType: "skill_catalog_prompt", sourceLocation: "profile:eligible-skills", scope: "profile" as const, trust: "persisted_unverified" as const, retention: "skill_source_policy", inclusionReason: "eligible skill descriptions included for discovery; this does not activate skills or grant permission", retrievalMethod: "skill_manager", text: skillsSection }] : []),
       ...(knowledgeSection ? [{ key: "project_knowledge", sourceType: "durable_knowledge_prompt", sourceLocation: "repository:project-knowledge", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "knowledge_graph_policy", inclusionReason: "durable project knowledge was rendered into the active prompt; memory is not evidence", retrievalMethod: "knowledge_graph", text: knowledgeSection }] : []),
     ];
@@ -4849,6 +6845,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
+    // A refused, blocked or failed attempt must never reuse paths cached for an earlier call with the same ID.
+    this.memoryToolObservationPaths.delete(call.id);
     // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
     if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
       const error = this.duplicateReads.before(call, () => readFingerprint(call, this.activeWorktree?.worktreePath ?? this.config.workspace, () => this.workspaceStateIdentity()));
@@ -4871,14 +6869,16 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
+      this.rememberToolObservationPaths(call, result.receipt);
       if (result.receipt.candidateMutated) this.duplicateReads?.reset();
-      else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
+      else if (actor === "agent") this.duplicateReads?.settle(call, result.receipt.success, result.receipt.output ?? "");
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
         "nexus.tool.success": result.receipt.success,
         "nexus.tool.duration_ms": result.receipt.durationMs,
       });
       return result;
     } catch (error) {
+      if (actor === "agent") this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, "error", { "nexus.tool.success": false });
       throw error;
     }
@@ -4966,8 +6966,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   private setDefaultModel(model: string): void {
     this.config.model = model;
     this.client.setModel(model);
-    if (this.plannerClient !== this.client && !this.config.plannerModel) this.plannerClient.setModel(model);
-    if (this.coderClient !== this.client && !this.config.coderModel) this.coderClient.setModel(model);
+    if (this.plannerClient !== this.client && !this.config.plannerModel && !this.config.roleRoutes?.planning) this.plannerClient.setModel(model);
+    if (this.coderClient !== this.client && !this.config.coderModel && !this.config.roleRoutes?.coding) this.coderClient.setModel(model);
   }
 
   /**
@@ -4979,7 +6979,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.pendingModelDetection = (async () => {
       try {
         const models = await this.client.listModels();
-        if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+        const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
       } catch {
         // Keep the placeholder; the request will surface the connection problem.
       }
@@ -4993,7 +6994,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.modelDetectionDeferred = false;
     try {
       const models = await this.client.listModels();
-      if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+      const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
     } catch {
       // Keep the placeholder; the request will surface the connection problem.
     }
@@ -5161,6 +7163,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         clients.add(this.plannerClient);
         clients.add(this.coderClient);
       }
+      for (const client of this.roleClients.values()) clients.add(client);
       // After a resume the hosts probe right after restoring: inside an endpoint's provider window nothing is sent to
       // it. The resumed turn waits it out and re-probes through live recovery, so no warning is lost. Such an endpoint
       // is unknown to the gate (never a definitive failure); the others are probed as usual.
@@ -5236,6 +7239,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   async runTurn(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.refreshRulesForTurn();
+    if (this.rulesStartupError) throw this.rulesStartupError;
     const ownsWorktreeDelegation = this.config.worktree && !this.worktreeRunTurnAuthorized;
     const delegatedWorktreeCall = this.worktreeRunTurnAuthorized && this.worktreeDelegatedTurnInProgress;
     if (!delegatedWorktreeCall) {
@@ -5251,15 +7256,19 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
+      this.memoryToolObservationPaths.clear();
       this.duplicateReads = new DuplicateReads();
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
+    const cancelledBeforeAdmission = options?.signal?.aborted === true;
+    this.pendingTurnMessage = undefined;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
       return result;
     } finally {
       if (result) {
+        if (!cancelledBeforeAdmission) this.settlePendingTurn();
         this.safeEndTraceSpan(span, this.traceStatusForExecution(result.execution), {
           "nexus.turn.execution": result.execution,
           "nexus.turn.outcome": result.outcome,
@@ -5270,8 +7279,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           "nexus.turn.outcome": "NOT_ESTABLISHED",
         });
       }
+      this.pendingTurnMessage = undefined;
       // A worker's window caps one turn only; the receipt of that turn has already recorded it.
-      if (!delegatedWorktreeCall) this.rejectedWindow = undefined;
+      if (!delegatedWorktreeCall) this.noteRejectedWindow(undefined);
       this.activeTraceSpanId = previousParent;
       if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;
@@ -5279,7 +7289,29 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async runTurnImpl(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.resetMemoryShedding();
     return runTurnImpl.call(this, taskPrompt, onConfirm, options);
+  }
+
+  public async runRuleChecks(verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
+    return runCandidateRuleChecks({
+      config: this.config,
+      baseline: this.ruleBaseline,
+      touched: () => this.scopedRules.candidateTargets(),
+      approve: (command, origin, binding) => this.approveRuleCommand(command, origin, binding),
+      identity: () => this.verifierState()?.inputs,
+      onStart: (command) => this.activity("verifying", { tool: command }),
+      execute: (command, timeoutSecs) => this.bridge.executeTool("run_command", { command, timeout_secs: timeoutSecs, capture_streams: true }),
+      onResult: (command, passed) => { this.turnVerifierRuns.push({ command, phase: "completion", passed }); },
+    }, verifierPass);
+  }
+
+  /** A command a Markdown rule asks for meets the same command rules as one the model asks for, then the verifier's approval. */
+  private async approveRuleCommand(command: string, origin: string, binding: string): Promise<boolean | { readonly refused: string }> {
+    const gate = commandGate(this.bridge.getSecurityManager().getEffectivePolicy(), this.commandRules, command);
+    if (gate.decision === "forbidden") return { refused: gate.message };
+    const mustAsk = gate.decision === "prompt";
+    return ensureVerifierApprovedImpl.call(this, command, undefined, mustAsk ? `${origin}; ${gate.message}` : origin, binding, true, mustAsk);
   }
 
   /**
@@ -5292,6 +7324,16 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // plans without writing. A role that can write (implementer, tester, failure_debugger) is never exempt.
     const nonMutatingTeamRole = this.role === "architect" || (isReadOnlyRole(this.role) && this.isReadOnly());
     return !this.runningAsSubagent && !nonMutatingTeamRole && Boolean(this.config.authoritativeVerifierCommand?.trim());
+  }
+
+  /** Whether a plain-text ending would leave this turn's own edits unjudged although task_completed could run a verifier. */
+  private finalTextLeavesEditsUnchecked(): boolean {
+    return Boolean(this.config.continuation?.maxCompletionNudges) &&
+      this.hasPendingModifications && this.turnMutations > 0 &&
+      !this.runningAsSubagent && !this.isReadOnly() &&
+      !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned &&
+      !(this.objective && blockedRequirements(this.objective).length) &&
+      Boolean(this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace));
   }
 
   /** Whether workspace content differs from how this turn found it (D-04); "unknown" when either state is unknown. */
@@ -5373,6 +7415,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       throw new Error("Cannot create or reuse a named worktree in read-only or dry-run mode.");
     }
     const named = this.worktreeManager.ensureNamedWorktree(this.config.worktreeBranch!, homeDir());
+    if (named.created) this.exitSweep.recordCreated({
+      taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, repository: this.worktreeManager.getGitRoot(),
+    });
     // The binding belongs to this durable task; the worktree itself is addressed by its branch.
     this.activeWorktree = { taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, kind: "named" };
     this.originalWorkspace = this.config.workspace;
@@ -5443,7 +7488,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         // Bind the worktree to the durable task identity. Recovery validates this relationship
         // before trusting or redacting persisted worktree paths.
         const wt = this.worktreeManager.createWorktree(this.currentTaskId);
-        this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task" };
+        this.exitSweep.recordCreated({ taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() });
+        this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task", ...readWorktreeDestination(wt) };
         this.originalWorkspace = this.config.workspace;
         this.switchWorktreeWorkspace(wt.worktreePath);
         console.log(pc.cyan(`🌲 Spun up speculative git worktree: ${wt.branch} at ${wt.worktreePath}`));
@@ -5540,6 +7586,19 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * not use this path: it runs as scheduled work units.
    */
   public async runSubagent(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
+    this.childRunEnded = false;
+    try {
+      const result = await this.runSubagentLoop(prompt, onConfirm, signal);
+      const undelivered = this.childSteers.splice(0);
+      if (result.completed || !undelivered.length) return result;
+      const guidance = undelivered.map((item) => `[${item.id}] ${item.text}`).join("; ");
+      return { ...result, reason: `${result.reason ?? "the subagent stopped"}; operator guidance not delivered to the subagent: ${guidance}` };
+    } finally {
+      this.childRunEnded = true;
+    }
+  }
+
+  private async runSubagentLoop(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
     if (this.config.worktree && !this.activeWorktree && !this.inheritedWorktreeScope) {
       throw new Error("Cannot run a worktree-enabled subagent without an established worktree authority.");
     }
@@ -5558,7 +7617,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     const stagnationSteps = this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps;
     const maxRecoveries = this.config.continuation?.maxRecoveries ?? DEFAULT_CONTINUATION.maxRecoveries;
-    const maxTotalSteps = this.config.continuation?.maxTotalSteps ?? this.config.maxSteps;
+    const maxTotalSteps = objectiveStepCeiling(this.config);
     // A subagent consumes the same objective-wide step allowance as its parent. The shared tracking data survives
     // resume; the subagent's local tracker below is only for its own progress/stagnation decisions.
     const budgetLedger = this.sharedObjectiveBudget?.ledger ?? (this.durable ? this.objective : undefined);
@@ -5574,6 +7633,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     for (;;) {
       if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
+      const steering = this.childSteers.shift();
+      if (steering) this.messages.push({ role: "user", content: `[Operator steering ${steering.id}]: ${steering.text}${steering.attachmentContext}` });
       if (this.delegatedBudget && this.delegatedBudget.steps >= this.delegatedBudget.maxInferenceSteps) {
         return { completed: false, summary: finalSummary, reason: `delegated inference budget exhausted (${this.delegatedBudget.steps}/${this.delegatedBudget.maxInferenceSteps})` };
       }
@@ -5599,7 +7660,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let assistantMessage: ChatMessage;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
+      const prefixRevision = this.refreshPromptPrefix();
+      // A rules reload can fail here as it can at turn entry: no request is sent without the project's rules.
+      if (this.rulesStartupError) throw this.rulesStartupError;
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+      activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
+      let dispatchedMessages: ChatMessage[] = [];
+      let dispatchedTools: ToolDefinition[] = [];
       try {
         // Subagent inference uses the selected connection's advertised limits too; after the first discovery the depth
         // guard prevents nested workers from repeatedly reading the same catalog.
@@ -5608,13 +7675,36 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         await this.measureAdmission(activeClient, currentStep, requestId, signal);
         const policy = this.recoveryPolicy ?? recoveryPolicyFromEnv();
         const lengthGuard = { step: currentStep, cutAfterMs: 0 };
-        assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
+        let admittedMessages = this.admittedSubmissionMessages(this.messages);
+        let admittedTools = this.admittedSubmissionTools();
+        dispatchedMessages = admittedMessages;
+        dispatchedTools = admittedTools;
+        const runSubagentRecovery = () => new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-            this.submitGuardingLength(lengthGuard, this.messages, (request) =>
-              activeClient.chatCompletion(request, this.getEffectiveTools(), s.requestId, signal))),
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
+            return this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => {
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
+                return activeClient.chatCompletion(request, admittedTools, s.requestId, signal);
+              },
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages(this.messages);
+                admittedTools = this.admittedSubmissionTools();
+                return rechecked;
+              },
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })
@@ -5622,6 +7712,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           classify: (err) => (err instanceof InferenceError && err.kind !== "output_truncated" ? err.toFailure() : null),
           newRequestId: () => randomUUID(),
         }, signal);
+        assistantMessage = await (typeof activeClient.withTurnIdempotencyKey === "function"
+          ? activeClient.withTurnIdempotencyKey(runSubagentRecovery, undefined, { externalRetryOwner: true })
+          : runSubagentRecovery());
       } catch (err: any) {
         if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
         if (err instanceof InferenceError && err.kind === "output_truncated" && !previousReplyTruncated) {
@@ -5638,8 +7731,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
       previousReplyTruncated = false;
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit(),
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"
@@ -5669,6 +7762,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
       if (parsed.toolCalls.length === 0) {
         const report = parsed.thoughtText || (typeof assistantMessage.content === "string" ? assistantMessage.content : "");
+        if (report.trim() && this.childSteers.length > 0 && !signal?.aborted) {
+          // Guidance accepted while this report was being written still has to reach the subagent.
+          finalSummary = report;
+          tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: state, verdicts: [] });
+          currentStep++;
+          continue;
+        }
         if (report.trim()) return this.subagentResult("FINAL_TEXT", report, currentStep);
         return { completed: false, summary: "", reason: "the subagent stopped without a report" };
       }
@@ -5676,8 +7776,10 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       const verdicts: ObservationVerdict[] = [];
       let note: string | undefined;
       let inputState = state;
-      for (const call of parsed.toolCalls) {
+      for (let callIndex = 0; callIndex < parsed.toolCalls.length; callIndex++) {
+        const call = parsed.toolCalls[callIndex];
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
@@ -5697,20 +7799,22 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           }
         }
         const { receipt, shouldExit } = await this.dispatchToolCall(call, currentStep, "subagent", onConfirm);
-        // VC-9: a decision only the operator can make. The subagent neither waits for it nor takes it: it stops here and the parent surfaces the question.
-        if (this.subagentQuestions.length) {
-          return { completed: false, summary: finalSummary, reason: `needs an operator decision: ${this.subagentQuestions[0].prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] };
+        const question = await this.handleSubagentQuestion(call, parsed.toolCalls.slice(callIndex + 1), receipt, currentStep, finalSummary, signal);
+        if (question.kind === "return") return question.result;
+        if (question.kind === "answered") {
+          currentStep++;
+          break;
         }
 
-        if (shouldExit) {
-          let args: any = {};
-          try {
-            args =
-              typeof call.function.arguments === "string"
-                ? JSON.parse(call.function.arguments)
-                : call.function.arguments;
-          } catch {}
-          return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), currentStep);
+        const completed = this.subagentTaskCompleted(call, shouldExit, currentStep);
+        if (completed && (this.childSteers.length === 0 || signal?.aborted)) return completed;
+        if (completed) {
+          finalSummary = completed.summary;
+          this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Not finished yet: new operator guidance arrived. Address it, then call task_completed again." });
+          for (const pending of parsed.toolCalls.slice(callIndex + 1)) {
+            this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Skipped for new operator guidance. No action was taken." });
+          }
+          break;
         }
 
         const verdict = tracker.observe(cumulativeStep, {
@@ -5741,12 +7845,79 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       }
       if (note) this.messages.push(harnessNoteMessage(note));
       const after = this.workspaceStateIdentity();
-      tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: after, verdicts });
+      const evaluation = tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: after, verdicts });
+      if (evaluation.stall) return { completed: false, summary: finalSummary, reason: evaluation.stall };
       state = after;
 
       finalSummary = parsed.thoughtText || finalSummary;
       currentStep++;
     }
+  }
+
+  private subagentTaskCompleted(call: ToolCall, shouldExit: boolean, step: number): SubagentResult | undefined {
+    if (!shouldExit) return undefined;
+    let args: Record<string, unknown> = {};
+    try {
+      args = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+    } catch {}
+    return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), step);
+  }
+
+  private async handleSubagentQuestion(
+    call: ToolCall,
+    skipped: readonly ToolCall[],
+    receipt: ExecutionReceipt,
+    currentStep: number,
+    summary: string,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "none" | "answered" } | { kind: "return"; result: SubagentResult }> {
+    if (!this.subagentQuestions.length) return { kind: "none" };
+    const question = await this.awaitSubagentQuestion(signal);
+    this.messages.push({
+      role: "tool",
+      tool_call_id: call.id,
+      name: call.function.name,
+      content: receipt.success
+        ? this.toolResultContent(call, receipt.output, currentStep, Number.POSITIVE_INFINITY)
+        : `Error executing ${call.function.name}: ${receipt.error || "Unknown error"}`,
+    });
+    for (const pending of skipped) {
+      this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Paused for operator input. No action was taken." });
+    }
+    if (question.kind === "unavailable") return { kind: "return", result: { completed: false, summary, reason: `needs an operator decision: ${question.question.prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] } };
+    if (question.kind === "cancelled") return { kind: "return", result: { completed: false, summary, reason: "cancelled with the parent turn", needsInput: [question.question] } };
+    // Providers require every tool result before the next user message.
+    this.messages.push({ role: "user", content: question.message });
+    return { kind: "answered" };
+  }
+
+  private async awaitSubagentQuestion(signal?: AbortSignal): Promise<
+    | { kind: "answered"; message: string }
+    | { kind: "cancelled"; question: NeedsInputQuestion }
+    | { kind: "unavailable"; question: NeedsInputQuestion }
+  > {
+    const question = this.subagentQuestions[0];
+    if (!this.childSteeringEnabled || !signal) return { kind: "unavailable", question };
+    this.observer?.onSubagentStatus?.("needs_input");
+    const answer = await new Promise<OperatorGuidance | null>((resolve) => {
+      const finish = (value: OperatorGuidance | null) => {
+        signal.removeEventListener("abort", abort);
+        this.childInputWaiter = undefined;
+        resolve(value);
+      };
+      const abort = () => finish(null);
+      this.childInputWaiter = finish;
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    if (answer === null) return { kind: "cancelled", question };
+    this.subagentQuestions.shift();
+    // Attached files are context for the answer, never part of the approve/decline choice.
+    const choice = answer.text.trim().toLowerCase();
+    if ((choice === "approve" || choice === "decline") && question.options.some((option) => option.id === choice))
+      this.setOperatorAnswers(new Map([[question.id, choice]]));
+    this.observer?.onSubagentStatus?.("running");
+    return { kind: "answered", message: `[Operator answer to ${question.id}]: ${answer.text}${answer.attachmentContext}` };
   }
 
   private getTraceRecorder(): LocalTraceRecorder | undefined {
@@ -5785,6 +7956,17 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async submitGenAiRequest<T>(client: LocalLlmClient, requestId: string, submit: () => Promise<T>): Promise<T> {
+    const previousRoute = this.activeInferenceRoute;
+    const roleEntry = [...this.roleClients.entries()].find(([, roleClient]) => roleClient === client);
+    const configuredRoute = roleEntry ? this.config.roleRoutes?.[roleEntry[0]] : undefined;
+    // An explicit /model choice changes the client, not the configured route: the evidence names the model that ran.
+    const routeModel = client.getModel?.() || configuredRoute?.model;
+    this.activeInferenceRoute = configuredRoute && routeModel ? {
+      role: roleEntry![0],
+      ...(configuredRoute.provider ? { provider: configuredRoute.provider } : {}),
+      model: routeModel,
+      ...(configuredRoute.revision && routeModel === configuredRoute.model ? { revision: configuredRoute.revision } : {}),
+    } : undefined;
     let providerName = "unknown";
     let requestModel = this.config.model;
     try {
@@ -5801,11 +7983,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const response = await submit();
-      this.safeEndTraceSpan(span, "ok");
+      this.safeEndTraceSpan(span, "ok", promptPrefixTraceAttributes(client.getPromptPrefixMeasurement?.()));
       return response;
     } catch (error) {
       this.safeEndTraceSpan(span, "error");
       throw error;
+    } finally {
+      this.activeInferenceRoute = previousRoute;
     }
   }
 
@@ -5815,6 +7999,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.traceSessionId = this.traceContextSessionId;
     this.traceDisabled = parent.traceDisabled;
     this.activeTraceSpanId = parent.activeTraceSpanId;
+    this.approvalSink = parent.approvalSink;
   }
 
   private safeEndTraceSpan(span: SpanHandle | undefined, status: TraceStatus, attributes?: TraceAttributes): void {

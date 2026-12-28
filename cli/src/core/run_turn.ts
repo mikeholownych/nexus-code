@@ -6,21 +6,27 @@ import { delegateProfile } from "./specialist_profiles.js";
 import { prepareTransient } from "./spine_handlers.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ChatMessage, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, ToolCall } from "../types.js";
+import { ChatMessage, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, ToolCall } from "../types.js";
 import { ExecutionSpine, ExecutionReceipt } from "./spine.js";
-import { ExecutionTracker, REPEAT_THRESHOLD, actionKind, backoffMs, type ObservationVerdict } from "./execution_tracking.js";
+import { ExecutionTracker, REPEAT_THRESHOLD, SAME_FAILURE_STALL_ATTEMPTS, actionKind, backoffMs, type ObservationVerdict } from "./execution_tracking.js";
 import { fileSignature, readCoverage, readRequests } from "./observation_identity.js";
 import { redactSecrets, safeTerminal } from "../ui.js";
 import { getGitInfo } from "../git.js";
 import { extractCompilerDiagnostics, formatDiagnosticHints } from "../diagnostics.js";
 import { calculateContextBudget, countTokens } from "../tokens.js";
 import { discoverVerifier } from "../tester.js";
-import { groupsTriggeredBy } from "./tool_groups.js";
 import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
 import { withDurableSync } from "./durable_file.js";
-import { ProviderRecoveryController, RecoveryCancelled, rejectedContextWindow, SubmissionAdmissionDenied, recoveryPolicyFromEnv } from "./provider_recovery.js";
+import {
+  MAX_OVERFLOW_COMPACTION_RETRIES,
+  parseContextCeilingRejection,
+  ProviderRecoveryController,
+  RecoveryCancelled,
+  SubmissionAdmissionDenied,
+  recoveryPolicyFromEnv,
+} from "./provider_recovery.js";
 import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "./inference_admission.js";
 import { amendObjective, blockedRequirements, carryUnresolvedConflicts, createLedger, gatingRequirements, isNewObjective, openRequirements, supersededBy, trackingOf } from "./objective.js";
 import { snapshot } from "../file_diff.js";
@@ -29,7 +35,7 @@ import { safeOperatorText } from "../protocol.js";
 import { TurnEvidence, TurnReason } from "./turn.js";
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCalls, makeCallRecord, pushCall, repeatedCallHistory, type CallClass, type CallRecord } from "./repeated_calls.js";
 import pc from "picocolors";
-import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, stepPosition, triggerNotification } from "./agent_support.js";
+import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldCommandResult, withObservationDelivery, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
 import { HookLifecycleDeniedError } from "./hooks.js";
 import { humanRequirementForEffect } from "./policy_runtime.js";
@@ -45,20 +51,21 @@ interface TaskElapsedTurnState {
 }
 
 function beginTaskElapsedTurn(tracker: ExecutionTracker, budget: any, objective: any, durable: boolean, persist: () => boolean): TaskElapsedTurnState {
-  const remainingMs = budget
+  if (budget?.maxTaskMinutes === undefined) delete tracker.data.taskActiveSinceMs;
+  const remainingMs = budget?.maxTaskMinutes !== undefined
     ? tracker.beginTaskElapsedBudget(budget.maxTaskMinutes * 60_000, Date.now(), objective?.startedAt)
     : undefined;
   return {
     remainingMs,
     historyComplete: tracker.data.taskElapsedHistoryComplete,
     reservationFailed: Boolean(objective && durable && !persist()),
-    isDeadline: remainingMs !== undefined && budget !== undefined && remainingMs <= budget.maxTurnMinutes * 60_000,
+    isDeadline: remainingMs !== undefined && budget !== undefined && remainingMs <= (budget.maxTurnMinutes ?? Infinity) * 60_000,
   };
 }
 
 function taskTimeLimitDetail(budget: any, state: TaskElapsedTurnState): string {
   return state.isDeadline
-    ? `objective elapsed-time limit ${budget.maxTaskMinutes} min exhausted; elapsed history ${state.historyComplete ? "is complete" : "was conservatively estimated from the objective start time"}`
+    ? `objective elapsed-time limit ${budget.maxTaskMinutes} min exhausted; elapsed history ${state.historyComplete ? "is complete" : "includes only recorded active intervals"}`
     : `operator time limit ${budget.maxTurnMinutes} min`;
 }
 
@@ -77,7 +84,7 @@ function initialTaskTimeStopReason(state: TaskElapsedTurnState, persistenceFailu
 
 function activeTurnDeadline(startedAt: number, budget: any, taskRemainingMs: number | undefined): number {
   const limitMs = budget
-    ? Math.min(budget.maxTurnMinutes * 60_000, taskRemainingMs ?? Number.POSITIVE_INFINITY)
+    ? Math.min((budget.maxTurnMinutes ?? Infinity) * 60_000, taskRemainingMs ?? Number.POSITIVE_INFINITY)
     : Number.POSITIVE_INFINITY;
   return Number.isFinite(limitMs) ? startedAt + limitMs : Number.POSITIVE_INFINITY;
 }
@@ -87,11 +94,40 @@ function shouldArmTurnDeadline(budget: any, activeTurnLimitMs: number, deadline:
 }
 
 function queuedCompactionBudgetReason(budget: any, tracker: ExecutionTracker): string | undefined {
-  return budget && tracker.remainingTaskElapsedBudget(Date.now()) === 0 ? "the objective elapsed-time budget is exhausted" : undefined;
+  return budget?.maxTaskMinutes !== undefined && tracker.remainingTaskElapsedBudget(Date.now()) === 0 ? "the objective elapsed-time budget is exhausted" : undefined;
 }
 
 function shouldOverrideStopAfterDeadline(timeBudgetExpired: boolean, modelStop: ModelStop): boolean {
   return timeBudgetExpired && modelStop === "NONE";
+}
+
+function formatContextWindowLabel(tokens: number): string {
+  return tokens % 1024 === 0 ? `${tokens / 1024}k` : `${tokens}-token`;
+}
+
+function formatOverflowCompactionNotice(window: number | undefined, availableFallbackContext: number | undefined): string {
+  if (availableFallbackContext !== undefined) {
+    return `Context compacted to fit ${formatContextWindowLabel(window ?? availableFallbackContext)} fallback worker; retrying turn.`;
+  }
+  if (window !== undefined) {
+    return `Context compacted to fit ${formatContextWindowLabel(window)} worker window; retrying turn.`;
+  }
+  return "Context compacted after capacity rejection; retrying turn.";
+}
+
+function canAutoRetryCapacityOverflow(opts: {
+  retriesUsed: number;
+  stepsUsed: number;
+  anyStreamedTokens: boolean;
+  err: unknown;
+  execution: InferenceFailure["execution"];
+}): boolean {
+  if (opts.retriesUsed >= MAX_OVERFLOW_COMPACTION_RETRIES) return false;
+  if (opts.stepsUsed > 0) return false;
+  if (opts.anyStreamedTokens) return false;
+  if (opts.err instanceof InferenceError && opts.err.partialText.length > 0) return false;
+  if (opts.execution !== undefined && opts.execution !== "NOT_EXECUTED") return false;
+  return true;
 }
 
 export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
@@ -138,9 +174,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }
     }
   }
-  await this.initExtensibility();
+  await this.joinExtensibility();
   const promptText = typeof taskPrompt === "string" ? taskPrompt : "[Multi-modal Vision Input]";
-  for (const group of groupsTriggeredBy(promptText)) this.enabledToolGroups.add(group);
+  for (const group of this.groupsRequestedBy(promptText)) this.enabledToolGroups.add(group);
   await this.pluginManager.notifyTurnStart(promptText, this.config.workspace);
 
   const turn: NonNullable<AutonomousAgent["activeTurn"]> = {
@@ -151,12 +187,17 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     tddRed: options?.tddRed === true,
   };
   this.activeTurn = turn;
+  this.scopedRules.beginTurn();
+  this.memoryBranchCache = undefined;
+  this.memoryTurnBoundaries = new WeakMap();
+  this.memoryTurnStartMarker = undefined;
+  this.memoryTurnStartIndex = undefined;
   const signal = turn.controller.signal;
   this.bridge.setTurnSignal(signal);
-  if (options?.signal) {
-    if (options.signal.aborted) this.requestCancel("external signal");
-    else options.signal.addEventListener("abort", () => this.requestCancel("external signal"), { once: true });
-  }
+  const externalSignal = options?.signal;
+  const onExternalAbort = () => {
+    if (this.activeTurn === turn) this.requestCancel("external signal");
+  };
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   this.completionSummary = undefined;
   this.turnPersistenceFailures = this.initialStatePersistenceFailure ? [this.initialStatePersistenceFailure] : [];
@@ -179,7 +220,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   this.turnVerifierRuns = [];
   this.turnStartState = undefined;
   // What compaction removed earlier in this conversation is still not in context, whichever way the turn began.
-  this.turnRemovedObservations = new Set([...this.carriedRemovedObservations, ...unreacquiredRemovals(this.messages)]);
+  this.turnRemovedObservations = new Set([...this.carriedRemovedObservations, ...this.maskedObservations, ...unreacquiredRemovals(this.messages)]);
   this.findingsOutgrown = false;
   this.stepNoticeStep = 0;
   this.cutResponse = undefined;
@@ -233,7 +274,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   const providerRecoveries: ProviderRecoveryRecord[] = [];
   const budget = this.config.continuation;
   const segmentSteps = Math.max(1, this.config.maxSteps);
-  const maxTotalSteps = budget ? budget.maxTotalSteps : segmentSteps;
+  const maxTotalSteps = budget ? (budget.maxTotalSteps ?? Infinity) : segmentSteps;
   let segment = 1;
   const tracker = this.objective && this.durable ? trackingOf(this.objective) : ExecutionTracker.fresh();
   if (tracker.reconcileInterruptedInferenceSubmission() && !this.persistProgress({ messages: true })) {
@@ -242,8 +283,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   if (!Number.isSafeInteger(tracker.data.inferenceSubmissions) || tracker.data.inferenceSubmissions < 0) {
     throw new Error("Persisted objective inference submission count is invalid; refusing to send inference requests.");
   }
-  const configuredToolLimit = this.config.maxToolInvocations ?? budget?.maxToolInvocations ?? DEFAULT_MAX_TOOL_INVOCATIONS;
-  if (!Number.isSafeInteger(configuredToolLimit) || configuredToolLimit < 1 || configuredToolLimit > MAX_TOOL_INVOCATIONS) {
+  const configuredToolLimit = this.config.maxToolInvocations ?? budget?.maxToolInvocations;
+  if (configuredToolLimit !== undefined && (!Number.isSafeInteger(configuredToolLimit) || configuredToolLimit < 1 || configuredToolLimit > MAX_TOOL_INVOCATIONS)) {
     throw new Error(`Invalid tool invocation budget: expected an integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
   }
   let maxToolInvocations = configuredToolLimit;
@@ -252,7 +293,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     if (storedLimit !== undefined && (!Number.isSafeInteger(storedLimit) || storedLimit < 1 || storedLimit > MAX_TOOL_INVOCATIONS)) {
       throw new Error("Persisted objective tool invocation budget is invalid; refusing to dispatch tools.");
     }
-    maxToolInvocations = storedLimit === undefined ? configuredToolLimit : Math.min(storedLimit, configuredToolLimit);
+    maxToolInvocations = storedLimit === undefined ? configuredToolLimit : Math.min(storedLimit, configuredToolLimit ?? Infinity);
     this.objective.continuation.maxToolInvocations = maxToolInvocations;
   }
   // In-turn delegated helpers use the same synchronous admission counter as their parent. Persisting the reservation
@@ -262,8 +303,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     maximum: maxToolInvocations,
     persist: () => this.persistProgress({ messages: true }),
   };
-  const configuredInferenceLimit = this.config.maxInferenceSubmissions ?? budget?.maxInferenceSubmissions ?? DEFAULT_MAX_INFERENCE_SUBMISSIONS;
-  if (!Number.isSafeInteger(configuredInferenceLimit) || configuredInferenceLimit < 1 || configuredInferenceLimit > MAX_INFERENCE_SUBMISSIONS) {
+  const configuredInferenceLimit = this.config.maxInferenceSubmissions ?? budget?.maxInferenceSubmissions;
+  if (configuredInferenceLimit !== undefined && (!Number.isSafeInteger(configuredInferenceLimit) || configuredInferenceLimit < 1 || configuredInferenceLimit > MAX_INFERENCE_SUBMISSIONS)) {
     throw new Error(`Invalid inference submission budget: expected an integer from 1 to ${MAX_INFERENCE_SUBMISSIONS}.`);
   }
   let maxInferenceSubmissions = configuredInferenceLimit;
@@ -271,12 +312,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   if (savedInferenceLimit !== 0 && (!Number.isSafeInteger(savedInferenceLimit) || savedInferenceLimit < 1 || savedInferenceLimit > MAX_INFERENCE_SUBMISSIONS)) {
       throw new Error("Persisted objective inference submission budget is invalid; refusing to submit inference requests.");
   }
-  maxInferenceSubmissions = savedInferenceLimit === 0 ? configuredInferenceLimit : Math.min(savedInferenceLimit, configuredInferenceLimit);
+  maxInferenceSubmissions = savedInferenceLimit === 0 ? configuredInferenceLimit : Math.min(savedInferenceLimit, configuredInferenceLimit ?? Infinity);
   tracker.data.maxInferenceSubmissions = maxInferenceSubmissions;
   const taskElapsedState = beginTaskElapsedTurn(tracker, budget, this.objective, this.durable, () => this.persistProgress({ messages: true }));
   const taskElapsedRemainingMs = taskElapsedState.remainingMs;
 
   try {
+    if (externalSignal?.aborted) onExternalAbort();
+    else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
     if (this.flightRecorder) {
       if (!this.flightRecorder.isSessionActive()) {
         this.flightRecorder.startSession({
@@ -310,26 +353,68 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
 
     const historyBeforeSubmission = this.messages.length;
     if (!skipPromptSubmission) {
-      this.messages.push({
+      this.memoryTurnStartIndex = historyBeforeSubmission;
+      const userMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
-      });
+        ...{ nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" } },
+      };
+      this.messages.push(userMessage);
+      this.pendingTurnMessage = userMessage;
+      this.memoryTurnStartMarker = userMessage;
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
       if (skillNote) this.messages.push({ role: "user", content: skillNote, harness: "skill-note" });
       // The objective is durable before anything acts on it.
       this.persistProgress({ messages: true });
+    } else {
+      // Promptless step/resume: the autonomous boundary is after the prior conversation; keep it explicit so
+      // request shaping neither reuses historical targets nor anchors Working before the old submission.
+      this.memoryTurnStartIndex = historyBeforeSubmission;
+      this.memoryTurnStartMarker = undefined;
     }
     const pendingMessageChars = typeof effectiveUserContent === "string" ? effectiveUserContent.length : JSON.stringify(effectiveUserContent).length;
 
     let capacityBlock: CapacityRecord | null = null;
+    let stepRequestDispatched = false;
+    const recordCapacityRefusal = (err: ContextBudgetError): void => {
+      // Fail-closed admission refused the request before any inference call. A refusal is a bounded
+      // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
+      // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
+      // the conversation and tool evidence are kept untouched.
+      const modelCalled = stepsUsed > 0 || stepRequestDispatched;
+      let retained = true;
+      if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
+        this.messages.length = historyBeforeSubmission;
+        retained = false;
+        // The withdrawn submission is not the objective either.
+        this.objective = priorLedger;
+        this.persistProgress({ messages: true });
+      }
+      capacityBlock = {
+        promptCountSource: err.count.source,
+        ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
+        ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
+        estimatedPromptTokens: err.estimatedTokens,
+        completionReserveTokens: err.completionReserveTokens,
+        toolResponseReserveTokens: err.toolResponseReserveTokens,
+        contextLimit: err.contextLimit,
+        step: currentStep,
+        modelCalled,
+        pendingMessageRetained: retained,
+        pendingMessageChars,
+      };
+    };
     let modelStop: ModelStop = "NONE";
     let finalOutputComplete = false;
     let previousReplyEmpty = false;
     // The previous step's reply was cut off at the output limit; a second one in a row ends the turn.
     let previousReplyTruncated = false;
-    let capacityRetryAttempted = false;
+    let overflowCompactionRetries = 0;
+    // Monotonic across provider recovery attempts: once any assistant output has been shown in this turn,
+    // automatic capacity-overflow compaction must not silently replay or discard it.
+    let anyStreamedTokens = false;
     this.noteRejectedWindow(undefined);
     let inferenceFailure: InferenceFailure | null = null;
     let interruption: InterruptionRecord | null = null;
@@ -386,12 +471,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         : `at least ${tracker.data.toolInvocations}/${maxToolInvocations}; tool history before this version is unknown`;
       stopDetail = `tool invocation budget exhausted (${count} dispatcher admissions)`;
     };
-    const notDispatchedForBudget = (call: ToolCall) => ({
+    const replayTool = <T extends object>(message: T, status: "completed" | "failed" | "denied"): T =>
+      Object.assign(message, { nexusReplay: { status } });
+    const notDispatchedForBudget = (call: ToolCall) => replayTool({
       role: "tool" as const,
       tool_call_id: call.id,
       name: call.function.name,
       content: `Not executed: ${stopDetail ?? persistenceFailure ?? "tool invocation budget unavailable"}.`,
-    });
+    }, "failed");
 
     let stopReason: TurnReason | undefined = initialTaskTimeStopReason(taskElapsedState, persistenceFailure);
     let stopDetail: string | undefined;
@@ -414,15 +501,15 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         ...extra,
       };
     };
-    const cancelledToolMessage = (call: ToolCall) => ({
+    const cancelledToolMessage = (call: ToolCall) => replayTool({
       role: "tool" as const,
       tool_call_id: call.id,
       name: call.function.name,
       content: "Cancelled by operator before execution. No action was taken.",
-    });
+    }, "failed");
 
     // Continuation: `maxSteps` is a segment, a durable checkpoint. The total-step budget is objective-scoped and
-    // survives resumes; the active invocation also has a finite wall-clock limit. Without continuation
+    // survives resumes; the active invocation may also have an explicit time limit. Without continuation
     // (`--no-continuation`), the first segment boundary ends the turn (LIMIT_REACHED, legacy).
     const turnStartedAt = Date.now();
     const turnDeadline = activeTurnDeadline(turnStartedAt, budget, taskElapsedRemainingMs);
@@ -433,6 +520,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }, Math.max(0, turnDeadline - Date.now()));
     }
     let completionNudges = 0;
+    let completionRequested = false;
+    let verificationNudged = false;
     // Recovery state (notes, stage, refusals) lives in the tracker: in the ledger when durable, so compaction cannot
     // remove it and resume restores it.
     const allowedDenials = budget ? Math.max(1, budget.maxRecoveries) : 0;
@@ -457,6 +546,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     let loopedCall: { name: string; count: number; arguments: string; history: NonNullable<TurnResult["repeatedCall"]>["history"] } | undefined;
 
     while (modelStop === "NONE" && !interruption && !inferenceFailure && !persistenceFailure) {
+      stepRequestDispatched = false;
       const convergence = this.turnConvergence as TurnResult["convergence"];
       if (convergence && !stopReason) {
         stopReason = "VERIFIER_NOT_CONVERGING";
@@ -551,8 +641,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         const now = inputStateFor();
         return now !== "unknown" && now !== stepStateBefore && !tracker.data.seenStates.includes(now);
       };
+      const beforeSteering = this.messages.length;
       let operatorInputApplied = this.applyQueuedSteering(currentStep) > 0;
+      for (const message of this.messages.slice(beforeSteering)) Object.assign(message, { nexusReplay: { origin: "steering" } });
       if (operatorInputApplied) {
+        this.persistProgress({ messages: true });
         completionNudges = 0;
         tracker.operatorInput(cumulativeStep, "operator steering applied");
       }
@@ -598,7 +691,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         // A recognised shell read (cat/head/sed) observes the workspace like read_file; its coverage counts only when
         // the model receives the output whole (run_command output is folded when long).
         const shellRead = name === "run_command" && readRequests(name, call.function.arguments, this.config.workspace) !== undefined;
-        const delivered = !shellRead || foldVoluminousOutput(receipt.output ?? "") === (receipt.output ?? "");
+        const delivered = !shellRead || foldCommandResult(receipt.output ?? "") === (receipt.output ?? "");
         const coverage = (receipt.success && delivered ? readCoverage(name, call.function.arguments, receipt.output ?? "", this.config.workspace) : undefined)
           ?.map((c) => ({ ...c, sig: fileSignature(this.config.workspace, c.path) }));
         const verdict = tracker.observe(cumulativeStep, {
@@ -692,6 +785,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         return recoveryDenialMessage(denial, tracker.data.recovery, exhausted);
       };
       const endStep = () => {
+        const recoveryNoteIssued = Boolean(pendingRecoveryNote);
         if (pendingRecoveryNote) {
           this.messages.push(harnessNoteMessage(pendingRecoveryNote));
         }
@@ -706,6 +800,25 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           operatorInput: operatorInputApplied,
         });
         stateNow = stateAfter;
+        // The same normalized failure under varied arguments goes through the recovery ladder the exact-repeat path uses:
+        // notes first, a stop only when the notes are spent. A step that already issued a note does not escalate twice.
+        if (evaluation.stall && budget && !recoveryNoteIssued && !stopReason && !this.pendingNeedsInput) {
+          const transition = tracker.recordUnproductive(cumulativeStep, "normalized failure", stateAfter, budget.maxRecoveries, allowedDenials);
+          if (transition.outcome === "exhausted") {
+            stopReason = "STAGNATION_DETECTED";
+            stopDetail = `${evaluation.stall} after ${transition.note} recovery notes`;
+            tracker.stagnation(cumulativeStep, "repetition_stop", stopDetail);
+          } else if (!transition.sameStep) {
+            tracker.intervention(cumulativeStep, "recovery_note", `normalized failure -> ${transition.outcome}`);
+            try {
+              this.observer?.onContinuation?.({ kind: "recovery", n: transition.note, max: budget.maxRecoveries, detail: "normalized failure" });
+            } catch {}
+            this.messages.push(harnessNoteMessage(
+              `[Nexus recovery ${transition.note}/${budget.maxRecoveries}] No progress over ${SAME_FAILURE_STALL_ATTEMPTS} attempts: ${evaluation.stall}, although the arguments differed. ` +
+              `Change approach, or record the blocker with update_requirements (status "blocked" with the reason) and stop with a final message.`,
+            ));
+          }
+        }
         // A step that changed the workspace is not a loop: the hard stop waits for a step that did not.
         if (loopedCall && stateAfter === stepStateBefore && stateAfter !== "unknown" && !operatorInputApplied && !stopReason) {
           stopReason = "TOOL_CALL_LOOP";
@@ -768,32 +881,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           break;
         }
         if (!(err instanceof ContextBudgetError)) throw err;
-        // Fail-closed admission refused the request before any inference call. A refusal is a bounded
-        // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
-        // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
-        // the conversation and tool evidence are kept untouched.
-        const modelCalled = stepsUsed > 0;
-        let retained = true;
-        if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
-          this.messages.length = historyBeforeSubmission;
-          retained = false;
-          // The withdrawn submission is not the objective either.
-          this.objective = priorLedger;
-          this.persistProgress({ messages: true });
-        }
-        capacityBlock = {
-          promptCountSource: err.count.source,
-          ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
-          ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
-          estimatedPromptTokens: err.estimatedTokens,
-          completionReserveTokens: err.completionReserveTokens,
-          toolResponseReserveTokens: err.toolResponseReserveTokens,
-          contextLimit: err.contextLimit,
-          step: currentStep,
-          modelCalled,
-          pendingMessageRetained: retained,
-          pendingMessageChars,
-        };
+        recordCapacityRefusal(err);
         break;
       }
       if (persistenceFailure) break;
@@ -820,26 +908,51 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.observer?.onStreamStall?.(event);
         } catch {}
       };
+      let admittedMessages = this.admittedSubmissionMessages();
+      let admittedTools = this.admittedSubmissionTools();
+      let dispatchedMessages = admittedMessages;
+      let dispatchedTools = admittedTools;
       try {
-        assistantMessage = await recovery.run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(lengthGuard, this.requestMessages(this.messages), (request: any) =>
-                activeClient.chatCompletionStream(
+        const runTurnRecovery = () => recovery.run(requestId, {
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
+            return this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => {
+                // A dispatch attempt in this step counts once the send starts, even if it later fails or retries.
+                stepRequestDispatched = true;
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
+                return activeClient.chatCompletionStream(
                   request,
-                  this.getEffectiveTools(),
+                  admittedTools,
                   (token: string) => {
                     if (!streamedTokens) {
                       this.ui.stopSpinner(true);
                       process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
                       streamedTokens = true;
+                      anyStreamedTokens = true;
                     }
                     process.stdout.write(safeTerminal(token));
                     this.observer?.onAssistantDelta?.(token);
                   },
                   s.requestId,
                   signal,
-                )),
-            ),
+                );
+              },
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages();
+                admittedTools = this.admittedSubmissionTools();
+                return rechecked;
+              },
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })
@@ -861,6 +974,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             this.onProviderRecoveryState(record, turn, discarded);
           },
         }, signal);
+        assistantMessage = await (typeof activeClient.withTurnIdempotencyKey === "function"
+          ? activeClient.withTurnIdempotencyKey(runTurnRecovery, undefined, { externalRetryOwner: true })
+          : runTurnRecovery());
         if (streamedTokens) {
           process.stdout.write("\n\n");
         } else {
@@ -903,9 +1019,20 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           break;
         }
+        if (err instanceof CompactionCommitError) {
+          // A compaction that fails during recovery admission (for example the archive sink threw while refreshing
+          // the admitted request) must stop the turn with PERSISTENCE_FAILED, not be reported as a provider inference
+          // failure. No provider request is dispatched.
+          this.ui.stopSpinner(false, `Compaction could not be committed during recovery admission; no provider request was sent`);
+          persistenceFailure = err.outcome.message;
+          stepsUsed = currentStep;
+          endStep();
+          break;
+        }
         if (err instanceof ContextBudgetError) {
           this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-          throw err;
+          recordCapacityRefusal(err);
+          break;
         }
         if (streamedTokens) process.stdout.write("\n");
         if (err instanceof RecoveryCancelled) {
@@ -932,27 +1059,49 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           continue;
         }
-        this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-        console.error(`\nFatal error communicating with LLM server: ${err.message}`);
         inferenceFailure = err instanceof InferenceError
           ? err.toFailure()
           : { kind: "protocol_error", origin: "client", message: err?.message || String(err), requestId };
         if (inferenceFailure?.condition === "CAPACITY_REJECTED") {
           this.capabilitiesStale = "the provider rejected a request for capacity";
-          if (!capacityRetryAttempted) {
-            capacityRetryAttempted = true;
-            // The rejecting worker named its window: run the ordinary
-            // admission compaction against that window. A request that cannot be brought under it ends the turn here,
-            // since sending it again would only be rejected again.
-            // Only a window this rejection named: the last admission report describes an earlier, successful request.
-            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message);
+          if (canAutoRetryCapacityOverflow({
+            retriesUsed: overflowCompactionRetries,
+            stepsUsed,
+            anyStreamedTokens,
+            err,
+            execution: inferenceFailure.execution,
+          })) {
+            overflowCompactionRetries += 1;
+            // The rejecting worker or fallback routing pool named its ceiling: run the ordinary
+            // admission compaction against that ceiling (targeting ~80% when available_fallback_context
+            // is reported). A single-turn request that cannot be brought under it fails immediately
+            // without a futile retry.
+            const parsedCeiling = parseContextCeilingRejection(err instanceof Error ? err.message : String(err));
+            const availableFallbackContext =
+              (err instanceof InferenceError ? err.availableFallbackContext : undefined)
+              ?? parsedCeiling.availableFallbackContext;
+            const window =
+              (err instanceof InferenceError ? err.contextWindow : undefined)
+              ?? availableFallbackContext
+              ?? parsedCeiling.contextWindow;
             let windowFit: "fitted" | "unfittable" | undefined;
-            if (window !== undefined && window < this.contextLimit()) {
-              this.noteRejectedWindow(window);
+            if (window !== undefined && (window < this.contextLimit() || availableFallbackContext !== undefined)) {
+              this.noteRejectedWindow(window, { availableFallbackContext });
               const before = this.messages;
+              const beforeTokens = this.scaledBudget(before, window).totalActiveTokens;
               try {
                 await this.admitWithFindings(activeClient, currentStep, requestId, signal);
-                windowFit = this.messages !== before ? "fitted" : undefined;
+                const afterTokens = this.scaledBudget(this.messages, window).totalActiveTokens;
+                const shrank = afterTokens < beforeTokens || this.messages.length < before.length;
+                if (shrank) {
+                  windowFit = "fitted";
+                } else if (availableFallbackContext !== undefined) {
+                  const strongest = this.compactionCandidate(before, 0, 0);
+                  const strongestTokens = this.scaledBudget(strongest.messages, window).totalActiveTokens;
+                  if (strongestTokens >= beforeTokens && strongest.messages.length >= before.length) {
+                    windowFit = "unfittable";
+                  }
+                }
               } catch (error) {
                 if (error instanceof CompactionCommitError) {
                   // The same refusal as ordinary admission: nothing more is sent after a compaction that is not durable.
@@ -964,6 +1113,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 }
               }
               if (persistenceFailure) {
+                this.ui.stopSpinner(false, `Inference error: ${err.message}`);
                 inferenceFailure = null;
                 stepsUsed = currentStep;
                 endStep();
@@ -971,8 +1121,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               }
             }
             if (windowFit === "fitted") {
-              this.ui.stopSpinner(false, `Provider rejected request for capacity (window ${window}); compacted context to fit and retrying once...`);
-              tracker.intervention(cumulativeStep, "capacity_rejected_retry", `provider rejected request for capacity; compacted to its ${window}-token window and retrying`);
+              const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
+              this.ui.stopSpinner(true, notice);
+              this.observer?.onNotice?.(notice);
+              tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
               inferenceFailure = null;
               stepsUsed = currentStep;
               endStep();
@@ -984,35 +1136,44 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               const accepted = (candidate.messages.length < original.length || this.scaledBudget(candidate.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens)
                 ? candidate
                 : this.compactionCandidate(original, 0, 0);
-              for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
-              try {
-                await this.commitCompaction(original, accepted.messages, {
-                  trigger: "auto",
-                  step: currentStep,
-                  beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
-                  afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
-                  pressureOnly: false,
-                });
-              } catch (error) {
-                if (error instanceof HookLifecycleDeniedError) throw error;
-                if (error instanceof CompactionCommitError) {
-                  // Not durable: nothing more is sent, as for the admission compaction.
-                  persistenceFailure = error.outcome.message;
-                  inferenceFailure = null;
-                  stepsUsed = currentStep;
-                  endStep();
-                  break;
+              const changed = accepted.messages.length < original.length
+                || this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens;
+              if (changed) {
+                for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
+                try {
+                  await this.commitCompaction(original, accepted.messages, {
+                    trigger: "auto",
+                    step: currentStep,
+                    beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
+                    afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
+                    pressureOnly: false,
+                  });
+                } catch (error) {
+                  if (error instanceof HookLifecycleDeniedError) throw error;
+                  if (error instanceof CompactionCommitError) {
+                    // Not durable: nothing more is sent, as for the admission compaction.
+                    this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+                    persistenceFailure = error.outcome.message;
+                    inferenceFailure = null;
+                    stepsUsed = currentStep;
+                    endStep();
+                    break;
+                  }
+                  this.messages = accepted.messages;
                 }
-                this.messages = accepted.messages;
+                const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
+                this.ui.stopSpinner(true, notice);
+                this.observer?.onNotice?.(notice);
+                tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
+                inferenceFailure = null;
+                stepsUsed = currentStep;
+                endStep();
+                continue;
               }
-              this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
-              tracker.intervention(cumulativeStep, "capacity_rejected_retry", "provider rejected request for capacity; retrying after compaction");
-              inferenceFailure = null;
-              stepsUsed = currentStep;
-              endStep();
-              continue;
             }
           }
+          this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+          console.error(`\nFatal error communicating with LLM server: ${err.message}`);
           const named = this.rejectedContextWindow();
           const discovered = named ?? this.getProviderCapabilities()?.advertised?.contextLength ?? this.contextLimit();
           const actionableMsg = `The inference server rejected the request for context capacity (CAPACITY_REJECTED).${named !== undefined ? ` Its window is ${named} tokens and the conversation could not be compacted to fit it.` : ""} Set --context-limit ${discovered} (or NEXUS_CONTEXT_LIMIT) to match the server's window.`;
@@ -1021,6 +1182,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             ...inferenceFailure,
             message: actionableMsg,
           };
+        } else {
+          this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+          console.error(`\nFatal error communicating with LLM server: ${err.message}`);
         }
         break;
       } finally {
@@ -1037,10 +1201,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const parsed = this.parseNormalizedResponse(assistantMessage, nativeTools);
       this.addToolCallSyntax(parsed.toolCallSyntax);
 
-      // Update cumulative token usage
+      // Update cumulative token usage from the exact request arrays passed to the successful dispatch.
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit()
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"
@@ -1134,11 +1298,25 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           continue;
         }
+        // Edits the verifier has not judged: only task_completed runs it. Ask once, and leave the choice to the model,
+        // because plain text is also how it reports a blocker or asks a question.
+        if (replied && !completionRequested && !verificationNudged && currentStep < maxTotalSteps && this.finalTextLeavesEditsUnchecked()) {
+          verificationNudged = true;
+          this.messages.push(harnessNoteMessage(
+            `[Nexus: this turn changed the workspace and no verifier has checked the result; a command you ran yourself does not count. ` +
+            `If the task is done, call task_completed with a summary: it runs the project's verifier. ` +
+            `If it is not done, or you need the operator, do not call it: repeat your last message in full.]`,
+          ));
+          this.persistProgress({ messages: true });
+          endStep();
+          continue;
+        }
         modelStop = "FINAL_TEXT";
         finalOutputComplete = replied;
         break;
       }
       previousReplyEmpty = false;
+      completionRequested ||= parsed.toolCalls.some((call: ToolCall) => call.function.name === "task_completed");
 
       // Parallel execution optimization (F-04): only batch when every call is a pure read-only workspace tool
       // AND no injection/managed-policy human decision applies. Approval-gated tools (egress, lsp_*, writes, exec)
@@ -1181,7 +1359,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         for (const call of parsed.toolCalls) {
           const refusal = refused.get(call);
           if (refusal !== undefined) {
-            this.messages.push({ role: "tool", tool_call_id: call.id, name: call.function.name, content: refusal });
+            this.messages.push(replayTool({ role: "tool" as const, tool_call_id: call.id, name: call.function.name, content: refusal }, "failed"));
             continue;
           }
           const item = executed.find((entry) => entry.call === call)!;
@@ -1189,18 +1367,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           let content = item.receipt.success
             ? item.receipt.output
             : `Error executing ${item.toolName}: ${item.receipt.error || "Unknown error"}`;
+          let deliveryComplete = true;
+          if (item.toolName === "run_command" || item.toolName === "run_tests") {
+            const folded = foldCommandResult(content);
+            deliveryComplete = folded === content;
+            content = folded;
+          }
           if (item.toolName === "run_command") {
             const diags = extractCompilerDiagnostics((item.receipt.output || "") + "\n" + (item.receipt.error || ""));
             if (diags.length > 0) {
               content += formatDiagnosticHints(diags);
             }
           }
-          this.messages.push({
+          this.messages.push(replayTool(withObservationDelivery({
             role: "tool",
             tool_call_id: item.call.id,
             name: item.toolName,
             content: item.receipt.success ? this.toolResultContent(item.call, content, currentStep, maxTotalSteps) : content,
-          });
+          }, deliveryComplete), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1260,13 +1444,13 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         }
         // Recovery stopped the turn earlier in this batch: nothing more runs.
         if (stopReason) {
-          for (const rest of parsed.toolCalls.slice(ci)) this.messages.push(notExecutedMessage(rest, stopDetail ?? stopReason));
+          for (const rest of parsed.toolCalls.slice(ci)) this.messages.push(replayTool(notExecutedMessage(rest, stopDetail ?? stopReason), "failed"));
           break;
         }
         // Constrained recovery: an observation that would only return what the conversation holds does not run.
         const refusal = refuse(call);
         if (refusal !== undefined) {
-          this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: refusal });
+          this.messages.push(replayTool({ role: "tool" as const, tool_call_id: call.id, name: toolName, content: refusal }, "failed"));
           this.persistProgress({ messages: true });
           continue;
         }
@@ -1284,9 +1468,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           const error = delegate.error ?? "Not started: batch invalid. Correct the invalid inputs and retry.";
           this.observer?.onToolEnd?.({dispatch: ++this.toolDispatchSeq, callId: call.id, tool: toolName, success:false, output:"", error,
             delegate: {profile: delegate.profile, outcome: delegate.error ? "invalid" : "not_started"}});
-          this.messages.push({role: "tool", tool_call_id: call.id, name: toolName, content: JSON.stringify({
+          this.messages.push(replayTool({role: "tool" as const, tool_call_id: call.id, name: toolName, content: JSON.stringify({
             profile: delegate.profile, status: delegate.error ? "invalid" : "not_started", error
-          })});
+          })}, "failed"));
           this.persistProgress({messages:true});
           continue;
         }
@@ -1306,21 +1490,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           ? receipt.output
           : `Error executing ${toolName}: ${receipt.error || "Unknown error"}`;
 
+        let deliveryComplete = true;
         if (toolName === "run_command" || toolName === "run_tests") {
           const combined = (receipt.output || "") + "\n" + (receipt.error || "");
           const diags = extractCompilerDiagnostics(combined);
+          const folded = foldCommandResult(finalContent);
+          deliveryComplete = deliveryComplete && folded === finalContent;
+          finalContent = folded;
           if (diags.length > 0) {
             finalContent += formatDiagnosticHints(diags);
           }
-          finalContent = foldVoluminousOutput(finalContent);
         }
 
-        this.messages.push({
+        this.messages.push(replayTool(withObservationDelivery({
           role: "tool",
           tool_call_id: call.id,
           name: toolName,
           content: receipt.success ? this.toolResultContent(call, finalContent, currentStep, maxTotalSteps) : finalContent,
-        });
+        }, deliveryComplete), receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
         this.persistProgress({ messages: true });
 
         if (this.objectiveBudgetPersistenceFailure) {
@@ -1407,7 +1594,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       capacityBlock,
       stepsUsed: stopReason === "STEP_BUDGET_EXHAUSTED" ? tracker.data.cumulativeSteps : (stepsUsed || Math.min(currentStep, maxTotalSteps)),
       providerRecoveries,
-      maxSteps: maxTotalSteps,
+      maxSteps: Number.isFinite(maxTotalSteps) ? maxTotalSteps : undefined,
       stopReason,
       stopDetail,
       ...(budget
@@ -1489,7 +1676,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       limitReached: false,
       stepsUsed: stepsUsed || Math.min(currentStep, maxTotalSteps),
       providerRecoveries,
-      maxSteps: maxTotalSteps,
+      maxSteps: Number.isFinite(maxTotalSteps) ? maxTotalSteps : undefined,
       stopReason: "UNHANDLED_ERROR" as const,
       stopDetail: unhandledMessage.slice(0, 300),
       ...(budget
@@ -1534,7 +1721,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     this.ui.turnSummary(result, this.completionSummary);
     return result;
   } finally {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
     this.activeTurn = undefined;
+    this.memoryTurnStartMarker = undefined;
+    this.memoryTurnStartIndex = undefined;
+    this.memoryBranchCache = undefined;
     this.bridge.setTurnSignal(undefined);
   }
 }
@@ -1609,7 +1800,7 @@ export function buildTurnResultImpl(this: any, input: {
     verification: evidence,
     interruption: input.interruption,
     inferenceFailure: input.inferenceFailure,
-    steps: { used: input.stepsUsed, max: input.maxSteps ?? this.config.maxSteps, limitReached: input.limitReached && input.stopReason !== "VERIFIER_NOT_CONVERGING" && input.stopReason !== "TOOL_CALL_LOOP" },
+    steps: { used: input.stepsUsed, max: input.maxSteps, limitReached: input.limitReached && input.stopReason !== "VERIFIER_NOT_CONVERGING" && input.stopReason !== "TOOL_CALL_LOOP" },
     unverifiedChangesPending: this.hasPendingModifications,
     finishedAt: new Date().toISOString(),
     ...(input.continuation ? { continuation: input.continuation } : {}),
@@ -1727,7 +1918,7 @@ export function buildTurnResultImpl(this: any, input: {
     const lost = Array.from(this.turnRemovedObservations);
     return deepFreezeTurn(assertTurnResultInvariants({
       ...base, execution: "COMPLETED", outcome: "UNVERIFIED", reason: "CONTEXT_EVIDENCE_NOT_RETAINED",
-      detail: `${lost.length} tool output(s) removed by context compaction and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
+      detail: `${lost.length} tool output(s) no longer in context and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
     }));
   };
   // A diagnostic run works on a snapshot of a failing candidate and is never integrated: its report is the result, and
@@ -1810,7 +2001,7 @@ export function buildTurnResultImpl(this: any, input: {
         execution: "COMPLETED",
         outcome: "UNVERIFIED",
         reason: "CONTEXT_EVIDENCE_NOT_RETAINED",
-        detail: `${lost.length} tool output(s) removed by context compaction and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
+        detail: `${lost.length} tool output(s) no longer in context and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
       }));
     }
     return deepFreezeTurn(assertTurnResultInvariants({

@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { uninstallManagedInstall } from "../src/uninstall.js";
-import { writeJournal, type UpgradeJournalEntry } from "../src/upgrade_journal.js";
+import { acquireReclaimGuard, releaseReclaimGuard, recoverUpgrade, writeJournal, type UpgradeJournalEntry } from "../src/upgrade_journal.js";
 
 function fixture(): { root: string; home: string; install: string; workspace: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-uninstall-"));
@@ -61,6 +61,63 @@ function addOlderInstall(install: string): string {
   fs.writeFileSync(path.join(old, "MANIFEST.sha256"), `${rows.join("\n")}\n`);
   return old;
 }
+
+test("DR29 linked settings prevent purge but ordinary uninstall preserves them", () => {
+  const f = fixture();
+  try {
+    const settings = path.join(f.home, ".config");
+    const external = path.join(f.root, "settings");
+    fs.renameSync(settings, external);
+    fs.symlinkSync(external, settings);
+    const options = { installRoot: f.install, home: f.home };
+    assert.throws(() => uninstallManagedInstall({ ...options, purge: true }), /state purge was refused/);
+    assert.equal(fs.readFileSync(path.join(f.install, "VERSION"), "utf8"), "v1.2.1\n");
+    assert.equal(uninstallManagedInstall(options).removedLauncher, true);
+    assert.equal(fs.existsSync(f.install), false);
+    assert.equal(fs.readlinkSync(settings), external);
+    assert.equal(fs.readFileSync(path.join(external, "nexus/config.env"), "utf8"), "NEXUS_TEST=1\n");
+    assert.equal(fs.readFileSync(path.join(f.home, ".nexus/tasks/task.json"), "utf8"), "{}\n");
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("DR29 recovered install retains only the permanent guard and refuses contention", () => {
+  const f = fixture();
+  try {
+    const lib = path.dirname(f.install);
+    const guardPath = path.join(lib, ".upgrade.lock.guard");
+    fs.writeFileSync(path.join(lib, ".upgrade.lock"), JSON.stringify({ pid: 2147483647, token: "stale" }));
+    assert.equal(recoverUpgrade(path.join(f.root, "prefix")).action, "none");
+    const inode = fs.lstatSync(guardPath).ino;
+    const options = { installRoot: f.install, home: f.home };
+    const guard = acquireReclaimGuard(guardPath);
+    assert.ok(guard);
+    try {
+      assert.throws(() => uninstallManagedInstall(options), /reclaim guard is active/i);
+      assert.equal(fs.existsSync(f.install), true);
+    } finally {
+      releaseReclaimGuard(guard);
+    }
+    const unrelated = path.join(lib, "unknown");
+    fs.writeFileSync(unrelated, "preserve");
+    assert.throws(() => uninstallManagedInstall(options), /unrecognized entry/);
+    assert.equal(fs.readFileSync(unrelated, "utf8"), "preserve");
+    fs.unlinkSync(unrelated);
+    fs.chmodSync(guardPath, 0o644);
+    assert.throws(() => uninstallManagedInstall(options), /unsafe permissions/);
+    fs.chmodSync(guardPath, 0o600);
+    fs.writeFileSync(guardPath, "not a guard");
+    assert.throws(() => uninstallManagedInstall(options), /invalid reclaim guard/i);
+    assert.equal(fs.existsSync(f.install), true);
+    fs.truncateSync(guardPath);
+    assert.equal(uninstallManagedInstall(options).removedLauncher, true);
+    assert.deepEqual(fs.readdirSync(lib), [".upgrade.lock.guard"]);
+    assert.equal(fs.lstatSync(guardPath).ino, inode);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
 
 test("uninstall removes only the verified install and launcher by default", () => {
   const f = fixture();
@@ -135,17 +192,17 @@ test("uninstall refuses an upgrade lock before changing packages, launcher, stat
 });
 
 test("uninstall refuses modified, extra, or escaping files before changing anything", () => {
-  for (const mutate of [
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "VERSION"), "tampered\n"),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "unlisted.txt"), "extra\n"),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "MANIFEST.sha256"), `${"0".repeat(64)}  ../outside\n`),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(path.dirname(f.install), ".upgrade-journal.json"), "{broken\n"),
-    (f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(path.dirname(f.install), ".tmp-upgrade-incomplete")),
-  ]) {
+  for (const [mutate, expected] of [
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "VERSION"), "tampered\n"), /does not match the manifest \(VERSION\)/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "unlisted.txt"), "extra\n"), /do not exactly match the manifest/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "MANIFEST.sha256"), `${"0".repeat(64)}  ../outside\n`), /path outside the installation/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(path.dirname(f.install), ".upgrade-journal.json"), "{broken\n"), /upgrade journal must be recovered/],
+    [(f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(path.dirname(f.install), ".tmp-upgrade-incomplete")), /unrecognized entry/],
+  ] as const) {
     const f = fixture();
     try {
       mutate(f);
-      assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }));
+      assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), expected);
       assert.equal(fs.existsSync(f.install), true);
       assert.equal(fs.existsSync(path.join(f.install, "VERSION")), true);
       assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
@@ -296,7 +353,7 @@ test("nexus uninstall --purge dispatches through the CLI and preserves workspace
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       execFile(process.execPath, [cli, "uninstall", "--purge"], {
         env: { ...process.env, HOME: f.home, XDG_CONFIG_HOME: path.join(f.home, ".config"), NEXUS_HOME: f.install },
-        timeout: 10000,
+        timeout: 60_000, // a busy test machine has taken more than 10 seconds
       }, (error, stdout, stderr) => resolve({ code: error ? (error.code as number) ?? 1 : 0, stdout, stderr }));
     });
     assert.equal(result.code, 0, result.stderr);

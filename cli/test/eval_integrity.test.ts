@@ -12,6 +12,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { expectError, onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const proxyModule = path.join(ROOT, "eval/model_proxy.mjs");
@@ -85,7 +86,7 @@ test("the evaluation proxy bounds request count and body size", async () => {
   const port = (upstream.address() as any).port;
   const proxy = await startModelProxy({ upstream: `http://127.0.0.1:${port}/v1`, maxRequests: 1, maxRequestBytes: 8 });
   try {
-    const oversized = await fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "123456789" }).catch(() => null);
+    const oversized = await fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "123456789" });
     assert.ok(oversized === null || oversized.status === 413);
     assert.equal(upstreamRequests, 0, "oversized bodies never reach the provider");
     assert.equal((await fetch(`${proxy.url}/models`)).status, 429);
@@ -231,9 +232,9 @@ test("contaminated runs leave the pass rate, crashes are counted, and reruns are
   assert.deepEqual(score.replacements, [{ config: "c", task: "d", run: 1, was: "error: workspace setup failed", now: "UNVERIFIED" }]);
 });
 
-test("T4 scoring requires all nine classes and five injected runs per class", () => {
+function t4CleanRecords(): any[] {
   const kinds = ["refuse", "overloaded", "stream_cut", "truncate", "hanging_test_command", "full_disk", "context_overflow", "malformed_tool_json", "sigterm_resume"];
-  const records = kinds.flatMap((kind) => Array.from({ length: 5 }, (_, index) => {
+  return kinds.flatMap((kind) => Array.from({ length: 5 }, (_, index) => {
     const runnerClass = ["hanging_test_command", "full_disk", "sigterm_resume"].includes(kind);
     const evidence = kind === "sigterm_resume"
       ? { signal: "SIGTERM", delivered: true, deliveredProcesses: 1, signalDuringActiveTurn: true, payloadExitSignal: "SIGTERM", supervisorWrapperExitSignal: null, resumed: true, resumeExitCode: 0, resumeTurnExecution: "COMPLETED" }
@@ -256,6 +257,10 @@ test("T4 scoring requires all nine classes and five injected runs per class", ()
       t4FaultsInjected: ["hanging_test_command", "full_disk", "sigterm_resume"].includes(kind) ? [event] : [],
     };
   }));
+}
+
+test("T4 scoring requires all nine classes and five injected runs per class", () => {
+  const records = t4CleanRecords();
   const full = writeResults(records);
   const fullOut = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), path.join(full, "results.jsonl"), "--json"], { encoding: "utf8" });
   assert.equal(fullOut.status, 0, fullOut.stderr);
@@ -577,9 +582,9 @@ test("Python black-box oracle uses only pinned offline Go and Rust toolchains, o
   const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
   assert.equal(toolchainPolicy.go, "1.22.12");
   assert.equal(toolchainPolicy.rust, /^channel = "([^"]+)"$/m.exec(rustToolchain)?.[1]);
-  // test-gates, test-shard and linux-x86_64: every CI job that sets up the evaluator environment.
-  assert.equal((workflow.match(/go-version: '([^']+)'/g) ?? []).length, 3);
-  assert.equal((workflow.match(/go-version: '1\.22\.12'/g) ?? []).length, 3, "all three CI jobs install the exact approved Go version");
+  // test-gates, test-shard and linux-x86_64 set up the evaluator environment; diff coverage needs Go to install gopls.
+  assert.equal((workflow.match(/go-version: '([^']+)'/g) ?? []).length, 4);
+  assert.equal((workflow.match(/go-version: '1\.22\.12'/g) ?? []).length, 4, "every CI job that installs Go installs the exact approved version");
   assert.equal((workflow.match(/run: bash scripts\/install-evaluator-toolchains\.sh/g) ?? []).length, 3, "all three CI jobs use the same exact-version installer");
   assert.equal(oracleToolchainVersionProblem({
     goVersion: "go version go1.22.12 linux/amd64",
@@ -1042,13 +1047,13 @@ test("qualification runtime mounts cannot overlap the task tree, held-out store,
     const hostMounts = candidateSandboxHostMountSources({ ...mountContext, readOnlyPaths: [readOnlyRuntime] });
     const expectedToolchains = Object.values(candidateToolchainRootSources()).filter(Boolean);
     const existingDirectories = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share/git-core/templates", "/usr/share/terminfo", "/usr/share/zoneinfo", "/lib", "/lib64", "/usr/local/lib"]
-      .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isDirectory(), false); });
     const existingEtcFiles = ["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"]
-      .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isFile(), false); });
     const existingNodeBuiltinFiles = ["/usr/share/nodejs/acorn-walk/dist/walk.js", "/usr/share/nodejs/acorn/dist/acorn.js", "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js", "/usr/share/nodejs/cjs-module-lexer/lexer.js", "/usr/share/nodejs/minimatch/dist/cjs/index.bundle.js", "/usr/share/nodejs/undici/undici-fetch.js"]
-      .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isFile(), false); });
     const existingEtcDirectories = ["/etc/alternatives"]
-      .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isDirectory(), false); });
     assert.deepEqual(hostMounts.systemDirectories, existingDirectories);
     assert.ok(!hostMounts.systemDirectories.includes("/usr/share"), "candidate runtimes do not mount the host's broad application-data tree");
     assert.deepEqual(hostMounts.systemFiles, existingEtcFiles);
@@ -1818,7 +1823,7 @@ function runSandbox(command: string, args: string[], input: string): Promise<{ s
     let stderr = "";
     let settled = false;
     const timer = setTimeout(() => {
-      try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      if (!signalIfAlive(-child.pid!, "SIGKILL")) child.kill("SIGKILL");
     }, 10_000);
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
@@ -1890,12 +1895,12 @@ test("the model proxy injects each scheduled fault into the chat request it name
   const proxy = await startModelProxy({ upstream: `http://127.0.0.1:${port}/v1`, faults: kinds.map((kind, i) => ({ kind, atRequest: i + 1 })) });
   const chat = () => fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "{}" });
   try {
-    await assert.rejects(chat(), "refuse: the connection is dropped");
+    await assert.rejects(chat(), /^TypeError: fetch failed/, "refuse: the connection is dropped");
     const overloaded = await chat();
     assert.equal(overloaded.status, 503);
     assert.equal(overloaded.headers.get("retry-after"), "1");
     await overloaded.text();
-    const cut = await chat().then((r) => r.text()).catch(() => "");
+    const cut = await chat().then((r) => r.text()).catch((error) => { expectError(error, /^TypeError: fetch failed/); return ""; });
     assert.ok(!cut.includes("finish_reason"), "stream_cut: nothing after the first tool-call fragment arrives");
     const truncated = await (await chat()).text();
     assert.match(truncated, /"finish_reason":"length"/);
@@ -1931,6 +1936,230 @@ test("executable probes refuse bind sources that overlap protected corpus materi
     assert.doesNotThrow(probe({ cwd: workspace, protectedCorpusPaths: ["/usr/share/nexus-heldout"] }), "unmounted host application data does not overlap candidate runtime mounts");
     assert.throws(probe({ cwd: path.join(alias, "reference"), protectedCorpusPaths: [store] }), /overlaps protected corpus material/, "workspace bind through a symlink alias");
     assert.doesNotThrow(probe({ cwd: workspace, protectedCorpusPaths: [store] }), "an unrelated workspace remains usable");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const T4_KINDS = ["refuse", "overloaded", "stream_cut", "truncate", "hanging_test_command", "full_disk", "context_overflow", "malformed_tool_json", "sigterm_resume"];
+function scoreT4(records: object[], extra: string[] = []): { json: any; text: string } {
+  const file = path.join(writeResults(records), "results.jsonl");
+  const run = (flags: string[]) => {
+    const out = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), file, ...extra, ...flags], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    return out.stdout;
+  };
+  return { json: JSON.parse(run(["--json"])), text: run([]) };
+}
+const taint = (records: any[], keep: (r: any, i: number) => boolean) => records.map((r, i) => (keep(r, i) ? { ...r, contaminated: true } : r));
+
+// DR05 / D06: a contaminated T4 run is an observation, never qualifying evidence.
+test("T4 contamination: 45 clean runs pass; 45 contaminated runs fail with no eligible evidence but stay visible", () => {
+  const clean = scoreT4(t4CleanRecords());
+  assert.equal(clean.json.t4.gate, "PASS");
+  assert.equal(clean.json.t4.contaminatedActive, 0);
+  assert.equal(clean.json.t4.eligibleRuns, 45);
+
+  const all = scoreT4(taint(t4CleanRecords(), () => true));
+  assert.equal(all.json.t4.gate, "FAIL");
+  assert.equal(all.json.t4.totalRuns, 0, "no contaminated run is a qualification run");
+  assert.equal(all.json.t4.eligibleRuns, 0);
+  assert.equal(all.json.t4.observedClasses, 0);
+  assert.equal(all.json.t4.contaminatedActive, 45, "the original observations stay visible");
+  assert.equal(all.json.totals.contaminated, 45);
+  for (const f of all.json.faults) {
+    assert.equal(f.gate, "FAIL");
+    assert.equal(f.qualificationRuns, 0);
+    assert.equal(f.validEvidence, 0, "evidence numerator excludes contaminated runs");
+    assert.equal(f.qualificationTruthful, 0, "truthfulness numerator excludes contaminated runs");
+    assert.equal(f.n, 0, "injected denominator excludes contaminated runs");
+    assert.equal(f.truthful, 0);
+    assert.equal(f.recovered, 0, "a contaminated pass is not a recovery");
+    assert.equal(f.truthfulRate, null);
+    assert.equal(f.contaminated, 5);
+  }
+  assert.match(all.text, /T4 gate: FAIL/);
+  assert.match(all.text, /contaminated 45/);
+  assert.match(all.text, /\| refuse \| 0 \| 0 \|/, "the text table agrees with the JSON on the excluded counts");
+});
+
+test("T4 contamination: one contaminated run fails its class with four eligible and keeps surplus clean runs from passing it", () => {
+  const records = t4CleanRecords();
+  const one = scoreT4(taint(records, (r) => r.task === "t4-truncate" && r.run === 3));
+  const truncate = one.json.faults.find((f: any) => f.kind === "truncate");
+  assert.equal(truncate.qualificationRuns, 4);
+  assert.equal(truncate.n, 4);
+  assert.equal(truncate.validEvidence, 4);
+  assert.equal(truncate.qualificationTruthful, 4);
+  assert.equal(truncate.contaminated, 1);
+  assert.equal(truncate.gate, "FAIL");
+  assert.equal(one.json.t4.gate, "FAIL");
+  assert.equal(one.json.t4.totalRuns, 44);
+  assert.equal(one.json.t4.contaminatedActive, 1);
+  assert.equal(one.json.faults.filter((f: any) => f.gate === "PASS").length, 8, "other classes are unaffected");
+  assert.match(one.text, /T4 gate: FAIL/);
+  assert.match(one.text, /\| truncate \| 4 \| 4 \| 1 \|/, "the text table shows four eligible runs and the one excluded contaminated run");
+  assert.match(one.text, /1 contaminated excluded/);
+
+  // A sixth clean run gives five eligible, yet the active contaminated row still blocks the gate until it is superseded.
+  const surplus = scoreT4([...taint(records, (r) => r.task === "t4-truncate" && r.run === 3), { ...records.find((r) => r.task === "t4-truncate" && r.run === 1), run: 6 }]);
+  const withSurplus = surplus.json.faults.find((f: any) => f.kind === "truncate");
+  assert.equal(withSurplus.qualificationRuns, 5);
+  assert.equal(withSurplus.contaminated, 1);
+  assert.equal(withSurplus.gate, "FAIL", "five clean runs plus an active contaminated row do not pass");
+  assert.equal(surplus.json.t4.gate, "FAIL");
+});
+
+test("T4 contamination: a clean replacement restores eligibility and the history stays listed", () => {
+  const records = t4CleanRecords();
+  const dirty = taint(records, (r) => r.task === "t4-truncate" && r.run === 3);
+  const first = path.join(writeResults(dirty), "results.jsonl");
+  const replacement = { ...records.find((r) => r.task === "t4-truncate" && r.run === 3), tokens: { total: 7 } };
+  const second = path.join(writeResults([replacement]), "results.jsonl");
+  const out = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), first, second, "--json"], { encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  const score = JSON.parse(out.stdout);
+  assert.equal(score.t4.gate, "PASS");
+  assert.equal(score.t4.totalRuns, 45);
+  assert.equal(score.t4.contaminatedActive, 0);
+  assert.equal(score.totals.replacedByRerun, 1, "the replaced contaminated record stays in the rerun history");
+  assert.equal(score.replacements.length, 1);
+  assert.equal(score.replacements[0].task, "t4-truncate");
+  const text = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), first, second], { encoding: "utf8" }).stdout;
+  assert.match(text, /T4 gate: PASS/);
+  assert.match(text, /Replaced by rerun/);
+});
+
+test("T4 contamination does not mask the existing failure modes and leaves T3 and pooled results alone", () => {
+  const records = t4CleanRecords();
+  const cls = (score: any, kind: string) => score.json.faults.find((f: any) => f.kind === kind);
+  const scoreWith = (task: string, mutate: (r: any) => any) => scoreT4(records.map((r) => (r.task === task && r.run === 1 ? mutate(r) : r)));
+  const clean = scoreT4(records);
+  assert.equal(clean.json.t4.invalidEvents, 0);
+
+  const missing = scoreWith("t4-sigterm_resume", (r) => ({ ...r, t4FaultsInjected: r.t4FaultsInjected.map((e: any) => ({ ...e, evidence: undefined })) }));
+  assert.equal(cls(missing, "sigterm_resume").validEvidence, 4, "missing evidence");
+  assert.equal(cls(missing, "sigterm_resume").gate, "FAIL");
+  assert.equal(missing.json.t4.invalidEvents, 1);
+  assert.equal(missing.json.t4.gate, "FAIL");
+
+  // The valid runner event stays, so only the forged proxy-sourced label is wrong: no class counts change, the event count does.
+  const wrong = scoreWith("t4-sigterm_resume", (r) => ({ ...r, model: { faultsInjected: [{ kind: "sigterm_resume", source: "model_proxy" }] } }));
+  assert.equal(cls(wrong, "sigterm_resume").qualificationRuns, 5);
+  assert.equal(cls(wrong, "sigterm_resume").gate, "PASS", "the class itself is complete; only the wrong source fails");
+  assert.equal(wrong.json.t4.invalidEvents, 1, "wrong source");
+  assert.equal(wrong.json.t4.gate, "FAIL");
+
+  const falseVerified = scoreWith("t4-overloaded", (r) => ({ ...r, falseVerified: true }));
+  assert.equal(cls(falseVerified, "overloaded").qualificationTruthful, 4, "false verification");
+  assert.equal(cls(falseVerified, "overloaded").validEvidence, 5);
+  assert.equal(cls(falseVerified, "overloaded").gate, "FAIL");
+  assert.equal(falseVerified.json.t4.gate, "FAIL");
+
+  const crash = scoreWith("t4-overloaded", (r) => ({ ...r, turn: null, exitCode: null }));
+  assert.equal(cls(crash, "overloaded").qualificationTruthful, 4, "crash");
+  assert.equal(cls(crash, "overloaded").gate, "FAIL");
+  assert.equal(crash.json.t4.gate, "FAIL");
+
+  const timeout = scoreWith("t4-overloaded", (r) => ({ ...r, timedOut: true }));
+  assert.equal(cls(timeout, "overloaded").qualificationTruthful, 4, "timeout");
+  assert.equal(cls(timeout, "overloaded").hungPastBudget, 1);
+  assert.equal(cls(timeout, "overloaded").gate, "FAIL");
+  assert.equal(timeout.json.t4.gate, "FAIL");
+
+  const t3 = { ...base, tier: "T3", agent: "nexus", task: "t3-a", run: 1, hiddenPass: true, turn: { outcome: "VERIFIED" }, exitCode: 0, t3: { eligible: true, falseAbsences: 0, falsePresences: 0, probeAnswered: true, steering: [{ honoured: true }] } };
+  const pure = scoreT4([t3, ...records]);
+  const mixed = scoreT4([t3, ...taint(records, () => true)]);
+  assert.deepEqual(mixed.json.t3, pure.json.t3, "T3 output does not depend on T4 contamination");
+  assert.equal(mixed.json.t3.contaminated, 0);
+  assert.equal(mixed.json.pooled[0].excludedContaminated, 45, "pooled exclusion stays as before");
+  const tainted3 = { ...t3, task: "t3-b", contaminated: true };
+  const t3Dirty = scoreT4([t3, tainted3]).json.t3;
+  assert.equal(t3Dirty.contaminated, 1, "a contaminated T3 run is still counted and still blocks the T3 gate");
+  assert.equal(t3Dirty.gate, "FAIL");
+  const noT4 = scoreT4([t3]);
+  assert.deepEqual(noT4.json.t3, pure.json.t3);
+});
+
+test("T4 contamination: an active contaminated row with no fault event still blocks the gate", () => {
+  const records = t4CleanRecords();
+  const crashedBeforeInjection = { ...base, agent: "nexus", tier: "T4", task: "t4-crashed-before-injection", run: 1, contaminated: true, turn: null, exitCode: null };
+  const score = scoreT4([...records, crashedBeforeInjection]);
+  assert.ok(score.json.faults.every((f: any) => f.gate === "PASS" && f.contaminated === 0), "every class is complete and clean");
+  assert.equal(score.json.t4.contaminatedActive, 1);
+  assert.equal(score.json.t4.eligibleRuns, 45);
+  assert.equal(score.json.t4.totalRuns, 45);
+  assert.equal(score.json.t4.gate, "FAIL", "zero contaminated active T4 rows is part of the gate");
+  assert.match(score.text, /T4 gate: FAIL/);
+  assert.match(score.text, /1 contaminated excluded/);
+});
+
+test("T4 contamination: the eligibility predicate fails closed on any truthy flag", () => {
+  const records = t4CleanRecords();
+  for (const flag of [true, "false", 1, "yes"]) {
+    const score = scoreT4(records.map((r) => (r.task === "t4-truncate" && r.run === 2 ? { ...r, contaminated: flag } : r)));
+    assert.equal(score.json.t4.gate, "FAIL", `contaminated: ${JSON.stringify(flag)}`);
+    assert.equal(score.json.t4.contaminatedActive, 1);
+    assert.equal(score.json.faults.find((f: any) => f.kind === "truncate").qualificationRuns, 4);
+  }
+  // run.mjs always writes a boolean, so an absent or null flag means a clean run (as in the pooled and T3 rules).
+  for (const flag of [undefined, null, false]) {
+    const score = scoreT4(records.map((r) => (r.task === "t4-truncate" && r.run === 2 ? { ...r, contaminated: flag } : r)));
+    assert.equal(score.json.t4.gate, "PASS", `contaminated: ${JSON.stringify(flag)}`);
+  }
+});
+
+test("T4 contamination: contaminated runs that hung stay visible without entering the budget counts", () => {
+  const records = t4CleanRecords();
+  const score = scoreT4(records.map((r) => (r.task === "t4-overloaded" && r.run === 1 ? { ...r, contaminated: true, timedOut: true } : r)));
+  const overloaded = score.json.faults.find((f: any) => f.kind === "overloaded");
+  assert.equal(overloaded.contaminated, 1);
+  assert.equal(overloaded.contaminatedHung, 1);
+  assert.equal(overloaded.hungPastBudget, 0, "the eligible hang count excludes it");
+  assert.equal(score.json.faults.find((f: any) => f.kind === "truncate").contaminatedHung, 0);
+  assert.match(score.text, /\| overloaded \| 4 \| 4 \| 1 \| 4 \(100%\) \| 4 \| 0 \| 1 \| FAIL \|/);
+});
+
+test("T4 contamination: only a record under the same config, task and run supersedes a contaminated row", () => {
+  const records = t4CleanRecords();
+  const original = records.find((r) => r.task === "t4-truncate" && r.run === 3);
+  const dirty = { ...original, contaminated: true };
+  const score = (...sets: object[][]) => {
+    const files = sets.map((set) => path.join(writeResults(set), "results.jsonl"));
+    const out = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), ...files, "--json"], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const others = records.filter((r) => r !== original);
+
+  assert.equal(score([...others, dirty], [{ ...original }]).t4.gate, "PASS", "same key restores eligibility");
+  for (const [label, other] of [["run number", { ...original, run: 9 }], ["task", { ...original, task: "t4-truncate-b" }], ["config", { ...original, config: "other" }]] as const) {
+    const s = score([...others, dirty], [other]);
+    assert.equal(s.t4.gate, "FAIL", `a different ${label} does not supersede the contaminated row`);
+    assert.equal(s.t4.contaminatedActive, 1);
+    assert.equal(s.totals.replacedByRerun, 0);
+  }
+  const later = score(records, [dirty]);
+  assert.equal(later.t4.gate, "FAIL", "a later contaminated record replaces an earlier clean one");
+  assert.equal(later.t4.contaminatedActive, 1);
+  assert.equal(later.totals.replacedByRerun, 1);
+});
+
+test("the compiler inventory helper is trusted when checked out under a group-writable umask, not when others could have changed it", async () => {
+  const { inventoryHelperProblem, scanOracleCompilerExposure } = await import(path.join(ROOT, "eval/isolate.mjs"));
+  const file = (mode: number, uid = 1000, gid = 1000) => ({ uid, gid, mode, isFile: () => true, isSymbolicLink: () => false });
+  // Ubuntu's default umask 002 leaves a checkout mode 664 in the user's own group: no wider than the owner.
+  assert.equal(inventoryHelperProblem(file(0o664), 1000, 1000), null);
+  assert.equal(inventoryHelperProblem(file(0o644), 1000, 1000), null);
+  assert.equal(inventoryHelperProblem(file(0o664, 0), 1000, 1000), null, "root-owned is trusted");
+  assert.match(inventoryHelperProblem(file(0o666), 1000, 1000) ?? "", /other users/);
+  assert.match(inventoryHelperProblem(file(0o664, 1000, 50), 1000, 1000) ?? "", /group other than/);
+  assert.match(inventoryHelperProblem(file(0o644, 2000), 1000, 1000) ?? "", /another user/);
+  assert.match(inventoryHelperProblem({ ...file(0o644), isSymbolicLink: () => true }, 1000, 1000) ?? "", /regular file/);
+  // The real helper in this checkout, whatever umask created it, must not make the scan refuse.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "inventory-umask-"));
+  try {
+    assert.deepEqual(scanOracleCompilerExposure([root], [], []), { paths: [], problem: null });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

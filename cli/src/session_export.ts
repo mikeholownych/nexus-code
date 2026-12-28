@@ -5,8 +5,10 @@
  * replaced by summaries (the replaced originals are included from the session's archive when it exists).
  */
 import type { SessionData, SessionManager } from "./session.js";
+import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
+import { redactForPersistence } from "./core/persistence_protection.js";
 import { buildSessionContextInventory, isContextInventorySnapshot, isInferenceContextManifest, markPersistedContextFreshnessUnknown, mergeContextInventorySnapshots, type ContextInventorySnapshot } from "./core/context_inventory.js";
-import { safeOperatorText } from "./protocol.js";
+import { capText, safeOperatorText, toolSubject } from "./protocol.js";
 import type { ChatMessage } from "./types.js";
 import { gatingRequirements, requirementDone } from "./core/objective.js";
 import { describeChain, verifyChain } from "./core/hash_chain.js";
@@ -21,6 +23,10 @@ export interface HistoryCompleteness {
   archivedMessages: number;
   archivedIncluded: number;
   unreadableArchiveLines: number;
+  /** Archive lines of compactions the session record never committed: left out of the export, not lost. */
+  excludedArchiveLines: number;
+  /** Compactions the record committed that have no line in the archive. */
+  missingCompactions: string[];
   summaryMessagesInContext: number;
   note: string;
 }
@@ -29,17 +35,34 @@ function contentText(message: ChatMessage): string {
   return typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
 }
 
-export function historyCompleteness(session: SessionData, archived: { messages: ChatMessage[]; unreadableLines: number }): HistoryCompleteness {
+export interface ArchiveReadSummary {
+  messages: ChatMessage[];
+  unreadableLines: number;
+  uncommittedLines?: number;
+  missingCompactions?: string[];
+}
+
+/** A compaction id as shown in prose: control characters removed and the length capped. */
+function noteId(id: string): string {
+  const clean = id.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  return clean.length > 40 ? `${clean.slice(0, 40)}…` : clean;
+}
+
+export function historyCompleteness(session: SessionData, archived: ArchiveReadSummary): HistoryCompleteness {
   const summaries = session.messages.filter((m, i) => i > 0 && m.role === "system" && contentText(m).startsWith(SUMMARY_PREFIX)).length;
   const recorded = session.history;
   const compactions = recorded?.compactions ?? (summaries > 0 ? summaries : 0);
   const compacted = compactions > 0 || summaries > 0;
-  const complete: HistoryCompleteness["complete"] = recorded ? !compacted : compacted ? false : "unknown";
+  const excluded = archived.uncommittedLines ?? 0;
+  const missing = archived.missingCompactions ?? [];
+  // Damage the reader cannot attribute to a group means the archive cannot be shown to hold everything, whatever the record counts.
+  const damaged = archived.unreadableLines > 0;
+  const complete: HistoryCompleteness["complete"] = damaged ? false : recorded ? !compacted : compacted ? false : "unknown";
   const archivedMessages = recorded?.archivedMessages ?? 0;
   let note: string;
   if (!compacted) {
     note = recorded ? "The conversation below is the full history of this session." : "This session predates history tracking; no compaction summary is present in its context.";
-  } else if (archived.messages.length > 0 && archived.messages.length >= archivedMessages && archived.unreadableLines === 0) {
+  } else if (archived.messages.length > 0 && archived.messages.length >= archivedMessages && archived.unreadableLines === 0 && missing.length === 0) {
     note = `Context compaction replaced earlier messages with summaries ${compactions} time(s); the ${archived.messages.length} replaced originals are included under archivedHistory, so together they are the full history.`;
   } else {
     note =
@@ -47,12 +70,19 @@ export function historyCompleteness(session: SessionData, archived: { messages: 
       `${archived.messages.length} of ${archivedMessages || "an unknown number of"} replaced originals are available in the archive` +
       `${archived.unreadableLines ? ` (${archived.unreadableLines} unreadable line(s))` : ""}; the rest exist only as the summaries in the context below. This export is NOT the full history.`;
   }
+  if (!compacted && damaged) {
+    note += ` The session archive has ${archived.unreadableLines} unreadable line(s), so this export cannot show that the history is complete.`;
+  }
+  if (missing.length) note += ` ${missing.length} committed compaction(s) have no archived lines: ${missing.slice(0, 5).map(noteId).join(", ")}${missing.length > 5 ? ", ..." : ""}.`;
+  if (excluded) note += ` ${excluded} archived line(s) of compactions no record committed were left out.`;
   return {
     complete,
     compactions,
     archivedMessages,
     archivedIncluded: archived.messages.length,
     unreadableArchiveLines: archived.unreadableLines,
+    excludedArchiveLines: excluded,
+    missingCompactions: missing,
     summaryMessagesInContext: summaries,
     note,
   };
@@ -70,9 +100,19 @@ export function evidenceProvenance(objective: SessionData["objective"] | null | 
 
 export function buildSessionExport(manager: SessionManager, session: SessionData, exportedAt = new Date()): SessionExport {
   const capturedAt = exportedAt.toISOString();
-  let archived: { messages: ChatMessage[]; unreadableLines: number } = { messages: [], unreadableLines: 0 };
+  let archived: ArchiveReadSummary = { messages: [], unreadableLines: 0 };
+  // Select by the committed identities the record names; a record that names none (legacy) reads the whole archive.
+  const recordedIds = (session.history as { committedCompactions?: unknown } | undefined)?.committedCompactions;
+  // The same reading as the agent's: a list names the committed compactions by its string ids; a non-list is a legacy record.
+  const committed = Array.isArray(recordedIds) ? new Set<string>(recordedIds.filter((id): id is string => typeof id === "string")) : undefined;
   try {
-    archived = manager.readArchivedHistory(session.id);
+    archived = manager.readArchivedHistory(session.id, committed);
+  } catch {}
+  let deniedApprovals: DeniedApprovalRecord[] = [];
+  try {
+    if (typeof manager?.readDeniedApprovals === "function") {
+      deniedApprovals = manager.readDeniedApprovals(session.id);
+    }
   } catch {}
   const history = historyCompleteness(session, archived);
   const reconstructedInventory = buildSessionContextInventory(session, archived, capturedAt, false);
@@ -103,6 +143,7 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
       history,
       ...(knowledgeSuggestions?.length ? { knowledgeSuggestions } : {}),
       ...(knowledgeSuggestionsUnavailable ? { knowledgeSuggestionsStatus: "unavailable" } : {}),
+      ...(deniedApprovals.length ? { deniedApprovals } : {}),
       taskState: {
         status: session.status,
         outcome: lastTurn ? { execution: lastTurn.execution, outcome: lastTurn.outcome, reason: lastTurn.reason ?? null, detail: lastTurn.detail ?? null } : null,
@@ -124,7 +165,26 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
     },
     archivedHistory: archived.messages,
   };
-  return { json, markdown: markdownExport(exportSession, history, archived.messages, contextInventory, knowledgeSuggestions, knowledgeSuggestionsUnavailable) };
+  return { json, markdown: markdownExport(exportSession, history, archived.messages, contextInventory, knowledgeSuggestions, knowledgeSuggestionsUnavailable, deniedApprovals) };
+}
+
+function summarizeToolCallArguments(toolName: string, rawArguments: string | undefined): string {
+  if (!rawArguments || !rawArguments.trim()) return "";
+  try {
+    const parsed = JSON.parse(rawArguments) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return capText(safeOperatorText(String(redactForPersistence(rawArguments))), 200);
+    }
+    const redacted = redactForPersistence(parsed) as Record<string, unknown>;
+    const subject = toolSubject(redacted, toolName);
+    const keys = Object.keys(redacted).filter((k) => !["content", "new_content", "old_content", "patch"].includes(k));
+    const compact: Record<string, unknown> = {};
+    for (const k of keys.slice(0, 6)) compact[k] = redacted[k];
+    const encoded = Object.keys(compact).length ? JSON.stringify(compact) : subject;
+    return capText(safeOperatorText(encoded || subject), 240);
+  } catch {
+    return capText(safeOperatorText(String(redactForPersistence(rawArguments))), 200);
+  }
 }
 
 /**
@@ -147,6 +207,7 @@ function markdownExport(
   contextInventory?: ContextInventorySnapshot,
   knowledgeSuggestions?: ReturnType<typeof knowledgeSuggestionAudit>,
   knowledgeSuggestionsUnavailable = false,
+  deniedApprovals: DeniedApprovalRecord[] = [],
 ): string {
   const out: string[] = [
     "# Nexus Code Session Export",
@@ -235,6 +296,26 @@ function markdownExport(
     }
     out.push("");
   }
+  const deniedByCallId = new Map<string, DeniedApprovalRecord>();
+  for (const record of deniedApprovals) {
+    deniedByCallId.set(record.callId, record);
+  }
+  if (deniedApprovals.length) {
+    out.push("## Denied approval proposals", "");
+    for (const record of deniedApprovals) {
+      const actorLabel = record.actor === "subagent" && record.subagentProfile
+        ? `subagent:${record.subagentProfile}`
+        : record.actor;
+      const hashNote = record.beforeSha256 ? `; beforeSha256=\`${record.beforeSha256.slice(0, 16)}…\`` : "";
+      const truncNote = record.truncated ? " _(truncated to 64 KiB record bound)_" : "";
+      out.push(`- \`${record.approvalId}\` ${record.decidedAt} [${actorLabel}] \`${record.tool}\` \`${safeOperatorText(record.targetPath)}\` (call \`${record.callId}\`${hashNote})${truncNote}`);
+      if (record.proposedDiffPreview !== undefined && record.proposedDiffPreview.length > 0) {
+        const fence = record.proposedDiffPreview.includes("```") ? "````" : "```";
+        out.push("", `${fence}diff`, record.proposedDiffPreview, fence, "");
+      }
+    }
+    out.push("");
+  }
   out.push("---", "");
   const render = (m: ChatMessage, archivedMessage: boolean) => {
     if (m.role === "system") {
@@ -244,9 +325,30 @@ function markdownExport(
       return;
     }
     const who = m.role === "user" ? "User" : m.role === "assistant" ? "Nexus" : `Tool (${m.name})`;
-    const calls = m.tool_calls?.length ? `\n\n_tool calls: ${m.tool_calls.map((c) => `${c.function.name} [${c.id}]`).join(", ")}_` : "";
+    let calls = "";
+    const deniedBlocks: string[] = [];
+    if (m.tool_calls?.length) {
+      const items = m.tool_calls.map((c) => {
+        const summary = summarizeToolCallArguments(c.function.name, c.function.arguments);
+        const denied = deniedByCallId.get(c.id);
+        if (denied?.proposedDiffPreview) {
+          const fence = denied.proposedDiffPreview.includes("```") ? "````" : "```";
+          deniedBlocks.push(
+            `**Denied proposal (\`${denied.approvalId}\` · \`${c.function.name}\` \`${safeOperatorText(denied.targetPath)}\`):**`,
+            "",
+            `${fence}diff`,
+            denied.proposedDiffPreview,
+            fence,
+          );
+        }
+        const badge = denied ? ` [DENIED · ${denied.approvalId}]` : "";
+        return `${c.function.name} [${c.id}]${badge}${summary ? ` \`${summary.replace(/`/g, "'")}\`` : ""}`;
+      });
+      calls = `\n\n_tool calls: ${items.join(", ")}_`;
+    }
     const ref = m.role === "tool" && m.tool_call_id ? ` [${m.tool_call_id}]` : "";
-    out.push(`### ${archivedMessage ? "(archived) " : ""}${who}${ref}`, "", `${contentText(m)}${calls}`, "", "---", "");
+    const extraDiff = deniedBlocks.length ? `\n\n${deniedBlocks.join("\n")}` : "";
+    out.push(`### ${archivedMessage ? "(archived) " : ""}${who}${ref}`, "", `${contentText(m)}${calls}${extraDiff}`, "", "---", "");
   };
   if (archived.length) {
     out.push("## Archived history (replaced in context by summaries)", "");

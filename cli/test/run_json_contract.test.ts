@@ -1,5 +1,5 @@
 /**
- * PF-2: the machine contract of `nexus run`: the versioned JSON document `--json` prints (docs/protocol/run-result-v1.schema.json,
+ * PF-2: the machine contract of `nexus run`: the versioned JSON document `--json` prints (docs/protocol/run-result-v2.schema.json,
  * generated from src/run_contract.ts), the exit-code table (the same in code and in docs/USER_MANUAL.md), and the task
  * read from `--input-json` or stdin. The consumer tests spawn the real CLI against a scripted gateway.
  */
@@ -23,6 +23,7 @@ import { generateRunResultSchema, runResultLedgerProblem, runResultSchemaFile, R
 import { validate, type Schema } from "./helpers/json_schema.js";
 import { startGateway, makeRepo, makeHome, type Reply } from "./helpers/fixtures.js";
 import { mute } from "./helpers/capacity_fixture.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANUAL = path.resolve(CLI_DIR, "..", "docs", "USER_MANUAL.md");
@@ -67,7 +68,7 @@ test("the document built from a real runTask validates, has schema_version first
     assert.equal("cloudUsage" in runJsonResult(result, { ...totals, requests: 0 }), false);
 
     // The schema rejects what a consumer must be able to rely on.
-    assert.ok(errorsOf({ ...parsed, schema_version: 2 }).length > 0);
+    assert.ok(errorsOf({ ...parsed, schema_version: 3 }).length > 0);
     const { schema_version: _dropped, ...unversioned } = parsed;
     assert.ok(errorsOf(unversioned).some((error) => /missing required schema_version/.test(error)));
     assert.ok(errorsOf({ ...parsed, exitCode: "0" }, "RunJsonResult").some((error) => /\$\.exitCode: expected number/.test(error)));
@@ -175,7 +176,7 @@ function runCli(home: string, args: string[], stdin?: string): Promise<CliRun> {
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
     if (stdin !== undefined) {
-      child.stdin!.on("error", () => {}); // the child may exit (a usage error) before taking all of it
+      child.stdin!.on("error", (error) => expectCode(error, "EPIPE")); // the child may exit (a usage error) before taking all of it
       child.stdin!.end(stdin);
     }
   });

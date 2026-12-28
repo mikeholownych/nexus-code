@@ -16,7 +16,6 @@
  *     verification-file protection; triggers run unattended (see unattended.ts)
  */
 
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -28,13 +27,17 @@ import {
   triggerTrustStatus,
   type TriggerTrustStore,
   canonicalizeTriggerSpec,
+  describeTriggerBounds,
 } from "./trigger_spec.js";
+import { withStoreLock } from "./content_trust.js";
 import { writePrivateFile } from "./durable_file.js";
 import { decodeStrictUtf8, parseStrictJson, readHardenedFile } from "./strict_json.js";
 import { envTrustRequested, isWorkspaceListed } from "../workspace_trust.js";
 
 export const TRIGGER_TRUST_VERSION = 1;
 const STORE_LIMIT = 256 * 1024;
+/** What a lock error calls the store. */
+const LOCKED_STORE = "the trigger approval store";
 
 export interface TriggerTrustStoreDoc {
   version: 1;
@@ -61,7 +64,6 @@ export function readTriggerTrustStore(storePath = triggerTrustStorePath()): {
   problem?: string;
 } {
   try {
-    if (!fs.existsSync(storePath)) return { entries: [] };
     const file = readHardenedFile(storePath, { maxBytes: STORE_LIMIT, forbiddenMode: 0o077 });
     if (!file) return { entries: [] };
     const parsed = parseStrictJson(decodeStrictUtf8(file.bytes));
@@ -87,14 +89,27 @@ export function triggerTrustEntry(
   return entries.find((entry) => sameTriggerId(entry, id));
 }
 
+// A failed read grants no authority for execution. Mutations must also
+// preserve the original file so a transient failure cannot erase approvals.
+// Called under the store's lock: of several processes, none undoes another's change.
+function entriesForUpdate(storePath: string): TriggerTrustEntry[] {
+  const { entries, problem } = readTriggerTrustStore(storePath);
+  if (problem !== undefined) throw new Error("Cannot update trigger trust store: " + problem);
+  return entries;
+}
+
 /**
  * How `currentSha256` (undefined: there is no spec file now) stands against the approval recorded for `id` in `scope`.
  * Delegates to trigger_spec.ts's `triggerTrustStatus`.
  */
 
+
 function write(storePath: string, entries: TriggerTrustEntry[]): void {
   const store: TriggerTrustStoreDoc = { version: TRIGGER_TRUST_VERSION, entries };
-  writePrivateFile(storePath, `${JSON.stringify(store, null, 2)}\n`, { durable: true });
+  const encoded = JSON.stringify(store, null, 2) + "\n";
+  if (Buffer.byteLength(encoded, "utf8") > STORE_LIMIT)
+    throw new Error(`Trigger trust store update exceeds the ${STORE_LIMIT / 1024} KiB size limit`);
+  writePrivateFile(storePath, encoded, { durable: true });
 }
 
 /**
@@ -111,8 +126,10 @@ export function approveTrigger(
   if (!triggerTrustEntryOf(entry))
     throw new Error("approveTrigger: the entry is not a valid approval (sha256 must be 64 lowercase hexadecimal digits)");
   const storePath = options.storePath ?? triggerTrustStorePath();
-  const kept = readTriggerTrustStore(storePath).entries.filter((other) => !sameTriggerId(other, entry));
-  write(storePath, [...kept, entry]);
+  withStoreLock(storePath, () => {
+    const kept = entriesForUpdate(storePath).filter((other) => !sameTriggerId(other, entry));
+    write(storePath, [...kept, entry]);
+  }, LOCKED_STORE);
 }
 
 /** Removes the approval of `id` in `scope`. Returns whether there was one. */
@@ -120,11 +137,13 @@ export function revokeTrigger(
   id: TriggerTrustId,
   storePath = triggerTrustStorePath(),
 ): boolean {
-  const { entries } = readTriggerTrustStore(storePath);
-  const kept = entries.filter((other) => !sameTriggerId(other, id));
-  if (kept.length === entries.length) return false;
-  write(storePath, kept);
-  return true;
+  return withStoreLock(storePath, () => {
+    const entries = entriesForUpdate(storePath);
+    const kept = entries.filter((other) => !sameTriggerId(other, id));
+    if (kept.length === entries.length) return false;
+    write(storePath, kept);
+    return true;
+  }, LOCKED_STORE);
 }
 
 /** Builds a trust entry for a spec: the SHA-256 of its canonical bytes plus a one-line summary. */
@@ -139,7 +158,7 @@ export function entryForSpec(
     key: spec.id,
     sha256: triggerSpecSha256(Buffer.from(canonicalizeTriggerSpec(spec), "utf8")),
     approvedAt,
-    summary: `${spec.event.kind} trigger ${spec.id} (${spec.action.policy}, ${spec.bounds.maxToolInvocations} tool invocations max)`,
+    summary: `${spec.event.kind} trigger ${spec.id} (${spec.action.policy}, ${describeTriggerBounds(spec.bounds)})`,
   };
 }
 
@@ -171,10 +190,11 @@ export function decideTriggerTrust(
   workspace: string,
   spec: TriggerSpec | undefined,
   currentSha256: string | undefined,
+  requestedId = spec?.id ?? "",
 ): TriggerTrustDecision {
   const workspaceTrusted = workspaceMayHaveTriggers(workspace);
-  const id: TriggerTrustId = { scope: workspace, key: spec ? spec.id : "" };
-  const status = spec ? triggerTrustStatus(entries, id.key, id.scope, currentSha256) : "ABSENT";
+  const id: TriggerTrustId = { scope: workspace, key: requestedId };
+  const status = triggerTrustStatus(entries, id.key, id.scope, currentSha256);
   const entry = triggerTrustEntry(entries, id);
 
   let reason: string;

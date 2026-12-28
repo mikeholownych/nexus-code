@@ -54,9 +54,6 @@ export const TRIGGER_RATE_CEILING = { maxPerMinute: 1000, maxPerHour: 10000, max
 export const TRIGGER_DEFAULT_MAX_PER_MINUTE = 5;
 export const TRIGGER_DEFAULT_MAX_PER_HOUR = 60;
 export const TRIGGER_DEFAULT_MAX_PER_DAY = 500;
-export const TRIGGER_DEFAULT_MAX_TOOL_INVOCATIONS = 200;
-export const TRIGGER_DEFAULT_MAX_ROUNDS = 5;
-export const TRIGGER_DEFAULT_MAX_TURN_MINUTES = 30;
 
 /** A validated trigger spec: what an event is, what runs when it fires, and how tightly it is bounded. */
 export interface TriggerSpec {
@@ -108,11 +105,11 @@ export interface TriggerRate {
 /** How far one firing of a trigger may go. Mirrored by the unattended budget defaults where sensible. */
 export interface TriggerBounds {
   /** Max tool invocations in one trigger run. */
-  maxToolInvocations: number;
+  maxToolInvocations?: number;
   /** Max sub-operation rounds. */
-  maxRounds: number;
+  maxRounds?: number;
   /** Max minutes of one invocation. */
-  maxTurnMinutes: number;
+  maxTurnMinutes?: number;
 }
 
 /** The document stored in the trigger trust store (see trigger_trust.ts). */
@@ -165,6 +162,12 @@ export function triggerSpecSha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** One-line bounds for an approval prompt or listing: an unset bound is stated as unlimited, never left blank. */
+export function describeTriggerBounds(bounds: TriggerSpec["bounds"]): string {
+  const each = (value: number | undefined): string => (value === undefined ? "unlimited" : String(value));
+  return `${each(bounds.maxToolInvocations)} tools / ${each(bounds.maxRounds)} rounds / ${each(bounds.maxTurnMinutes)} min`;
+}
+
 /** The canonical, stable serialization of a spec for hashing: sorted keys, no whitespace. */
 export function canonicalizeTriggerSpec(spec: TriggerSpec): string {
   const ordered: Record<string, unknown> = {
@@ -201,11 +204,7 @@ export function canonicalizeTriggerSpec(spec: TriggerSpec): string {
 
 /** Defaults a partially-filled spec (only the bounds/rate a firer may relax downward, never upward). */
 export function defaultTriggerBounds(): TriggerBounds {
-  return {
-    maxToolInvocations: TRIGGER_DEFAULT_MAX_TOOL_INVOCATIONS,
-    maxRounds: TRIGGER_DEFAULT_MAX_ROUNDS,
-    maxTurnMinutes: TRIGGER_DEFAULT_MAX_TURN_MINUTES,
-  };
+  return {};
 }
 
 export function defaultTriggerRate(): TriggerRate {
@@ -318,9 +317,9 @@ export function parseTriggerSpec(text: string, options?: { allowWorktreeWrite?: 
 
   const bounds = parsed.bounds;
   if (!isRecord(bounds)) fail("bounds must be an object");
-  const maxToolInvocations = asBoundedInt(bounds.maxToolInvocations, 1, 10000, "bounds.maxToolInvocations");
-  const maxRounds = asBoundedInt(bounds.maxRounds, 1, 100, "bounds.maxRounds");
-  const maxTurnMinutes = asBoundedInt(bounds.maxTurnMinutes, 1, 4320, "bounds.maxTurnMinutes");
+  const maxToolInvocations = bounds.maxToolInvocations === undefined ? undefined : asBoundedInt(bounds.maxToolInvocations, 1, 10000, "bounds.maxToolInvocations");
+  const maxRounds = bounds.maxRounds === undefined ? undefined : asBoundedInt(bounds.maxRounds, 1, 100, "bounds.maxRounds");
+  const maxTurnMinutes = bounds.maxTurnMinutes === undefined ? undefined : asBoundedInt(bounds.maxTurnMinutes, 1, 4320, "bounds.maxTurnMinutes");
 
   // Unknown keys are refused: a future key cannot silently broaden what a trigger does.
   const known = new Set([

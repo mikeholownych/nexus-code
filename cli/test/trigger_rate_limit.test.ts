@@ -137,8 +137,9 @@ test("admission does not reset consecutive run failures; only a completed run do
   const limiter = new TriggerRateLimiter(rate, { maxFailures: 3, cooldownMinutes: 60 });
   limiter.checkAndRecord(advance(0)); // admitted
   limiter.checkAndRecord(advance(0)); // admitted (cap 2/min reached)
-  limiter.checkAndRecord(advance(0)); // denied fail 1
-  limiter.checkAndRecord(advance(minute + 1)); // admitted again -> resets failures
+  limiter.checkAndRecord(advance(0)); // rate denial
+  limiter.recordFailure(advance(0), "job failed");
+  limiter.checkAndRecord(advance(minute + 1)); // admitted again
   assert.equal(limiter.snapshot().consecutiveFailures, 1, "admitting another run is not evidence that the prior run succeeded");
   limiter.recordSuccess();
   assert.equal(limiter.snapshot().consecutiveFailures, 0);
@@ -289,7 +290,7 @@ const tampered: Array<[string, (s: any) => unknown]> = [
   ["admittedAt with a string entry", (s) => ({ ...s, admittedAt: ["2026-01-01T00:00:00Z"] })],
   ["admittedAt with NaN", (s) => ({ ...s, admittedAt: [NaN] })],
   ["admittedAt with a negative", (s) => ({ ...s, admittedAt: [-1] })],
-  ["admittedAt longer than the rate allows", (s) => ({ ...s, admittedAt: Array.from({ length: 101 }, () => Date.UTC(2026, 0, 1)) })],
+  ["admittedAt above the absolute daily ceiling", (s) => ({ ...s, admittedAt: Array.from({ length: 100001 }, () => Date.UTC(2026, 0, 1)) })],
   ["consecutiveFailures missing", (s) => { const { consecutiveFailures: _c, ...rest } = s; return rest; }],
   ["consecutiveFailures NaN", (s) => ({ ...s, consecutiveFailures: NaN })],
   ["consecutiveFailures negative", (s) => ({ ...s, consecutiveFailures: -1 })],
@@ -381,4 +382,40 @@ test("a workspace-denied firing is not recorded against the trigger's own window
   wl.checkAndRecord(WS, "a", rate, advance(0));
   assert.equal(wl.checkAndRecord(WS, "b", rate, advance(0)).reason, "workspace rate limit");
   assert.equal(wl.checkAndRecord(WS, "b", rate, advance(minute + 1)).admitted, true, "b used none of its own 1/min");
+});
+
+test("DR214 restart after a cap reduction preserves prior admissions and expiry", () => {
+  const oldRate = { maxPerMinute: 2, maxPerHour: 2, maxPerDay: 2 };
+  const lower = { maxPerMinute: 1, maxPerHour: 1, maxPerDay: 1 };
+  const limiter = new WorkspaceRateLimiter();
+  for (let i = 0; i < 2; i++) assert.ok(limiter.checkAndRecord(WS, "lint", oldRate, t).admitted);
+  assert.equal(limiter.checkAndRecord(WS, "lint", lower, t).admitted, false);
+  const saved = JSON.parse(JSON.stringify(limiter.snapshot()));
+  const restored = new WorkspaceRateLimiter();
+  assert.ok(restored.restore(saved));
+  assert.equal(restored.snapshot().perTrigger[0][1].admittedAt.length, 2);
+  assert.equal(restored.checkAndRecord(WS, "lint", oldRate, advance(hour + 1)).admitted, false);
+  const expired = new WorkspaceRateLimiter();
+  assert.ok(expired.restore(saved));
+  assert.ok(expired.checkAndRecord(WS, "lint", lower, advance(day)).admitted);
+});
+
+
+test("rate denials and unsuccessful jobs have independent streaks through restore", () => {
+  const rate = { maxPerMinute: 1, maxPerHour: 10, maxPerDay: 100 };
+  const limiter = new TriggerRateLimiter(rate);
+  assert.equal(limiter.checkAndRecord(t).admitted, true);
+  limiter.recordFailure(t, "failed job");
+  assert.equal(limiter.checkAndRecord(t).reason, "rate limit");
+  assert.equal(limiter.checkAndRecord(t).reason, "rate limit");
+  const restored = new TriggerRateLimiter(rate);
+  assert.equal(restored.restore(limiter.snapshot()), true);
+  assert.equal(restored.checkAndRecord(t).reason, "quarantined");
+  assert.match(restored.quarantineState(t)!.reason, /rate limit/);
+  const mixed = new TriggerRateLimiter(rate);
+  mixed.checkAndRecord(t); mixed.recordFailure(t, "failed job");
+  mixed.checkAndRecord(t); mixed.checkAndRecord(t);
+  assert.equal(mixed.quarantineState(t), undefined);
+  mixed.recordSuccess();
+  assert.equal(mixed.checkAndRecord(t).reason, "quarantined");
 });

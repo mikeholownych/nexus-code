@@ -74,6 +74,10 @@ type Event<T extends SidecarEvent["type"]> = Extract<SidecarEvent, { type: T }>;
  * The key type makes a missing entry a compile error, and a test compares the keys with the union in protocol.ts.
  */
 export const SIDECAR_EVENT_DISPOSITION: Record<SidecarEvent["type"], { disposition: "mapped" | "consumed" | "dropped"; why: string }> = {
+  "attachment.stored": { disposition: "dropped", why: "ACP does not use sidecar attachment registration" },
+  "child.status": { disposition: "dropped", why: "ACP does not consume the parent delegate list" },
+  "child.detail": { disposition: "dropped", why: "Delegate detail is available to clients that subscribe to the child stream" },
+  "child.snapshot": { disposition: "dropped", why: "ACP does not request child stream snapshots" },
   hello: { disposition: "consumed", why: "session start: the protocol version and the capabilities `receipt` and `tool.detail` are required" },
   initialized: { disposition: "consumed", why: "session start: the answer to the adapter's own initialize" },
   "session.resumed": { disposition: "consumed", why: "experimental session resume acknowledgement is followed by history replay and current state" },
@@ -564,6 +568,22 @@ export function nexusReceipt(sessionId: string, verification: AcpVerification, s
  * and the last outcome as the verification carrier followed by its verdict line. For paged history, callers combine
  * the page updates and extents in page order before returning the session/load response.
  */
+/** Validate the complete sequence before emitting any replay updates, including across page boundaries. */
+export function historyToolPairsValid(pages: readonly Event<"history">[]): boolean {
+  const pending = new Set<string>();
+  for (const page of pages) for (const entry of page.messages) {
+    if (entry.role !== "tool" && entry.role !== "tool_result") continue;
+    if (typeof entry.toolCallId !== "string" || !entry.toolCallId) return false;
+    if (entry.role === "tool") {
+      if (pending.has(entry.toolCallId)) return false;
+      pending.add(entry.toolCallId);
+    } else {
+      if (!pending.delete(entry.toolCallId) || !["completed", "failed", "denied"].includes(entry.status ?? "")) return false;
+    }
+  }
+  return pending.size === 0;
+}
+
 export function historyToReplay(event: Event<"history">): { updates: AcpSessionUpdate[]; extent: AcpHistoryExtent } {
   const updates: AcpSessionUpdate[] = [];
   let sent = 0;
@@ -582,14 +602,18 @@ export function historyToReplay(event: Event<"history">): { updates: AcpSessionU
       case "tool": {
         const tool = entry.tool ?? "tool";
         const toolCallId = entry.toolCallId ?? `hist-${++tools}`;
-        updates.push({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(tool, entry.text), kind: toolKind(tool), status: entry.status ?? "completed", rawInput: { tool, subject: entry.text } });
+        const status = entry.status === "denied" ? "failed" as const : (entry.status ?? "completed");
+        updates.push({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(tool, entry.text), kind: toolKind(tool), status, rawInput: { tool, subject: entry.text } });
         break;
       }
       case "tool_result": {
+        const denied = entry.status === "denied";
+        const status = entry.status === "denied" ? "failed" as const : (entry.status ?? "completed");
         updates.push({
           sessionUpdate: "tool_call_update",
           toolCallId: entry.toolCallId ?? `hist-${++tools}`,
-          status: entry.status ?? "completed",
+          status,
+          ...(denied ? { rawOutput: { denied: true } } : {}),
           ...(entry.text ? { content: [{ type: "content", content: { type: "text", text: entry.text } }] } : {}),
         });
         break;

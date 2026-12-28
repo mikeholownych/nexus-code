@@ -23,15 +23,24 @@ export const DEFAULT_LIMIT = 2;
 const cleanLine = (line) => line.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z /, "");
 
 /**
- * Names of the top-level tests listed under the runner's final "✖ failing tests:" summary. Nested subtests are indented
+ * Collect every worker failure once. For legacy logs, use the runner's final "✖ failing tests:" summary. Nested subtests are indented
  * and the TAP noise of tests that run their own test runner is ignored.
  */
 export function parseFailingTests(log) {
   const lines = String(log ?? "").split("\n").map(cleanLine);
+  const names = new Set();
+  const prefix = "[nexus-test-failure-v1] ";
+  for (const line of lines) {
+    if (!line.startsWith(prefix)) continue;
+    try {
+      const { worker, name } = JSON.parse(line.slice(prefix.length));
+      if (Number.isSafeInteger(worker) && worker > 0 && typeof name === "string" && name.trim()) names.add(name);
+    } catch { /* An incomplete record must not discard another worker's evidence. */ }
+  }
+  if (names.size) return [...names];
   let start = -1;
   for (let i = 0; i < lines.length; i++) if (/^✖ failing tests:/.test(lines[i])) start = i;
   if (start < 0) return [];
-  const names = new Set();
   for (const line of lines.slice(start + 1)) {
     const m = /^✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
     if (m) names.add(m[1]);

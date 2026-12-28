@@ -58,6 +58,10 @@ export interface ResourceDescriptor {
    * says otherwise. Bounded by `MAX_CONCURRENT_UNITS`; see `operation_schema.ts`.
    */
   maxConcurrentUnits?: number;
+  /** Configuration-owned values, retained so discovery can update only facts it owns. */
+  configuredAttributes?: { capabilities: string[]; contextLength?: number; pool?: string };
+  /** Most recent authoritative catalog values. Replaced on refresh rather than accumulated. */
+  discoveredAttributes?: { capabilities: string[]; contextLength?: number; pool?: string };
 }
 
 export interface ResourceConditionRecord {
@@ -224,7 +228,7 @@ export class ResourceRegistry {
     if (!key) return null;
     const now = this.clock.now();
     // Expired windows still count: only a success resets the backoff for a scope.
-    const prior = this.conditions.find((c) => c.key === key);
+    const prior = this.conditions.find((c) => c.key === key && c.source === "backoff" && c.condition === derived.condition);
     const failures = (prior?.failures ?? 0) + 1;
     const hints = failure.hints ?? {};
     const record: ResourceConditionRecord = {
@@ -263,7 +267,7 @@ export class ResourceRegistry {
   observeCatalog(resource: ResourceDescriptor, condition: ResourceCondition, reason: string): ResourceConditionRecord {
     const key = scopeKey(resource, "model")!;
     const now = this.clock.now();
-    const prior = this.conditions.find((c) => c.key === key);
+    const prior = this.conditions.find((c) => c.key === key && c.source === "provider-catalog" && c.condition === condition);
     const failures = (prior?.failures ?? 0) + 1;
     const record: ResourceConditionRecord = {
       scope: "model",
@@ -302,9 +306,9 @@ export class ResourceRegistry {
 
   /** A side-effect-free probe proves the endpoint reachable; it says nothing about model limits or quota. */
   observeProbe(resource: ResourceDescriptor, available: boolean, failure?: InferenceFailure): void {
-    const endpointKeys = new Set([scopeKey(resource, "endpoint"), scopeKey(resource, "provider")]);
+    const endpointKey = scopeKey(resource, "endpoint");
     if (available) {
-      this.clear((c) => endpointKeys.has(c.key) && c.condition !== "AUTH_FAILED");
+      this.clear((c) => c.key === endpointKey && c.temporary && c.condition !== "AUTH_FAILED");
       return;
     }
     // A failed probe is evidence about the endpoint, whatever status it returned.
@@ -359,11 +363,11 @@ export class ResourceRegistry {
       else qualified.push({ resource, eligibility: this.eligibility(resource, now) });
     });
     const preferred = (r: ResourceDescriptor) => (req.qualification && r.preferredFor?.includes(req.qualification) ? 0 : 1);
-    const eligible = qualified
-      .map((c, order) => ({ c, order }))
-      .filter(({ c }) => c.eligibility.eligible)
-      .sort((a, b) => preferred(a.c.resource) - preferred(b.c.resource) || (a.c.resource.rank ?? 100) - (b.c.resource.rank ?? 100) || a.order - b.order);
-    return { chosen: eligible[0]?.c.resource, qualified, rejected };
+    const ordered = qualified.map((candidate, order) => ({ candidate, order }))
+      .sort((a, b) => preferred(a.candidate.resource) - preferred(b.candidate.resource)
+        || (a.candidate.resource.rank ?? 100) - (b.candidate.resource.rank ?? 100) || a.order - b.order)
+      .map(({ candidate }) => candidate);
+    return { chosen: ordered.find((candidate) => candidate.eligibility.eligible)?.resource, qualified: ordered, rejected };
   }
 
   /** Ended windows that apply to `resource`. */
@@ -383,7 +387,19 @@ export class ResourceRegistry {
 
   private put(record: ResourceConditionRecord): void {
     const wasEligible = !this.conditions.some((c) => c.key === record.key && this.isActive(c, this.clock.now()));
-    this.conditions = this.conditions.filter((c) => c.key !== record.key);
+    const sameEvidence = (c: ResourceConditionRecord) => c.key === record.key && c.source === record.source && c.condition === record.condition;
+    const previous = this.conditions.find(sameEvidence);
+    if (previous && previous.temporary && record.temporary) {
+      const previousEnd = windowEnd(previous);
+      const nextEnd = windowEnd(record);
+      if (previousEnd > nextEnd) {
+        if (previous.eligibleAt) record.eligibleAt = previous.eligibleAt;
+        else if (previous.recheckAt) record.recheckAt = previous.recheckAt;
+        record.confidence = previous.confidence;
+      }
+      record.failures = Math.max(previous.failures, record.failures);
+    }
+    this.conditions = this.conditions.filter((c) => !sameEvidence(c));
     this.conditions.push(record);
     if (wasEligible) this.emit({ type: "RESOURCE_INELIGIBLE", record });
   }
@@ -416,13 +432,24 @@ export function applyProviderCatalog(registry: ResourceRegistry, endpoint: strin
   for (const resource of registry.list().filter((r) => r.endpoint === endpoint)) {
     const entry = entries.find((e) => e?.id === resource.model);
     if (!entry) continue;
-    if (resource.contextLength === undefined && typeof entry.context_length === "number") resource.contextLength = entry.context_length;
-    const caps = new Set(resource.capabilities);
-    if (entry.capabilities?.tools?.available === true || entry.capabilities?.tools === true) caps.add("tools");
-    if (entry.reasoning?.mode === "on") caps.add("reasoning");
-    resource.capabilities = [...caps];
+    resource.configuredAttributes ??= {
+      capabilities: [...resource.capabilities],
+      ...(resource.contextLength === undefined ? {} : { contextLength: resource.contextLength }),
+      ...(resource.pool === undefined ? {} : { pool: resource.pool }),
+    };
+    const discoveredCapabilities: string[] = [];
+    if (entry.capabilities?.tools?.available === true || entry.capabilities?.tools === true) discoveredCapabilities.push("tools");
+    if (entry.reasoning?.mode === "on") discoveredCapabilities.push("reasoning");
     const pools = Array.isArray(entry.serving) ? [...new Set(entry.serving.map((s: any) => s?.pool).filter(Boolean))] : [];
-    if (!resource.pool && pools.length === 1) resource.pool = String(pools[0]);
+    resource.discoveredAttributes = {
+      capabilities: discoveredCapabilities,
+      ...(typeof entry.context_length === "number" && Number.isSafeInteger(entry.context_length) && entry.context_length > 0
+        ? { contextLength: entry.context_length } : {}),
+      ...(pools.length === 1 ? { pool: String(pools[0]) } : {}),
+    };
+    resource.capabilities = [...new Set([...resource.configuredAttributes.capabilities, ...discoveredCapabilities])];
+    resource.contextLength = resource.configuredAttributes.contextLength ?? resource.discoveredAttributes.contextLength;
+    resource.pool = resource.configuredAttributes.pool ?? resource.discoveredAttributes.pool;
     if ("serving" in entry && entry.context_length === null) {
       registry.observeCatalog(resource, "TEMPORARILY_UNAVAILABLE", "provider catalog reports no serving capacity");
     } else if (typeof entry.context_length === "number") {

@@ -26,6 +26,21 @@ describe("read requests across interfaces", () => {
     assert.deepEqual(readRequests("run_command", { command: "cd cli && sed -n 10,20p src/doctor.ts" }, WS), [{ path: "cli/src/doctor.ts", start: 10, end: 20 }]);
   });
 
+  test("DR152 quoted shell operands keep leading and trailing spaces", () => {
+    for (const name of [" x", "x ", "x", "x y"]) {
+      for (const command of [`cat '${name}'`, `head -n 2 "${name}"`, `sed -n 1p '${name}'`]) {
+        assert.equal(shellReadRequest(command, WS)?.path, name);
+      }
+    }
+    for (const [first, second] of [[" x", "x"], ["x", " x"], ["x ", "x"], ["x", "x "]]) {
+      const read = (name: string) => readCoverage("run_command", { command: `cat '${name}'` }, JSON.stringify({ exit_code: 0, stdout: name + "\n" }), WS);
+      const previous = read(first)!;
+      assert.equal(previous[0].path, first);
+      assert.notEqual(previous[0].path, read(second)![0].path);
+      assert.deepEqual(previous, read(first));
+    }
+  });
+
   test("anything else is not a classifiable read (never judged equivalent)", () => {
     for (const command of [
       "cat cli/src/doctor.ts | head -5", "cat a.ts b.ts", "cat *.ts", "cat $FILE", "cat a.ts > /tmp/x", "tail -n 5 a.ts", "awk 'NR<5' a.ts",
@@ -63,6 +78,18 @@ describe("coverage from what a read returned", () => {
     assert.equal(readCoverage("batch_read", { paths: ["a.ts"] }, JSON.stringify({ files: [ok] }), WS)?.length, 1);
     // A listing whose numbering does not match the reported range cannot be attributed to lines.
     assert.equal(readCoverage("read_file", { path: "a.ts" }, JSON.stringify({ path: "a.ts", total_lines: 3, start_line: 1, end_line: 3, content: "1\n2\n3\n" }), WS), undefined);
+  });
+
+  test("DR149 page-relative numbering never establishes file line coverage", () => {
+    const entry = {
+      path: "a.ts", success: true, start_line: 1, end_line: 1, total_lines: null,
+      byte_page: { offset: 6, end_exclusive: 10, page_lines: 1, next_offset: 10 },
+      content: numbered(["last"]),
+    };
+    for (const args of [{ offset: 6 }, { length: 4 }, { offset: 6, length: 4 }]) {
+      assert.equal(readCoverage("read_file", { path: "a.ts", ...args }, JSON.stringify(entry), WS), undefined);
+      assert.equal(readCoverage("batch_read", { paths: ["a.ts"], ...args }, JSON.stringify({ files: [entry] }), WS), undefined);
+    }
   });
 
   test("the same lines hash the same through read_file, batch_read, cat, head and sed (CRLF included)", () => {
@@ -257,4 +284,36 @@ describe("tracker: equivalence, escalation and refusal", () => {
     assert.ok(t.data.evicted.coverage >= 188);
     assert.ok(!JSON.stringify(t.data.coverage).includes("l1\\nl2"), "only digests, never content");
   });
+});
+
+test("batch coverage requires every requested entry to deliver", () => {
+  const args = { paths: ["a", "b"] };
+  const file = (success: boolean) => ({ success, content: "    1 | text", total_lines: 1 });
+  for (const files of [[file(false), file(false)], [file(true), file(false)], [file(true)]]) {
+    assert.equal(readCoverage("batch_read", args, JSON.stringify({ files }), WS), undefined);
+  }
+  assert.equal(readCoverage("batch_read", args, JSON.stringify({ files: [file(true), file(true)] }), WS)?.length, 2);
+});
+
+test("delivery metadata distinguishes literal notices from clipped output", async () => {
+  const { withObservationDelivery, isTruncatedObservation, unseenTruncationNotice } = await import("../src/core/agent_support.js");
+  const message = { role: "tool" as const, tool_call_id: "id", content: "literal" + unseenTruncationNotice(1, 2) };
+  assert.equal(isTruncatedObservation(withObservationDelivery({ ...message }, true)), false);
+  assert.equal(isTruncatedObservation(withObservationDelivery({ ...message, content: "folded" }, false)), true);
+  assert.equal(isTruncatedObservation(JSON.parse(JSON.stringify(withObservationDelivery({ ...message }, false)))), true);
+  assert.equal(isTruncatedObservation(message), true, "legacy messages retain their context notice");
+});
+
+test("folded delivery cannot retain a complete observation after compaction", async () => {
+  const { foldVoluminousOutput, withObservationDelivery, observationPresence, observationKey } = await import("../src/core/agent_support.js");
+  for (const original of ["x".repeat(5000), Array(61).fill("x".repeat(1000)).join("\n")]) {
+    const folded = foldVoluminousOutput(original);
+    assert.notEqual(folded, original);
+    const message = withObservationDelivery({ role: "tool", name: "read_file", tool_call_id: "id", content: folded }, false);
+    const call = { id: "id", type: "function" as const, function: { name: "read_file", arguments: '{"path":"a"}' } };
+    const presence = observationPresence([{ role: "assistant", content: "", tool_calls: [call] }, message]);
+    const key = observationKey("read_file", { path: "a" });
+    assert.equal(presence.present.has(key), false);
+    assert.equal(presence.truncated.has(key), true);
+  }
 });

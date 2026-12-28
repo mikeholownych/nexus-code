@@ -54,6 +54,7 @@ function fakeChild() {
   return {
     child,
     signals,
+    error: () => process_.emit("error", new Error("signal failed")),
     commands: () =>
       written
         .split("\n")
@@ -599,4 +600,21 @@ test("NexusClient rejects malformed sandbox selection before spawning", async ()
   });
   await assert.rejects(client.connect(), (error: unknown) => error instanceof NexusClientError && error.code === "SPAWN_FAILED");
   assert.equal(spawnCalls, 0);
+});
+
+test("a child error after spawn does not imply termination", async () => {
+  const scripted = scriptedSpawn(async (id, fake) => {
+    await fake.say({ type: "initialized", id, protocol: 1, capabilities: [], experimental: [] });
+  }, { autoExitOnShutdown: false });
+  const client = createNexusClientWithSpawner({ workspace: "/w" }, scripted.spawner);
+  await client.connect();
+  scripted.fake.error();
+  let closed = false;
+  const closing = client.close().then(() => { closed = true; });
+  await tick();
+  assert.equal(closed, false);
+  assert.equal(scripted.fake.commands().filter(c => c.type === "shutdown").length, 1);
+  await scripted.fake.exit(0);
+  await closing;
+  await client.close();
 });

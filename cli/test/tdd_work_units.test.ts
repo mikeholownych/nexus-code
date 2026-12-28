@@ -12,6 +12,7 @@ import type { WorkUnit } from "../src/core/operation.js";
 import type { ChatMessage } from "../src/types.js";
 import type { TurnResult } from "../src/core/turn.js";
 import { CandidateTracker } from "../src/core/candidate.js";
+import { hasChildMemoryContext } from "../src/core/child_memory.js";
 import { startGateway, makeRepo, type Reply } from "./helpers/fixtures.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { judgeWithoutCopy, snapshotTests, snapshotVerifierDefinition, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot } from "../src/core/independent_check.js";
@@ -189,7 +190,7 @@ test("TDD work unit runs RED before GREEN and keeps RED evidence outside the con
   const tasks = stateDir();
   const fake = fakeAgent({ ws, tasks });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -210,13 +211,31 @@ test("TDD work unit runs RED before GREEN and keeps RED evidence outside the con
   assert.deepEqual(saved.tests, ["test/feature.test.ts"]);
 });
 
+test("both TDD phases run inside the unit's own memory snapshot, with the prompt rebuilt for it", async () => {
+  const ws = workspace();
+  const isolated: string[] = [];
+  const fake = fakeAgent({ ws, tasks: stateDir() });
+  const run = fake.agent.runTurn;
+  fake.agent.refreshMemoryPromptSection = () => { isolated.push(`refresh:${hasChildMemoryContext()}`); };
+  fake.agent.runTurn = (prompt: string) => { isolated.push(`turn:${hasChildMemoryContext()}`); return run(prompt); };
+  const executor = new AgentWorkUnitExecutor({
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    createAgent: () => fake.agent,
+    tdd: true,
+  });
+  assert.equal((await executor.run(unit(), resource, context())).kind, "completed");
+  assert.equal(isolated.filter((entry) => entry === "turn:true").length, 2);
+  assert.ok(isolated.every((entry) => entry.endsWith(":true")), isolated.join());
+  assert.equal(isolated[isolated.indexOf("turn:true") - 1], "refresh:true", "the RED prompt is rebuilt before its turn");
+});
+
 test("without the switch the unit runs exactly one ordinary turn", async () => {
   delete process.env.NEXUS_TDD;
   const ws = workspace();
   const tasks = stateDir();
   const fake = fakeAgent({ ws, tasks, onTurn: () => result() });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
   });
 
@@ -243,7 +262,7 @@ test("a RED phase without a failing executed test fails the unit before implemen
     },
   });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -267,7 +286,7 @@ test("a RED phase that changes no test file fails the unit", async () => {
     },
   });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -291,7 +310,7 @@ test("RED evidence in the private sidecar survives lost conversation state on re
   ];
   const fake = fakeAgent({ ws, tasks, messages, onTurn: () => result() });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -317,7 +336,7 @@ test("a stale sidecar for a different prompt does not skip RED", async () => {
     messages: [{ role: "system", content: "system" }, { role: "user", content: taskPrompt }],
   });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -333,11 +352,12 @@ test("a real RED then GREEN run is not completed without independent verificatio
   const gw = await startGateway((n): Reply => {
     if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/value.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED: value test fails" } }] };
-    if (n === 3) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN: value test passes" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -346,6 +366,7 @@ test("a real RED then GREEN run is not completed without independent verificatio
       temperature: 0,
       approvalMode: "auto",
       fullAccess: true,
+      sandbox: "auto",
       authoritativeVerifierCommand: "env -u NODE_TEST_CONTEXT node --test test/value.test.js",
       trustedDeliverableFiles: ["src/value.js"],
     } as any,
@@ -379,6 +400,7 @@ test("RED that narrows the verifier or test set cannot reach a verified GREEN", 
       return {
         kind: "tools",
         calls: [
+          { name: "read_file", args: { path: "package.json" } },
           {
             name: "write_file",
             args: {
@@ -391,11 +413,12 @@ test("RED that narrows the verifier or test set cannot reach a verified GREEN", 
       };
     if (n === 2) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/red.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 3) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED: red test fails" } }] };
-    if (n === 4) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 4) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -430,6 +453,7 @@ test("RED cannot create the verifier when none existed before it", { timeout: 90
       return {
         kind: "tools",
         calls: [
+          { name: "read_file", args: { path: "package.json" } },
           {
             name: "write_file",
             args: {
@@ -445,6 +469,7 @@ test("RED cannot create the verifier when none existed before it", { timeout: 90
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -478,12 +503,13 @@ test("RED cannot modify an existing test and call it the baseline", { timeout: 9
     "package.json": JSON.stringify({ name: "x", scripts: { test: "env -u NODE_TEST_CONTEXT node --test test/a.test.js test/b.test.js" } }, null, 2) + "\n",
   });
   const gw = await startGateway((n): Reply => {
-    if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/b.test.js", overwrite: true, content: "require('node:test')('b', () => { throw new Error('red'); });\n" } }] };
+    if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "test/b.test.js" } }, { name: "write_file", args: { path: "test/b.test.js", overwrite: true, content: "require('node:test')('b', () => { throw new Error('red'); });\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/red.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\ntest('red', () => assert.fail('red'));\n" } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -525,6 +551,7 @@ test("RED cannot supply a verifier definition the baseline could not capture", {
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -561,6 +588,7 @@ test("RED cannot author the verifier definition through a shell command", { time
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -603,6 +631,7 @@ test("hiding a RED-authored manifest from git does not make it a trusted verifie
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -637,6 +666,7 @@ test("RED cannot author a runner the verifier command executes directly", { time
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -674,6 +704,7 @@ test("a manifest that already existed is not admitted as a RED-supplied definiti
   });
   const executor = new AgentWorkUnitExecutor({
     baseConfig: {
+      sandbox: "auto",
       endpoint: gw.url,
       model: "m",
       workspace: repo,
@@ -738,7 +769,7 @@ test("an explicit restart clears RED evidence and reruns RED", async () => {
   tddSidecar(tasks, unitValue, ws);
   const fake = fakeAgent({ ws, tasks });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -754,7 +785,7 @@ test("tester and read-only roles never enter the TDD protocol", async () => {
   const tasks = stateDir();
   const fake = fakeAgent({ ws, tasks, onTurn: () => result() });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
     createAgent: () => fake.agent,
     tdd: true,
   });
@@ -891,11 +922,11 @@ test("a greenfield TDD RED then GREEN run on node --test is not capped as unboun
   const gw = await startGateway((n): Reply => {
     if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/value.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED" } }] };
-    if (n === 3) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: gw.url, model: "m", workspace: repo, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true,
+    baseConfig: { endpoint: gw.url, model: "m", workspace: repo, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true, sandbox: "auto",
       authoritativeVerifierCommand: "env -u NODE_TEST_CONTEXT node --test test/value.test.js", trustedDeliverableFiles: ["src/value.js"] } as any,
     tdd: true,
   });

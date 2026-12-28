@@ -13,11 +13,14 @@ import {
   CorruptStateError,
   TaskStateReadError,
   UnsupportedSchemaVersionError,
+  isTaskStateRecordFile,
 } from "./core/state.js";
+import { readWorktreeDestination, type WorktreeDestination } from "./core/state_schema.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
+import { isValidSessionPersistenceId, readDeniedApprovalRecords, type DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { isManagedWorktreePath, isNamedWorktreePath, protectArchivedMessages } from "./core/persistence_protection.js";
-import { insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
+import { auditCompaction, insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
 import { appendLinesDurably, readArchiveLines, type ArchiveRead, ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
 import { DEFAULT_RETENTION_MAX_SIZE_BYTES } from "./core/retention.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
@@ -25,6 +28,10 @@ import { WorktreeManager } from "./worktree.js";
 import { buildSessionContextInventory, isContextInventorySnapshot, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, markPersistedContextFreshnessUnknown } from "./core/context_inventory.js";
 
 const MAX_SESSION_ARCHIVE_SCAN_ENTRIES = 100_000;
+
+function safeMtime(file: string): number | undefined {
+  try { return fs.statSync(file).mtimeMs; } catch { return undefined; }
+}
 
 // Re-export core state primitives
 export * from "./core/state.js";
@@ -40,13 +47,26 @@ export class AmbiguousSessionResumeError extends Error {
   }
 }
 
+export class SessionIdentityMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionIdentityMismatchError";
+  }
+}
+
+
 /**
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */
 export interface SessionData extends DurableTaskState {
+  activeGoal?: { version: 1; id: string };
   id: string;
   workspace: string;
   model: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
+  sessionAttachments?: Record<string, string>;
+  settledTurns?: number;
 }
 
 export interface SessionIndexEntry {
@@ -88,15 +108,43 @@ function randomBase36Suffix(length: number): string {
   return suffix;
 }
 
-/** The longest prefix of `messages` no longer than `n` that does not end inside a tool exchange (a call without all its results). */
+/**
+ * The longest prefix of the first `n` messages that is a run of complete tool exchanges, checked from the first
+ * message: the prefix stops before the first call left without all its results and before a result that answers
+ * no call. A partial fork cuts here, because it cannot tell which later messages build on the broken exchange.
+ */
 function completeExchangePrefix(messages: ChatMessage[], n: number): number {
-  let end = n;
-  while (end > 1) {
+  const pending = new Set<string>();
+  let end = 0;
+  for (let i = 0; i < n; i++) {
+    const message = messages[i];
+    if (message.role === "tool") {
+      if (!message.tool_call_id || !pending.delete(message.tool_call_id)) break;
+    } else {
+      if (pending.size) break;
+      if (message.role === "assistant" && message.tool_calls) {
+        for (const call of message.tool_calls) {
+          if (typeof call?.id !== "string" || !call.id || pending.has(call.id)) return end;
+          pending.add(call.id);
+        }
+      }
+    }
+    if (!pending.size) end = i + 1;
+  }
+  return end;
+}
+
+/**
+ * A whole fork keeps the source as it is, as before: it drops only an unanswered exchange at the very end, which a
+ * provider would reject. A call cancelled earlier and followed by later turns stays, as it does in the source.
+ */
+function trimUnansweredTail(messages: ChatMessage[]): number {
+  let end = messages.length;
+  while (end > 0) {
     let owner = end - 1;
     while (owner > 0 && messages[owner].role === "tool") owner--;
     const head = messages[owner];
     const calls = head.role === "assistant" ? head.tool_calls ?? [] : [];
-    if (!calls.length) return end;
     const answered = new Set(messages.slice(owner + 1, end).filter((x) => x.role === "tool").map((x) => x.tool_call_id));
     if (calls.every((c) => answered.has(c.id))) return end;
     end = owner;
@@ -104,16 +152,66 @@ function completeExchangePrefix(messages: ChatMessage[], n: number): number {
   return end;
 }
 
+function forkCompactionIds(history?: SessionData["history"] & { committedCompactions?: unknown }): string[] {
+  for (const count of [history?.compactions, history?.archivedMessages]) {
+    if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) {
+      throw new Error("Cannot fork with invalid compaction history counts.");
+    }
+  }
+  const ids = history?.committedCompactions;
+  if (ids === undefined) return [];
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string" && id.length) || new Set(ids).size !== ids.length) {
+    throw new Error("Cannot fork with invalid committed compaction IDs.");
+  }
+  return ids;
+}
+
+function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>, messages: ChatMessage[], whole: boolean): string[] {
+  if (read.missingCompactions.length || read.unreadableLines) {
+    throw new Error("Cannot fork with missing or unreadable compaction archive data.");
+  }
+  return committed.filter((c) => {
+    const group = read.byCompaction?.get(c);
+    if (!group) throw new Error("Cannot fork without the committed compaction archive.");
+    const { record } = group;
+    // Older archives lack a summary witness. They can be copied intact,
+    // but a partial fork cannot prove which originals precede the cut.
+    if (whole && record === undefined) return true;
+    if (!isCompactionRecord(record) || auditCompaction(c, record, group.messages).status !== "ok") {
+      throw new Error("Cannot verify the compaction archive for this fork.");
+    }
+    const block = record.inserted;
+    if (whole && block === null) return true;
+    if (!block || !Number.isSafeInteger(block.at) || block.at < 0 ||
+        !Number.isSafeInteger(block.count) || block.count < 1 ||
+        typeof block.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(block.sha256)) {
+      throw new Error("Cannot determine the compaction summary boundary for this fork.");
+    }
+    return insertedBlockPresent(record, messages);
+  });
+}
+
+/** The stored creation time, pin and lineage, each dropped when malformed so it never outranks a writer's good value. */
+function wellFormedIdentity(record: DurableTaskState): DurableTaskState {
+  const clean = { ...record } as SessionData;
+  const isDate = (value: unknown) => typeof value === "string" && !Number.isNaN(Date.parse(value));
+  if (!isDate(clean.createdAt)) delete (clean as Partial<SessionData>).createdAt;
+  if (typeof clean.pinned !== "boolean") delete clean.pinned;
+  const from = clean.forkedFrom;
+  if (!(from && typeof from === "object" && typeof from.sessionId === "string" && from.sessionId.trim() &&
+      Number.isSafeInteger(from.atMessage) && from.atMessage >= 1 && isDate(from.at))) delete clean.forkedFrom;
+  return clean;
+}
+
 export class SessionManager {
+  private static reservedPersistenceId(id: string): boolean {
+    const clean = id.replace(/\.json$/, "");
+    return clean === "index" || id.endsWith(".json") ||
+      clean.endsWith(".diff-ledger") || clean.endsWith(".review-snapshot") || clean.endsWith(".review-ledger");
+  }
+
   private static isSessionRecordFile(file: string): boolean {
-    return (
-      file.endsWith(".json")
-      && file !== "index.json"
-      && !file.startsWith(".corrupt-")
-      && !file.endsWith(".diff-ledger.json")
-      && !file.endsWith(".review-snapshot.json")
-      && !file.endsWith(".review-ledger.json")
-    );
+    return isTaskStateRecordFile(file);
   }
 
   private sessionsDir: string;
@@ -151,6 +249,27 @@ export class SessionManager {
     return withStateStoreGuard(this.sessionsDir, () => this.saveSessionLocked(session, workspacePath));
   }
 
+  /** Check ownership before admitting a goal, so a mismatch cannot leave an orphan operation. */
+  public assertGoalWorkspace(id: string, workspace: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+    });
+  }
+
+  /** Link an operation to its owning conversation. Forks deliberately omit this reference. */
+  public linkGoal(id: string, workspace: string, goalId: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+      this.saveSessionLocked(
+        { ...(existing ?? {}), id, workspace, activeGoal: { version: 1, id: goalId } },
+        undefined,
+        WorkspacePath.fromSelectedWorkspace(workspace),
+      );
+    });
+  }
+
   private saveSessionLocked(
     session: Partial<SessionData> & { id: string },
     workspacePath?: WorkspacePath,
@@ -160,36 +279,66 @@ export class SessionManager {
     if (workspacePath && (!selectedWorkspace || !selectedWorkspace.matches(workspacePath.value))) {
       throw new Error("Session workspace identity is not selected by the application");
     }
-    if (selectedWorkspace) this.stateManager.setWorkspacePaths([selectedWorkspace]);
     const taskId = session.taskId || session.id;
     const sessionId = session.sessionId || session.id;
+    if (SessionManager.reservedPersistenceId(session.id) || SessionManager.reservedPersistenceId(taskId)) {
+      throw new Error(`Session id '${session.id}' conflicts with a reserved state metadata file`);
+    }
     const workspace = session.workspace || session.workspacePath || process.cwd();
+    // The same identity rule as loading: a record may name the main checkout while its worktree binding points at
+    // the selected one. An unrelated checkout is refused here, before anything is read or written.
+    const recordWorkspace = forkWorkspaceIdentity ?? this.workspacePathFromSessionFile(taskId);
+    const identities = [selectedWorkspace, recordWorkspace].filter((identity, index, all): identity is WorkspacePath =>
+      identity !== undefined && all.indexOf(identity) === index);
+    if (selectedWorkspace) this.stateManager.setWorkspacePaths(identities);
+    let previous: DurableTaskState | undefined;
+    if (this.stateManager.hasTaskState(taskId)) {
+      previous = wellFormedIdentity(this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? identities : undefined));
+    }
+    // Facts about the session itself outlive writers: a writer's new creation time or empty pin does not replace them.
+    const pinned = typeof session.pinned === "boolean" ? session.pinned : previous?.pinned;
+    const forkedFrom = session.forkedFrom ?? previous?.forkedFrom;
+    const now = new Date().toISOString();
 
+    const activeGoal = session.activeGoal ?? (previous as SessionData | undefined)?.activeGoal;
     const fullState: SessionData = {
-      schemaVersion: session.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
+      ...(previous ?? {} as DurableTaskState),
+      ...session,
+      activeGoal: activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? activeGoal : undefined,
+      schemaVersion: session.schemaVersion || previous?.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,
       id: sessionId,
-      title: session.title || "Active Session",
+      title: session.title || previous?.title || "Active Session",
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...((session.sandbox_mode === "dangerously_bypassed" || previous?.sandbox_mode === "dangerously_bypassed") ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
+      ...(Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0 ? { settledTurns: session.settledTurns } : {}),
+      ...(session.sessionAttachments ? { sessionAttachments: Object.fromEntries(
+        Object.entries(session.sessionAttachments).filter(([id, value]) =>
+          /^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof value === "string" && Buffer.byteLength(value) <= 65536
+        ).slice(0, 256),
+      ) } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
-      createdAt: session.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      status: session.status || "in_progress",
-      activePlan: session.activePlan || [],
-      milestones: session.milestones || [],
-      worktreeBinding: session.worktreeBinding || null,
-      candidateId: session.candidateId || null,
-      candidateIdentity: session.candidateIdentity || null,
-      validationReceipts: session.validationReceipts || [],
-      currentOperation: session.currentOperation || null,
+      createdAt: previous?.createdAt || session.createdAt || now,
+      updatedAt: now,
+      status: session.status || previous?.status || "in_progress",
+      activePlan: session.activePlan ?? previous?.activePlan ?? [],
+      milestones: session.milestones ?? previous?.milestones ?? [],
+      worktreeBinding: session.worktreeBinding !== undefined ? session.worktreeBinding : previous?.worktreeBinding ?? null,
+      candidateId: session.candidateId !== undefined ? session.candidateId : previous?.candidateId ?? null,
+      candidateIdentity: session.candidateIdentity !== undefined ? session.candidateIdentity : previous?.candidateIdentity ?? null,
+      validationReceipts: session.validationReceipts ?? previous?.validationReceipts ?? [],
+      currentOperation: session.currentOperation !== undefined ? session.currentOperation : previous?.currentOperation ?? null,
+      ...(session.unresolvedOperations !== undefined ? { unresolvedOperations: session.unresolvedOperations } : previous?.unresolvedOperations !== undefined ? { unresolvedOperations: previous.unresolvedOperations } : {}),
+      ...(session.decisionHistory !== undefined ? { decisionHistory: session.decisionHistory } : previous?.decisionHistory !== undefined ? { decisionHistory: previous.decisionHistory } : {}),
+      ...(session.operationHistory !== undefined ? { operationHistory: session.operationHistory } : previous?.operationHistory !== undefined ? { operationHistory: previous.operationHistory } : {}),
       // Present-or-absent, not defaulted: an explicit null is a recorded "none", and absence must not invent a value.
       ...(session.providerRecovery !== undefined ? { providerRecovery: session.providerRecovery } : {}),
       ...(session.operation !== undefined ? { operation: session.operation } : {}),
       ...(session.changeBaseline !== undefined ? { changeBaseline: session.changeBaseline } : {}),
-      messages: session.messages || [],
+      messages: session.messages ?? previous?.messages ?? [],
       contextInventory: isContextInventorySnapshot(session.contextInventory) &&
           (!session.contextInventory.sessionId || session.contextInventory.sessionId === sessionId) &&
           (!session.contextInventory.workspace || path.resolve(session.contextInventory.workspace) === path.resolve(workspace))
@@ -198,23 +347,24 @@ export class SessionManager {
       ...(Array.isArray(session.inferenceContextManifests)
         ? { inferenceContextManifests: session.inferenceContextManifests.filter(isInferenceContextManifest).slice(-24).map((manifest) => ({ ...manifest, sessionId })) }
         : {}),
-      ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
+      ...(pinned !== undefined ? { pinned } : {}),
       ...(session.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: session.unverifiedChangesPending } : {}),
-      durableNotes: session.durableNotes,
-      compactionProvenance: session.compactionProvenance,
-      cognitiveRouting: session.cognitiveRouting,
-      tokenStats: session.tokenStats,
+      durableNotes: session.durableNotes ?? previous?.durableNotes,
+      compactionProvenance: session.compactionProvenance ?? previous?.compactionProvenance,
+      cognitiveRouting: session.cognitiveRouting ?? previous?.cognitiveRouting,
+      tokenStats: session.tokenStats ?? previous?.tokenStats,
       ...(session.lastTurn !== undefined ? { lastTurn: session.lastTurn } : {}),
       ...(session.objective !== undefined ? { objective: session.objective } : {}),
       ...(session.findings !== undefined ? { findings: session.findings } : {}),
+      ...(session.workingSet !== undefined ? { workingSet: session.workingSet } : {}),
       ...(session.verificationConfigAttempts !== undefined ? { verificationConfigAttempts: session.verificationConfigAttempts } : {}),
       ...(session.commandRuleDecisions !== undefined ? { commandRuleDecisions: session.commandRuleDecisions } : {}),
       ...(session.history !== undefined ? { history: session.history } : {}),
-      ...(session.forkedFrom !== undefined ? { forkedFrom: session.forkedFrom } : {}),
+      ...(forkedFrom !== undefined ? { forkedFrom } : {}),
     };
 
-    this.stateManager.saveTaskState(fullState, selectedWorkspace ? [selectedWorkspace] : []);
-    const committed = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : []);
+    this.stateManager.saveTaskState(fullState, identities);
+    const committed = this.stateManager.loadTaskState(taskId, undefined, identities);
     this.updateIndexEntry({
       id: sessionId,
       cleanId: taskId.replace(/\.json$/, ""),
@@ -239,50 +389,37 @@ export class SessionManager {
   private resolveResumeIdLocked(prefix: string): string | null {
     const cleanId = prefix.replace(/\.json$/, "");
     if (!cleanId) return null;
-
-    // 1. Exact match check against session file on disk
-    const exactFilePath = path.join(this.sessionsDir, `${cleanId}.json`);
-    if (fs.existsSync(exactFilePath)) {
-      return cleanId;
-    }
+    if (SessionManager.reservedPersistenceId(cleanId)) return null;
 
     if (!fs.existsSync(this.sessionsDir)) return null;
 
-    // 2. Gather candidates for prefix matching
-    const candidates = new Set<string>();
-    const files = fs.readdirSync(this.sessionsDir);
-    for (const file of files) {
+    // Resolve aliases from live envelopes. One physical record gets one vote,
+    // even when its task, session and compatibility IDs all match the prefix.
+    const matches = new Map<string, boolean>();
+    for (const file of fs.readdirSync(this.sessionsDir)) {
       if (!SessionManager.isSessionRecordFile(file)) continue;
-      const id = file.replace(/\.json$/, "");
-      if (id === cleanId) {
-        return id;
-      }
-      if (id.startsWith(cleanId)) {
-        candidates.add(id);
-      }
-    }
-
-    // Also check index entries in case IDs differ
-    const indexPath = this.getIndexPath();
-    if (fs.existsSync(indexPath)) {
+      const physicalId = file.slice(0, -".json".length);
+      let raw: Record<string, unknown>;
       try {
-        const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && typeof raw.sessions === "object") {
-          for (const key of Object.keys(raw.sessions)) {
-            const entry = raw.sessions[key];
-            const sid = entry?.id || entry?.cleanId || key;
-            if (sid === cleanId || key === cleanId) {
-              return sid;
-            }
-            if (sid.startsWith(cleanId)) {
-              candidates.add(sid);
-            }
-          }
-        }
-      } catch {}
+        const parsed: unknown = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, file), "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        raw = parsed as Record<string, unknown>;
+      } catch {
+        if (physicalId === cleanId || physicalId.startsWith(cleanId)) matches.set(physicalId, physicalId === cleanId);
+        continue;
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const aliases = new Set([physicalId, raw.taskId, raw.sessionId, raw.id]
+        .filter((value): value is string => typeof value === "string" && value.length > 0)
+        .map(value => value.replace(/\.json$/, "")));
+      const exact = aliases.has(cleanId);
+      if (exact || [...aliases].some(alias => alias.startsWith(cleanId))) {
+        matches.set(physicalId, exact);
+      }
     }
-
-    const candidateList = Array.from(candidates).sort();
+    const exact = [...matches].filter(([, isExact]) => isExact).map(([physicalId]) => physicalId);
+    if (exact.length === 1) return exact[0];
+    const candidateList = [...matches.keys()].sort();
     if (candidateList.length === 1) {
       return candidateList[0];
     }
@@ -328,6 +465,7 @@ export class SessionManager {
         err instanceof CorruptStateError ||
         err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -339,6 +477,20 @@ export class SessionManager {
   /**
    * Recovers a session, validating candidate state on disk and detecting interrupted operations.
    */
+  /** Recover the same identity that was loaded before any surface changes its active session. */
+  public recoverLoadedSession(session: SessionData, options: TaskRecoveryOptions): TaskRecoveryResult {
+    if (!Array.isArray(session.messages)) throw new Error(`Session ${session.id} is unreadable: it has no message list.`);
+    const recovery = this.recoverSession(session.id, options);
+    if (!recovery) throw new Error(`Session ${session.id} could not be recovered from its durable state.`);
+    if (recovery.state.sessionId !== session.id || recovery.state.taskId !== session.taskId) {
+      throw new SessionIdentityMismatchError("The recovered session identity differs from the loaded record.");
+    }
+    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
+      throw new Error(`Session ${session.id} records a worktree binding that its durable state does not contain.`);
+    }
+    return recovery;
+  }
+
   public recoverSession(
     sessionId: string,
     options?: TaskRecoveryOptions
@@ -360,12 +512,14 @@ export class SessionManager {
       const workspacePath = this.workspacePathFromSessionFile(targetId);
       return this.stateManager.recoverTaskState(targetId, {
         ...options,
-        workspacePaths: workspacePath ? [workspacePath] : undefined,
+        workspacePaths: options?.workspacePaths ?? (workspacePath ? [workspacePath] : undefined),
       });
     } catch (err: any) {
       if (
         err instanceof CorruptStateError ||
+        err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -376,7 +530,9 @@ export class SessionManager {
 
   /**
    * RD-6: forks a saved session into a new id holding its conversation up to `atMessage` (default: all of it). The
-   * source is only read. The cut backs up to the last complete tool exchange. Compactions whose summary is still in the
+   * source is only read. A fork of the whole conversation keeps all of it except an unanswered tool exchange at the
+   * end; a partial cut backs up to the last complete tool exchange before the first broken one. `requested` is the
+   * point asked for, so a caller can tell the operator when `atMessage` is earlier. Compactions whose summary is still in the
    * kept conversation keep their record and archive lines (copied verbatim, so resume's audit still verifies them);
    * a compaction whose summary the cut removed is left out, rather than letting resume "undo" it into history the
    * operator did not choose. A bound source gets a new isolated worktree at the same branch and workspace snapshot.
@@ -384,7 +540,7 @@ export class SessionManager {
    * which a truncated fork never reached.
    */
   public forkSession(sourceId: string, options: { atMessage?: number; newId?: string } = {}): {
-    id: string; sourceId: string; atMessage: number; compactions: number; worktreePath?: string; branch?: string;
+    id: string; sourceId: string; atMessage: number; requested: number; compactions: number; worktreePath?: string; branch?: string;
   } {
     return withStateStoreGuard(this.sessionsDir, () => {
       const source = this.loadSession(sourceId);
@@ -392,42 +548,50 @@ export class SessionManager {
       const total = source.messages.length;
       const asked = options.atMessage ?? total;
       if (!Number.isInteger(asked) || asked < 1 || asked > total) throw new Error(`The fork point must be a whole number between 1 and ${total}.`);
-      const atMessage = completeExchangePrefix(source.messages, asked);
+      const atMessage = asked === total ? trimUnansweredTail(source.messages) : completeExchangePrefix(source.messages, asked);
+      if (!atMessage) throw new Error("Cannot fork before the first complete tool exchange.");
       const whole = atMessage === total;
       const messages = source.messages.slice(0, atMessage);
       const id = options.newId ?? this.generateSessionId();
       if (!/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") throw new Error("The new session id is not a safe persistence name.");
       if (this.stateManager.hasTaskState(id) || fs.existsSync(this.archivedHistoryPath(id))) throw new Error(`Session ${id} already exists.`);
 
-      let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string } | undefined;
-      const committed: string[] = Array.isArray((source.history as any)?.committedCompactions) ? (source.history as any).committedCompactions.filter((c: unknown): c is string => typeof c === "string") : [];
+      let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string; destination?: WorktreeDestination } | undefined;
+      const committed = forkCompactionIds(source.history);
       const read = this.readArchivedHistory(source.id, new Set(committed));
-      const kept = committed.filter((c) => {
-        const record = read.byCompaction?.get(c)?.record;
-        return !isCompactionRecord(record) || insertedBlockPresent(record, messages);
-      });
+      const kept = retainedCompactions(committed, read, messages, whole);
+      const legacyCount = Math.max(0, (source.history?.compactions ?? 0) - committed.length);
+      if ((!whole && legacyCount > 0) || ((legacyCount || source.history?.archivedMessages) && !read.messages.length)) {
+        throw new Error("Cannot establish the legacy compaction archive boundary.");
+      }
+      const compactions = kept.length + legacyCount;
       // The archive goes first: a record never names a compaction whose originals are not already on disk.
       const keep = new Set(kept);
       const lines: string[] = [];
       let archivedMessages = 0;
-      let raw = "";
-      try { raw = fs.readFileSync(this.archivedHistoryPath(source.id), "utf8"); } catch {}
+      const raw = read.messages.length ? fs.readFileSync(this.archivedHistoryPath(source.id), "utf8") : "";
       for (const line of raw.split("\n")) {
         if (!line.trim()) continue;
-        let parsed: { compactionId?: string };
-        try { parsed = JSON.parse(line); } catch { continue; }
+        const parsed: { compactionId?: string } = JSON.parse(line);
+        if (!whole && parsed.compactionId === undefined) {
+          throw new Error("Cannot determine a partial fork boundary for an untagged archive.");
+        }
         if (parsed.compactionId !== undefined && !keep.has(parsed.compactionId)) continue;
         lines.push(line);
         archivedMessages++;
       }
+      const history = { complete: compactions === 0 && !archivedMessages, compactions, archivedMessages, committedCompactions: kept };
       const at = new Date().toISOString();
       const archivePath = this.archivedHistoryPath(id);
       if (lines.length) this.assertSessionArchiveCapacity(lines);
       try {
         if (source.worktreeBinding) {
           const manager = new WorktreeManager(source.worktreeBinding.worktreePath);
-          const created = manager.createSessionForkWorktree(source.worktreeBinding, id);
-          forkWorktree = { manager, taskId: created.taskId, worktreePath: created.worktreePath, branch: created.branch, createdAt: new Date().toISOString() };
+          // The fork merges where its source merges: the destination recorded in the source binding, which a source
+          // written before destinations were recorded does not have.
+          const destination = readWorktreeDestination(source.worktreeBinding);
+          const created = manager.createSessionForkWorktree(source.worktreeBinding, id, destination);
+          forkWorktree = { manager, taskId: created.taskId, worktreePath: created.worktreePath, branch: created.branch, createdAt: new Date().toISOString(), ...(destination ? { destination } : {}) };
         }
         if (lines.length) appendLinesDurably(archivePath, lines);
         this.saveSessionLocked({
@@ -437,6 +601,8 @@ export class SessionManager {
           model: source.model,
           ...(source.endpoint ? { endpoint: source.endpoint } : {}),
           messages,
+          settledTurns: whole ? (source.settledTurns ?? source.contextInventory?.settledTurns ?? 0)
+            : messages.filter(message => message.role === "user" && message.settledTurn === true).length,
           ...(forkWorktree ? { worktreeBinding: {
             taskId: forkWorktree.taskId,
             worktreePath: forkWorktree.worktreePath,
@@ -444,13 +610,15 @@ export class SessionManager {
             createdAt: forkWorktree.createdAt,
             kind: "task" as const,
             bindingVersion: WORKTREE_BINDING_VERSION,
+            ...forkWorktree.destination,
           } } : {}),
-          history: { complete: kept.length === 0, compactions: kept.length, archivedMessages, committedCompactions: kept } as any,
+          history,
           ...(source.findings !== undefined ? { findings: source.findings } : {}),
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
           ...(whole && source.objective !== undefined ? { objective: source.objective } : {}),
-          forkedFrom: { sessionId: source.id, atMessage, at },
+          forkedFrom: { sessionId: source.id, atMessage, at,
+            ...(source.sandbox_mode === "dangerously_bypassed" || source.forkedFrom?.sourceBypass ? { sourceBypass: true as const } : {}) },
         }, undefined, forkWorktree ? WorkspacePath.fromSelectedWorkspace(forkWorktree.manager.getGitRoot()) : undefined);
       } catch (err) {
         if (this.stateManager.hasTaskState(id)) {
@@ -464,7 +632,7 @@ export class SessionManager {
         throw err;
       }
       return {
-        id, sourceId: source.id, atMessage, compactions: kept.length,
+        id, sourceId: source.id, atMessage, requested: asked, compactions,
         ...(forkWorktree ? { worktreePath: forkWorktree.worktreePath, branch: forkWorktree.branch } : {}),
       };
     });
@@ -552,13 +720,70 @@ export class SessionManager {
   }
 
   public getLatestSession(): SessionData | null {
-    const list = this.listSessions();
-    if (list.length === 0) return null;
-    return this.loadSession(list[0].id);
+    if (!fs.existsSync(this.sessionsDir)) return null;
+    const selected = this.currentSelectedWorkspace();
+    let previousIndex: SessionIndexData | undefined;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.getIndexPath(), "utf8"));
+      if (raw?.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)) previousIndex = raw;
+    } catch {}
+    const index = this.rebuildIndex();
+    const files = fs.readdirSync(this.sessionsDir)
+      .filter(SessionManager.isSessionRecordFile)
+      .map(file => ({ file, physicalId: file.slice(0, -".json".length), mtime: safeMtime(path.join(this.sessionsDir, file)) }))
+      .filter(entry => entry.mtime !== undefined)
+      .sort((a, b) => b.mtime! - a.mtime!);
+    for (const entry of files) {
+      let workspace: unknown;
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, entry.file), "utf8"));
+        workspace = raw?.workspacePath ?? raw?.workspace;
+      } catch {
+        workspace = index.sessions[entry.physicalId]?.workspace ?? previousIndex?.sessions?.[entry.physicalId]?.workspace;
+        if (!selected || (typeof workspace === "string" && selected.matches(workspace))) {
+          return this.loadSession(entry.physicalId);
+        }
+        continue;
+      }
+      if (selected && (typeof workspace !== "string" || !selected.matches(workspace))) continue;
+      return this.loadSession(entry.physicalId);
+    }
+    return null;
   }
 
   public getSessionsDir(): string {
     return this.sessionsDir;
+  }
+
+  /** Denied-approval records (`<id>.approvals.jsonl`): bounded, redacted, empty when none or unreadable. */
+  public readDeniedApprovals(sessionId: string): DeniedApprovalRecord[] {
+    return readDeniedApprovalRecords(this.sessionsDir, sessionId);
+  }
+
+  /**
+   * Removes one session: its record and every companion (messages, history archive, approvals, diff ledger, review
+   * files, `.diffs/`), then its index entry. The id must be a safe persistence name; nothing outside the store is touched.
+   * Returns false when nothing of that session existed.
+   */
+  public deleteSession(sessionId: string): boolean {
+    if (!isValidSessionPersistenceId(sessionId)) throw new Error("Session identity is not a safe persistence name");
+    return withStateStoreGuard(this.sessionsDir, () => {
+      const deleted = this.stateManager.deleteTaskState(sessionId);
+      try {
+        const indexPath = this.getIndexPath();
+        if (fs.existsSync(indexPath)) {
+          const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
+          if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && sessionId in raw.sessions) {
+            delete raw.sessions[sessionId];
+            raw.updatedAt = new Date().toISOString();
+            writePrivateFile(indexPath, JSON.stringify(raw, null, 2));
+          }
+        }
+      } catch {
+        // A stale index entry is rebuilt from the files on the next listing.
+      }
+      return deleted;
+    });
   }
 
   public getIndexPath(): string {
@@ -669,7 +894,9 @@ export class SessionManager {
     if (fs.existsSync(indexPath)) {
       try {
         const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && raw.version === 1 && typeof raw.sessions === "object") {
+        if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions) &&
+            Object.values(raw.sessions as Record<string, unknown>).every((entry: unknown) => entry !== null && typeof entry === "object" &&
+              "id" in entry && typeof entry.id === "string" && "cleanId" in entry && typeof entry.cleanId === "string" && "mtime" in entry && Number.isFinite(entry.mtime))) {
           index = raw as SessionIndexData;
         }
       } catch {
@@ -703,7 +930,7 @@ export class SessionManager {
         const fullPath = path.join(this.sessionsDir, file);
         try {
           const stat = fs.statSync(fullPath);
-          if (!existing || stat.mtimeMs > existing.mtime) {
+          if (!existing || stat.mtimeMs !== existing.mtime) {
             const content = fs.readFileSync(fullPath, "utf-8");
             const data = JSON.parse(content);
             index.sessions[cleanId] = {
@@ -718,7 +945,12 @@ export class SessionManager {
             };
             dirty = true;
           }
-        } catch {}
+        } catch {
+          if (existing) {
+            delete index.sessions[cleanId];
+            dirty = true;
+          }
+        }
       }
 
       if (dirty) {
@@ -748,7 +980,7 @@ export class SessionManager {
       return selected;
     }
     const value = raw?.workspacePath || raw?.workspace;
-    if (typeof value !== "string") throw new Error("Session record has no workspace identity");
+    if (typeof value !== "string") throw new SessionIdentityMismatchError("Session record has no workspace identity");
     if (selected.matches(value) && (!raw?.workspacePath || raw.workspacePath === selected.value) &&
         (!raw?.workspace || raw.workspace === selected.value)) {
       this.stateManager.setWorkspacePaths([selected]);
@@ -769,10 +1001,15 @@ export class SessionManager {
         return repository;
       }
     }
-    throw new Error("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
+    throw new SessionIdentityMismatchError("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
   }
 
   private currentSelectedWorkspace(): WorkspacePath | undefined {
     return this.selectedWorkspace?.();
   }
+}
+
+/** Select the newest conversation belonging to the selected workspace. */
+export function latestWorkspaceSessionId(sessions: Pick<SessionManager, "listSessions">, workspace: string): string | undefined {
+  return sessions.listSessions().find(session => path.resolve(session.workspace) === path.resolve(workspace))?.id;
 }

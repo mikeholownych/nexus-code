@@ -8,7 +8,7 @@ import { CheckpointManager } from "../src/checkpoint.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { SessionManager } from "../src/session.js";
-import { DurableStateManager, TaskStateWriteError } from "../src/core/state.js";
+import { DurableStateManager, TaskStateWriteError, type DurableTaskState } from "../src/core/state.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { writeProtectedTextFile } from "../src/core/persistence_protection.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
@@ -133,7 +133,7 @@ test("persisted session workspace cannot mint WorkspacePath provenance or expand
     }), "utf8");
     const selectedWorkspace = WorkspacePath.fromSelectedWorkspace(tempDir);
     const manager = new SessionManager(sessionsDir, () => selectedWorkspace);
-    assert.equal(manager.loadSession("forged"), null);
+    assert.throws(() => manager.loadSession("forged"), /Session workspace does not match/);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(otherWorkspace, { recursive: true, force: true });
@@ -156,7 +156,7 @@ test("caller-supplied WorkspacePath cannot override selected SessionManager or s
       id: "override-session",
       workspace: other,
       messages: [],
-    }, otherIdentity));
+    }, otherIdentity), /Session workspace identity is not selected by the application/);
     assert.equal(fs.existsSync(path.join(sessionsDir, "override-session.json")), false);
 
     const stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [selectedIdentity] });
@@ -200,7 +200,7 @@ test("legacy state with a classified identity fails recovery without writing a s
     }), "utf8");
 
     const manager = new DurableStateManager({ baseDir: tempDir });
-    assert.throws(() => manager.loadTaskState(secretTaskId));
+    assert.throws(() => manager.loadTaskState(secretTaskId), /Failed to read task state for/);
     assert.equal(fs.existsSync(originalPath), true);
     assert.equal(fs.readdirSync(tempDir).filter((name) => name.endsWith(".json")).length, 1);
     assert.equal(fs.readFileSync(originalPath, "utf8").includes(secretTaskId), true);
@@ -643,6 +643,116 @@ test("typed WorkspacePath may resolve only an UNCERTAIN path entropy finding", (
   }
 });
 
+test("goal journal preserves only validated worktree identities and still redacts other entropy", () => {
+  const root = fs.realpathSync(makeTempDir("nexus-pers002-goal-"));
+  const workspace = path.join(root, syntheticHighEntropyPathPart);
+  const other = path.join(root, `other-${syntheticHighEntropyPathPart}`);
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(other);
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: workspace });
+    execFileSync("git", ["config", "user.name", "fixture"], { cwd: workspace });
+    fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
+    execFileSync("git", ["add", "."], { cwd: workspace });
+    execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+    const identity = WorkspacePath.fromSelectedWorkspace(workspace);
+    const stateDir = path.join(root, "state");
+    const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
+    const snapshot = { worktreeRoot: workspace, branch: "main" };
+    manager.saveTaskState({
+      taskId: "goal-journal-protection",
+      sessionId: "goal-journal-protection",
+      id: "goal-journal-protection",
+      title: "goal journal protection",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalJournal: {
+        contract: { worktree: { worktreeRoot: workspace, branch: "main" } },
+        candidate: snapshot,
+        activeAttempt: { candidate: snapshot },
+        attempts: [{ candidate: snapshot }],
+        note: `opaque ${syntheticHighEntropyPathPart}`,
+      },
+    } as unknown as DurableTaskState);
+    const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, "goal-journal-protection.json"), "utf8"));
+    assert.equal(persisted.goalJournal.contract.worktree.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.activeAttempt.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.attempts[0].candidate.worktreeRoot, workspace);
+    assert.notEqual(persisted.goalJournal.note, `opaque ${syntheticHighEntropyPathPart}`);
+    assert.match(persisted.goalJournal.note, /REDACTED/);
+    assert.throws(() => manager.saveTaskState({
+      taskId: "goal-journal-unvalidated",
+      sessionId: "goal-journal-unvalidated",
+      id: "goal-journal-unvalidated",
+      title: "goal journal unvalidated path",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalJournal: { contract: { worktree: { worktreeRoot: other, branch: "main" } } },
+    } as unknown as DurableTaskState), TaskStateWriteError);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("goal progress preserves validated candidate ids and worktree identities while redacting unrelated entropy", () => {
+  const root = fs.realpathSync(makeTempDir("nexus-pers002-goal-progress-"));
+  const workspace = path.join(root, syntheticHighEntropyPathPart);
+  fs.mkdirSync(workspace);
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: workspace });
+    execFileSync("git", ["config", "user.name", "fixture"], { cwd: workspace });
+    fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
+    execFileSync("git", ["add", "."], { cwd: workspace });
+    execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+    const identity = WorkspacePath.fromSelectedWorkspace(workspace);
+    const stateDir = path.join(root, "state");
+    const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
+    const highEntropyCandidateId = "cand-79f044e125b781c6";
+    assert.ok(InformationFlowBoundary.getGlobalInstance().classifyText(highEntropyCandidateId).length > 0);
+    const candidate = { worktreeRoot: workspace, branch: "main", candidateId: highEntropyCandidateId };
+    manager.saveTaskState({
+      taskId: "goal-progress-protection",
+      sessionId: "goal-progress-protection",
+      id: "goal-progress-protection",
+      title: "goal progress protection",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalProgress: {
+        baseline: { candidate },
+        attempts: [{ candidate }],
+        note: `opaque ${syntheticHighEntropyPathPart}`,
+      },
+    } as unknown as DurableTaskState);
+    const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, "goal-progress-protection.json"), "utf8"));
+    assert.equal(persisted.goalProgress.baseline.candidate.candidateId, highEntropyCandidateId);
+    assert.equal(persisted.goalProgress.attempts[0].candidate.candidateId, highEntropyCandidateId);
+    assert.equal(persisted.goalProgress.baseline.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalProgress.attempts[0].candidate.worktreeRoot, workspace);
+    assert.notEqual(persisted.goalProgress.note, `opaque ${syntheticHighEntropyPathPart}`);
+    assert.match(persisted.goalProgress.note, /REDACTED/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("typed WorkspacePath does not exempt arbitrary high-entropy message content", () => {
   const root = makeTempDir("nexus-pers002-typed-payload-");
   const workspace = path.join(root, "workspace");
@@ -708,7 +818,7 @@ test("WorkspacePath rejects normalization changes and detects a changed symlink 
   fs.mkdirSync(targetB);
   fs.symlinkSync(targetA, alias, "dir");
   try {
-    assert.throws(() => WorkspacePath.fromSelectedWorkspace(`${alias}${path.sep}..${path.sep}selected-workspace`));
+    assert.throws(() => WorkspacePath.fromSelectedWorkspace(`${alias}${path.sep}..${path.sep}selected-workspace`), /Workspace identity must be normalized/);
     const identity = WorkspacePath.fromSelectedWorkspace(alias);
     const stateDir = path.join(root, "state");
     const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
@@ -798,7 +908,7 @@ test("selected WorkspacePath capability is immutable and rejects forged instance
       milestones: [],
       validationReceipts: [],
       messages: [],
-    } as any, [forged]));
+    } as any, [forged]), /Failed to write task state for 'unknown': Sensitive-data protection/);
     assert.equal(fs.existsSync(path.join(stateDir, "forged-workspace-capability.json")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

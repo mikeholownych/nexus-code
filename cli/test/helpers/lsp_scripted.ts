@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LspBridgeManager, type LspClient, type LspLimits, type LspServerSpec, type LspTimings } from "../../src/lsp.js";
 import { RustCoreBridge } from "../../src/tools.js";
+import { isAlive } from "./expected_errors.js";
 
 export const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "fake_lsp_scripted.mjs");
 
@@ -28,12 +29,7 @@ export const publish = (diagnostics: unknown[], uri = "$uri", extra: Record<stri
 export const progress = (kind: "begin" | "end", token = "analysis") => ({ method: "$/progress", params: { token, value: { kind } } });
 
 export const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return isAlive(pid);
 };
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
@@ -129,7 +125,7 @@ export function open(
   };
   const sync = async () => {
     const running = [...((mgr as any).clients as Map<string, LspClient>).values()].filter((c) => c.initialized);
-    for (const c of running) await c.sendRequest("test/sync", {}).catch(() => {}); // a server that just died has nothing more to log
+    for (const c of running) await c.sendRequest("test/sync", {}); // a server that just died has nothing more to log
   };
   const log = async () => {
     await sync();
