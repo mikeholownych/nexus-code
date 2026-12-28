@@ -165,21 +165,24 @@ test("a worktree-bound task stays resumable after a resumed turn checkpoints", a
   }
 });
 
-test("a worktree-bound task that ran without the sandbox still says so after a resume with it", async () => {
-  const fixture = makeWorktreeTask();
-  try {
-    const resumed = new AutonomousAgent(fixture.newConfig());
-    const states = resumed.getStateManager();
-    states.saveTaskState({ ...states.loadTaskState(fixture.taskId), sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
-    await resumed.recoverFromTaskState(fixture.taskId);
-    const checkpoint = resumed.checkpointDurableState("resumed turn finished");
-    assert.equal(checkpoint.worktreeBinding?.worktreePath, fixture.worktreePath);
-    assert.deepEqual([checkpoint.sandbox_mode, checkpoint.approvals_bypassed], ["dangerously_bypassed", true]);
-    resumed.shutdown();
-  } finally {
-    fixture.restore();
-  }
-});
+for (const bound of [true, false]) {
+  test(`a task ${bound ? "bound to a worktree" : "without a worktree"} that ran without the sandbox still says so after a resume with it`, async () => {
+    const fixture = makeWorktreeTask();
+    try {
+      const resumed = new AutonomousAgent(fixture.newConfig());
+      const states = resumed.getStateManager();
+      const { worktreeBinding, ...task } = states.loadTaskState(fixture.taskId);
+      states.saveTaskState({ ...task, ...(bound ? { worktreeBinding } : {}), sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
+      await resumed.recoverFromTaskState(fixture.taskId);
+      const checkpoint = resumed.checkpointDurableState("resumed turn finished");
+      assert.equal(checkpoint.worktreeBinding?.worktreePath, bound ? fixture.worktreePath : undefined);
+      assert.deepEqual([checkpoint.sandbox_mode, checkpoint.approvals_bypassed], ["dangerously_bypassed", true]);
+      resumed.shutdown();
+    } finally {
+      fixture.restore();
+    }
+  });
+}
 
 test("discarding a recovered worktree returns to the primary workspace", async () => {
   const fixture = makeWorktreeTask();
