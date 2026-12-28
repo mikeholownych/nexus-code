@@ -8,7 +8,7 @@ export async function readSecret(prompt: string): Promise<string> {
   const readline = await import("node:readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
   let muted = false;
-  (rl as any)._writeToOutput = (text: string) => { if (!muted || text.includes("\n")) process.stdout.write(muted ? "\n" : text); };
+  (rl as unknown as { _writeToOutput: (text: string) => void })._writeToOutput = (text: string) => { if (!muted || text.includes("\n")) process.stdout.write(muted ? "\n" : text); };
   return new Promise((resolve) => {
     rl.question(prompt, (answer) => { rl.close(); resolve(answer.trim()); });
     muted = true;
