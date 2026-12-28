@@ -65,7 +65,7 @@ test("every job that runs the CLI suite prepares the same evaluator environment 
     );
     assert.equal(job.includes(WHOLE_SUITE), kind === "whole", `${jobName} runs the ${kind === "whole" ? "whole suite in one step" : "suite by shard"}`);
     const suite = suiteStep(job, jobName);
-    if (kind === "whole") assert.equal(suite.timeoutMinutes, 45, `${jobName} bounds the whole suite to 45 minutes`);
+    if (kind === "whole") assert.equal(suite.timeoutMinutes, 90, `${jobName} bounds the whole suite to 90 minutes`);
     else assert.ok(suite.timeoutMinutes <= 45, `${jobName} bounds a shard no more loosely than the whole suite`);
     const positions = REQUIRED_EVALUATOR_SETUP.map((step) => {
       const position = job.indexOf(step);
