@@ -2607,7 +2607,7 @@
     },
     "verification path: write the project policy file, auto, operator approves": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",
-      "asked": "asked",
+      "asked": "operator-must-decide",
       "status": "COMPLETED",
       "success": true,
       "capabilityId": "fs_write",
@@ -2622,7 +2622,7 @@
     },
     "verification path: write the project policy file, auto, operator declines": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",
-      "asked": "asked",
+      "asked": "operator-must-decide",
       "status": "DENIED",
       "success": false,
       "capabilityId": "fs_write",

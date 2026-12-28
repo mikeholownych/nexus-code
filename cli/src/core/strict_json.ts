@@ -218,7 +218,7 @@ export function readHardenedFile(file: string, options: HardenedReadOptions): Ha
     const before = fs.lstatSync(file);
     if (before.isSymbolicLink()) throw new StrictJsonError("the file must not be a symbolic link");
     if (!before.isFile()) throw new StrictJsonError("the file must be a regular file");
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   } catch (error: any) {
     if (error instanceof StrictJsonError) throw error;
     if (error?.code === "ENOENT") return undefined;

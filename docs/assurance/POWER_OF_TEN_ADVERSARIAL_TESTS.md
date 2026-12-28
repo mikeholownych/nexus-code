@@ -5,6 +5,13 @@
 **Isolation:** tests/builds ran in `/home/mike/nexus-wt/power-of-ten-audit` with throwaway `HOME`/XDG locations and a worktree-local or temporary Cargo target. No live user workspace or production source was used.
 **Disposition meanings:** PASS means the expected enforcement was executed and observed; FAIL means a violation was reproduced; INCONCLUSIVE means setup/execution did not establish the result; NOT TESTED means no experiment was executed. Reading a test source is not a pass.
 
+## Targeted mutation evidence
+
+Safety-critical assertions require the isolated, commit-bound mutation gate
+in [Critical mutation testing](../CRITICAL_MUTATION_TESTING.md). Its results
+supplement adversarial scenarios. A passing source-controlled workflow cannot
+establish independent governance for AT-13.
+
 ## 1. Commands actually executed
 
 ### Rust tests

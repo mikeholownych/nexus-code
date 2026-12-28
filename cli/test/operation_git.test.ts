@@ -12,6 +12,7 @@ import {
   newOperationGitState,
   planOperationGit,
 } from "../src/core/operation_git.js";
+import { usableSandboxEngine } from "../src/core/verify.js";
 import { OperationRunner, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { newOperation, type DurableOperationState, type QualityCheckRun, type UnitRunResult, type WorkUnit } from "../src/core/operation.js";
 import { ResourceRegistry, type ResourceDescriptor } from "../src/core/resources.js";
@@ -246,6 +247,37 @@ test("candidate verification runs in a disposable checkout of the frozen candida
   assert.equal(fs.existsSync(path.join(p.baseDir, "quality-checks", pending.runId)), false, "temporary check worktree must be removed");
   assert.equal(fs.existsSync(path.join(prepared.workspace, "checked.txt")), true, "the agent-owned candidate checkout is not used as the verifier workspace");
 });
+
+for (const sandbox of [undefined, "bwrap"] as const) {
+  test(`a candidate check never runs Git settings its own command planted (${sandbox ?? "no sandbox"})`, { skip: sandbox !== undefined && usableSandboxEngine(sandbox) === undefined }, async () => {
+    const root = repo();
+    const p = plan(root, `candidate-check-planted-${sandbox ?? "none"}`);
+    const state = newOperationGitState(p);
+    ensureIntegrationWorktree(p, state);
+    const ops = new OperationGit(p, state, { sandbox });
+    const prepared = ops.prepareUnit(unit("u-planted"));
+    // The check command points the check worktree at a repository of its own whose configuration names a program.
+    fs.writeFileSync(path.join(prepared.workspace, "check.sh"), [
+      "set -e",
+      "git init -q planted",
+      "git --git-dir=planted/.git --work-tree=. add file.txt", // Git asks the program only when there is an index
+      `git -C planted config core.fsmonitor 'touch "${path.join(root, "escaped")}"; false'`,
+      "printf 'gitdir: planted/.git\\n' > .git",
+    ].join("\n") + "\n");
+    const candidate = ops.freezeCandidate("u-planted");
+    const definition = { id: "planted", purpose: "plants a repository", command: "sh check.sh", requirement: "required" as const, cwd: ".", timeoutMs: 10_000 };
+    const pending: QualityCheckRun = {
+      runId: "3d1f0f5e-6b0c-4f39-9d58-0f1f7f6f2f11", checkId: definition.id, required: true, applicability: "APPLICABLE",
+      command: definition.command, workingDirectory: definition.cwd, configurationSha256: "a".repeat(64),
+      tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+    };
+    const result = await ops.runFrozenCandidateCheck(pending, candidate, definition);
+    assert.equal(fs.existsSync(path.join(root, "escaped")), false, "the planted program must not run on the host");
+    assert.equal(result.outcome, "ERROR");
+    // In the sandbox the pointer is read-only, so only the planted repository beside it is left to refuse.
+    assert.match(result.failureReason ?? "", sandbox ? /planted is a repository nested inside the linked worktree/ : /changed ownership during verification; inspect it before cleanup/);
+  });
+}
 
 test("a test verifier that exits successfully without executing tests is not a passing candidate check", async () => {
   const root = repo();

@@ -42,6 +42,7 @@ import { UsageLedger } from "./usage.js";
 import { DOCTOR_EXIT, DOCTOR_SCHEMA_VERSION, doctorExitCode, renderDoctorJson, renderDoctorText, runDoctor, runRepairs } from "./doctor.js";
 import { promptWorkspaceTrust } from "./startup_trust.js";
 import { runFirstRunOnboarding } from "./first_run_onboarding.js";
+import { refreshSavedProviderManifestAtStart } from "./provider/handshake.js";
 import { isolateEvalCommandHome, runVersionedEvalCommand } from "./eval_cli.js";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
 import { formatDiagnosticForOutput } from "./ui.js";
@@ -64,7 +65,10 @@ function collectDeliverableFile(value: string, previous: string[] = []): string[
 /** Configuration errors (unknown provider, missing model or base URL) end the command with a message, not a trace. */
 function buildConfig(options: any): HarnessConfig {
   try {
-    return buildConfigOrThrow(options);
+    const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+    const config = buildConfigOrThrow(options, { dangerousBypass });
+    if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
+    return config;
   } catch (err: any) {
     console.error(pc.red(`Configuration error: ${formatDiagnosticForOutput(err)}`));
     process.exit(2);
@@ -263,6 +267,9 @@ async function maybeRunFirstRunOnboarding(options: any): Promise<void> {
     if (result.selected.kind === "local") {
       if (!options.endpoint) options.endpoint = result.selected.endpoint;
       if (!options.model && result.selected.model) options.model = result.selected.model;
+    } else if (result.selected.kind === "gateway") {
+      if (!options.provider) options.provider = result.selected.providerId;
+      if (!options.model && result.selected.model) options.model = result.selected.model;
     } else if (!options.provider) {
       options.provider = result.selected.providerId;
     }
@@ -314,6 +321,7 @@ async function startRepl(options: any): Promise<void> {
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
   if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
+  void refreshSavedProviderManifestAtStart(app.getAgent(), {}, (text) => console.error(pc.dim(text)));
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
@@ -435,6 +443,8 @@ program
   .option("-r, --resume [id]", "Resume previous session (defaults to latest if id omitted)")
   .option("--fork-session <id>", "Start in a new copy of the named session (the original is never changed; prints the new id)")
   .option("--fork-at <n>", "With --fork-session: copy only the first n messages (default: all)")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (edits, shell commands)")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -520,6 +530,8 @@ program
   .option("--planner-endpoint <url>", "Dedicated inference endpoint for planner model")
   .option("--coder-model <name>", "High-throughput model for surgical code implementation (Qwen 2.5 Coder)")
   .option("--coder-endpoint <url>", "Dedicated inference endpoint for coder model")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (edits, shell commands)")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -564,6 +576,8 @@ program
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--read-only", "Reject all mutating tool executions and commands")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (forces review mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
   .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
@@ -738,8 +752,10 @@ program
         emitEvent("result", { ...runJsonResult(result, cloud) });
       } else if (isJson) {
         console.log(JSON.stringify(runJsonResult(result, cloud), null, 2));
-      } else if (cloud.requests) {
-        console.error(pc.dim(UsageLedger.global().summary()!));
+      } else {
+        // `error` is what a thrown failure left behind; no turn output reports it, so plain text would exit silently.
+        if (result.error) console.error(pc.red(`Task failed: ${formatDiagnosticForOutput(result.error)}`));
+        if (cloud.requests) console.error(pc.dim(UsageLedger.global().summary()!));
       }
 
       app.shutdown();
@@ -1379,9 +1395,19 @@ program
   .option("--list", "List trusted workspaces")
   .action(async (target: string | undefined, options: any) => {
     const { listTrustedWorkspaces, setWorkspaceTrusted } = await import("./workspace_trust.js");
+    // A list that cannot be read or written is the operator's to fix: the reason, not a stack trace.
+    const attempt = <T>(action: () => T): T | undefined => {
+      try {
+        return action();
+      } catch (error) {
+        console.error(pc.red(`Error: ${formatDiagnosticForOutput(error)}`));
+        process.exitCode = 1;
+        return undefined;
+      }
+    };
     if (options.list) {
-      const list = listTrustedWorkspaces();
-      console.log(list.length ? list.join("\n") : "No trusted workspaces.");
+      const list = attempt(listTrustedWorkspaces);
+      if (list) console.log(list.length ? list.join("\n") : "No trusted workspaces.");
       return;
     }
     const ws = path.resolve(target ?? process.cwd());
@@ -1390,7 +1416,8 @@ program
       process.exitCode = 1;
       return;
     }
-    const real = setWorkspaceTrusted(ws, !options.remove);
+    const real = attempt(() => setWorkspaceTrusted(ws, !options.remove));
+    if (real === undefined) return;
     console.log(options.remove ? `No longer trusted: ${real}` : `Trusted: ${real}\nIts .mcp.json servers and plugins will be loaded (they run code from this workspace). Undo with \`nexus trust --remove\`.`);
   });
 

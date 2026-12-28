@@ -17,17 +17,17 @@ The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 a
 | GOAL3 | Merged: #1604 through #1609 | G07–G09 evidence |
 | GOAL4 | Merged: #1605 through #1609 | Installed G01–G10 |
 | RULES1 | Merged: #1388, #1390, #1391, #1558 | R01–R03 evidence |
-| RULES2, RULES3, RULES4 | Built in #1647 | Review, merge, R04–R10 evidence |
-| C1 | Built in #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Review, merge, measurement on more models |
+| RULES2, RULES3, RULES4 | Merged: #1647 | R04–R10 evidence |
+| C1 | Merged: #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Measurement on more models |
 | C2 | Local recovery merged | SSH recovery needs the Desktop host and moves with it. Installed qualification open |
 | C3, DX3, DX4 | Merged: #1598, #1600, #1596 | Acceptance cases |
-| M1, DM5, DX1, DX2 | Built in #1647 | Review, merge, installed terminal cases |
+| M1, DM5, DX1, DX2 | Merged: #1647 | Installed terminal cases |
 | M2 | Core merged: #1565 | Usage folding and suggestion promotion |
 | M3, Q1, Q3 | Merged: #1599, #1601, #1597 | Acceptance cases |
-| Q2 | Built in #1647 | Review, merge. The GitHub action does not pass `--ci` yet |
+| Q2 | Merged: #1647 | The GitHub action does not pass `--ci` yet |
 | DM1 | Merged: #1399, #1422, #1428–#1430, #1433 | Qualification |
 | DM2, DM4 | Merged with M2 and M3: #1565, #1599 | Exit checks at N−1, N and N+1 |
-| DM3 | Merged with C3: #1598. Working state built in #1647 | Review, merge, budget measurements |
+| DM3 | Merged with C3: #1598. Working state merged: #1647 | Budget measurements |
 | Frontier TUI WP-1–WP-5 | Merged: #1501 | Manual visual check |
 | Unbounded execution | Merged: #1387, #1594 | Qualification |
 | Runtime hardening | Merged: #1591, #1609 | Qualification |
@@ -69,6 +69,8 @@ Node 22 and 24 passed 12/12 security gates each. Build and two real merged Cyclo
 Security gates passed 11/11 on Node 22 and 24 including the real generator and four fixture cases. Both suites and the CLI build exited 0. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR165 CI follow-up** Job 153594514398 failed at byte 506 of the second inventory. Bring the staged Cargo root reference normalization forward from DR166 a48cee704 into #1462 to keep the isolation change reproducible on its own. Keep production edge checks and serial generation in DR166. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 0e1a4dc95. Security gates passed 11/11 per Node 22.24.0 and 24.11.1. Two generated inventories validated 140 components each and compared byte-identically at epoch 1700000000. CLI builds and combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. Hosted recheck pending.
+
+Optional remote execution is tracked in the [NXE implementation plan](../REMOTE_EXECUTION_PLAN.md). The owner included it in v1.4.2 on 2026-12-27. See the durability record for the remaining qualification gates.
 
 Start with [the release specification](SPEC.md). Ship one compatible Nexus release with the complete December 15 remediation scope. The implementation backlog is [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities), [five Frontier TUI polish packages](#frontier-tui-polish) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
 
@@ -486,3 +488,11 @@ Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe 
 - After publication, suspend affected distribution with owner authority, document impact and recovery, then use a new immutable version for corrections. Never retag.
 
 **[IN_PROGRESS - codex] [owner: codex] DR64 · D122–123** from `b8f23fc22`. Scope `core/src/runner.rs`, `cli/test/process_bounds_and_services.test.ts`, `docs/v1.4.2/PLAN.md` and DR64 evidence. Integrate after #1398 and #1405. Reap background children while the worker lives and distinguish cancellation and abnormal startup exits.
+
+## NXE durable execution scope
+
+The owner explicitly included NXE in v1.4.2 on 2026-12-27, superseding the
+separate-milestone decision. Draft PR #1672 remains unmerged. The persistent
+[NXE durability record](../REMOTE_EXECUTION_DURABILITY.md) tracks NXER findings,
+NXE-01 through NXE-08, evidence and blocked acceptance cells. Offline local
+fencing does not establish provider conformance or release readiness.

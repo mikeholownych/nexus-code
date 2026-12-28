@@ -38,14 +38,14 @@ function pathspecEnv(): NodeJS.ProcessEnv {
 
 /**
  * Host-side Git must not run in a worktree whose `.git` (or a nested repository) the sandboxed agent could have planted.
- * Returns the `--git-dir`/`--work-tree` pair to run Git against (empty for a plain repository), so a pointer rewritten
- * after this check is not re-read.
+ * Returns the arguments to put before the subcommand: no file-system monitor program, and for a linked worktree the
+ * `--git-dir`/`--work-tree` pair to run Git against, so a pointer rewritten after this check is not re-read.
  */
 export function trustedGitArgs(workspace: string): string[] {
   const checkout = verifyCheckout(workspace);
-  const reason = checkout.reason ?? (checkout.gitDir ? nestedRepositoryReason(workspace) : undefined); // and any repository planted below it
+  const reason = checkout.reason ?? nestedRepositoryReason(workspace); // and any repository planted below it
   if (reason) throw new UntrustedCheckoutError(workspace, reason, []);
-  return checkout.gitDir ? ["--git-dir", checkout.gitDir, "--work-tree", checkout.workTree!] : [];
+  return ["-c", "core.fsmonitor=false", ...(checkout.gitDir ? ["--git-dir", checkout.gitDir, "--work-tree", checkout.workTree!] : [])];
 }
 
 /** `git status` in `format` for the workspace's repository, without Nexus state. Throws when git fails. */

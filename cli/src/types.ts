@@ -132,6 +132,8 @@ export interface HarnessConfig {
   /** Operator approval-persistence settings (`[approval]` in nexus.toml; `retain_denied_diffs` defaults to true). */
   approval?: { retainDeniedDiffs?: boolean };
   yes?: boolean;             // Run non-interactively without confirmation prompts (forces auto mode)
+  /** Explicit operator CLI opt-in. Never loaded from workspace configuration. */
+  dangerouslyBypassApprovalsAndSandbox?: boolean;
   fullAccess?: boolean;      // Broad full-access mode executing without confirmation prompts (AUTH-007, AUTH-008)
   taskClass?: string;        // Routing hint sent to the gateway as X-Task-Class (e.g. "review", "architecture")
   plannerTaskClass?: string; // Same, for the planner client
@@ -207,6 +209,26 @@ export interface HarnessConfig {
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;
+  /** Optional fast/lightweight model alias discovered from `/.well-known/nexus-provider.json` (`profiles.fast`). */
+  fastModel?: string;
+  /** Optional provider manifest URL (`/.well-known/nexus-provider.json`) for background capability refresh. */
+  manifestUrl?: string;
+  /** Optional explicit TOFU SHA-256 TLS leaf certificate fingerprint pin for the configured endpoint. */
+  tlsPinnedFingerprint256?: string;
+  /** Provider-advertised durability hints from `/.well-known/nexus-provider.json`. */
+  durabilityHints?: {
+    firstTokenTimeoutMs?: number;
+    streamIdleTimeoutMs?: number;
+    supportsIdempotencyKey?: boolean;
+  };
+  /** Provider-advertised context/output capacity from `/.well-known/nexus-provider.json`. */
+  manifestCapabilities?: {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    tokenize?: boolean;
+    /** The fast model's own limits; what it does not give is as for the default model. */
+    fast?: { model: string; contextWindow?: number; maxOutputTokens?: number };
+  };
 }
 
 export type ModelRoutingRole = "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review";
@@ -220,6 +242,8 @@ export interface ModelRoute {
   revision?: string;
   apiKey?: string;
   credentialOrigin?: string;
+  /** Set up for the gateway's fast model, not by the operator: it follows the gateway's manifest. */
+  fromManifest?: true;
 }
 
 export interface ExecutionResult {

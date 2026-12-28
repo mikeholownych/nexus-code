@@ -548,7 +548,7 @@ test("the diff and stage helpers run against the verified Git directory and refu
   try {
     fs.writeFileSync(path.join(f.dir, "a.txt"), "edited in the worktree\n");
     assert.match(new HunkStager(f.dir).getUnstagedDiff(), /edited in the worktree/, "an intact linked worktree works");
-    assert.deepEqual(trustedGitArgs(f.dir).slice(0, 1), ["--git-dir"], "and runs against the verified directory");
+    assert.deepEqual(trustedGitArgs(f.dir).slice(0, 3), ["-c", "core.fsmonitor=false", "--git-dir"], "and runs against the verified directory, without a file monitor");
     const marker = plantRepository(f, "feat/stager", [`filter.plant.clean\u0000sh -c 'echo ran > @MARKER@; cat'`, `core.fsmonitor\u0000sh -c 'echo fsm > @MARKER@'`]);
     assert.throws(() => trustedGitArgs(f.dir), /not a trusted worktree/);
     assert.equal(new HunkStager(f.dir).getUnstagedDiff(), "", "nothing is diffed in a planted repository");

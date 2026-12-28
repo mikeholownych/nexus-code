@@ -12,6 +12,8 @@ node eval/score.mjs eval/out/<label>/results.jsonl          # markdown table; --
 node eval/score.mjs --pairs "$NEXUS_RESULTS" "$GOOSE_RESULTS" "$OPENCODE_RESULTS"
 ```
 
+For a public suite (Terminal-Bench) against a competitor on one model, see [terminal_bench/README.md](terminal_bench/README.md).
+
 ## Reviewed workflows deterministic regression assessment
 
 The v1.3.1 reviewed-workflow matrix in [claude_features_eval.test.ts](../cli/test/claude_features_eval.test.ts) runs in the

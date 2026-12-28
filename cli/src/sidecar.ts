@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
-import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
+import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError, providerKey } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, type ApprovalDecisionContext } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
@@ -145,6 +145,9 @@ import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
 import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { originOf } from "./providers.js";
+import { explicitOverrideMessage, refreshSavedProviderManifestAtStart, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import type { DiscoveryWaterfallOptions, TofuPromptContext } from "./provider/discovery.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
@@ -175,6 +178,8 @@ export interface SidecarOptions {
   historyFile?: string;
   /** Experimental features this sidecar offers; defaults to EXPERIMENTAL_FEATURES (tests inject a list). */
   experimentalFeatures?: readonly string[];
+  /** Where auto-discovery looks for servers, in place of the local network and the usual ports. */
+  discovery?: Pick<DiscoveryWaterfallOptions, "mdns" | "disableMdns" | "localhostCandidates">;
 }
 
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
@@ -241,6 +246,7 @@ export class SidecarServer {
   /** Title of the session record (the latest turn's prompt), kept by saves made outside a turn. */
   private sessionTitle?: string;
   private readonly startupProbeAbort = new AbortController();
+  private readonly discovery: SidecarOptions["discovery"];
   /** Why start-up found no usable provider (D-07); cleared when a later probe succeeds. A prompt re-checks it before a turn starts. */
   private providerProblem?: StartupEndpointProblem;
   /** The start-up probe in flight (at most 3 s); a prompt waits for it so it is gated like any later one. */
@@ -264,6 +270,7 @@ export class SidecarServer {
     this.app.getAgent().setApprovalMode(this.mode);
     this.onShutdown = options.onShutdown ?? (() => {});
     this.resume = options.resume;
+    this.discovery = options.discovery;
     this.fullHistoryReplay = options.fullHistoryReplay ?? false;
     this.sessionId = this.app.getSessionManager().generateSessionId();
     this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
@@ -319,6 +326,11 @@ export class SidecarServer {
         this.emit({ type: "notice", ...noProviderNotice(problem) });
       }
     }).catch(() => {});
+    void refreshSavedProviderManifestAtStart(this.app.getAgent(), {}, (text) => {
+      if (!this.shutdownPromise) this.emit({ type: "notice", text });
+    }).then((refreshed) => {
+      if (refreshed && !this.shutdownPromise) this.emitSessionState();
+    });
   }
 
   /** Resolves once no turn is running. */
@@ -500,6 +512,7 @@ export class SidecarServer {
         this.modelLists.get(command.id)?.abort();
         this.signIns.get(command.id)?.cancel();
         this.signIns.delete(command.id);
+        this.endpointSetups.get(command.id)?.abort();
         cancelLocalEndpointSetup(command.id);
         return;
       case "provider.local-cancel":
@@ -568,6 +581,13 @@ export class SidecarServer {
   /** Model-list fetches in flight, by request id: a new list, provider.cancel or shutdown stops them. */
   private modelLists = new Map<string, AbortController>();
 
+  /** Endpoint setups in progress, by request id: provider.cancel stops one, its open question included. */
+  private endpointSetups = new Map<string, AbortController>();
+  /** The search for a server that is in progress. A second one could replace what the first saved before the session moves to it. */
+  private discoverySetup?: AbortController;
+  /** Moves to another server that wait for the running turn to end, oldest first. */
+  private readonly pendingMoves = new Set<() => void>();
+
   private async modelsList(id: string): Promise<void> {
     // Only the newest list matters: the picker that asked for an older one is gone.
     for (const older of this.modelLists.values()) older.abort();
@@ -592,16 +612,84 @@ export class SidecarServer {
     if (r.ok) this.emitSessionState();
   }
 
+  private async promptTofuInSidecar(id: string, ctx: TofuPromptContext, signal: AbortSignal): Promise<boolean> {
+    return this.requestApproval(
+      `provider-tofu-${id}`,
+      signal,
+      DELIBERATE_APPROVAL,
+      {
+        action: ctx.prompt,
+        host: ctx.hostPort,
+        fingerprint: `SHA256:${ctx.fingerprint256}`,
+      },
+      true,
+    );
+  }
+
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
+    if (this.endpointSetups.has(id)) { // a cancel names a setup by its id; no result here, which would seem to end the first one
+      this.emit({ type: "error", id, code: "BAD_REQUEST", message: `A connection request with id ${id} is not finished. Use another id.` });
+      return;
+    }
+    if (method === "auto-discover" && this.discoverySetup) {
+      result(false, "Another search for a server is not finished. Answer its question, wait until the current turn ends, or cancel it.");
+      return;
+    }
+    const setup = new AbortController();
+    if (method === "auto-discover") this.discoverySetup = setup;
+    this.endpointSetups.set(id, setup);
+    const signal = AbortSignal.any([setup.signal, this.startupProbeAbort.signal]);
     try {
+      if (method === "auto-discover") {
+        const discovered = await runAutoDiscoveryHandshake({
+          ...this.discovery,
+          ignoreSavedConfig: true,
+          persistPlainLocalhost: true,
+          signal,
+          callbacks: {
+            onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx, signal),
+            onPromptUse: (request) =>
+              this.requestApproval(`provider-use-${id}`, signal, DELIBERATE_APPROVAL, { action: request.prompt, host: request.origin }, true),
+            ...(key ? { onPromptApiKey: async () => key } : {}),
+          },
+        });
+        if (discovered.status === "configured") {
+          const { providerId, endpoint, model, displayName } = discovered;
+          const adopted = await this.adoptEndpoint(displayName, { provider: providerId, endpoint, model, apiKey: providerKey(providerId) }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
+          return;
+        }
+        if (discovered.status === "configured_localhost") {
+          const { displayName, endpoint, model = "local-model" } = discovered.local;
+          const adopted = await this.adoptEndpoint(displayName, { endpoint, model }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
+          return;
+        }
+        const msg =
+          "message" in discovered
+            ? discovered.message
+            : discovered.status === "explicit_override"
+            ? explicitOverrideMessage(discovered.source)
+            : discovered.status === "untrusted_tls"
+              ? `TLS certificate at ${discovered.hostPort} was not trusted.`
+              : "No LAN or localhost inference provider was discovered.";
+        result(false, msg);
+        return;
+      }
       if (provider === "appliance" && method === "local-endpoint") {
         if (!endpoint) {
           result(false, "An endpoint URL is required.");
           return;
         }
-        const prepared = await prepareLocalEndpoint(this.app.getConfig(), endpoint, key ?? "", id);
+        const prepared = await prepareLocalEndpoint(
+          this.app.getConfig(),
+          endpoint,
+          key ?? "",
+          id,
+          (ctx) => this.promptTofuInSidecar(id, ctx, signal),
+        );
         if (!prepared.cancelled) result(prepared.ok, prepared.message);
         return;
       }
@@ -630,7 +718,50 @@ export class SidecarServer {
     } catch (err) {
       this.signIns.delete(id);
       result(false, String((err as Error).message ?? err));
+    } finally {
+      this.endpointSetups.delete(id);
+      if (this.discoverySetup === setup) this.discoverySetup = undefined;
     }
+  }
+
+  /**
+   * Moves the session to an endpoint the operator just accepted: they allowed task content to go there. A running turn
+   * keeps the server it started with, so the move waits for it. Returns false when the setup is cancelled before that.
+   */
+  private adoptEndpoint(name: string, target: EndpointTarget, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!this.activeTurn) {
+      this.moveToEndpoint(target);
+      return Promise.resolve(true);
+    }
+    this.emit({ type: "notice", text: `${name} is saved. This session moves to it when the current turn ends.` });
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => {
+        this.pendingMoves.delete(move);
+        resolve(false);
+      };
+      const move = () => {
+        signal.removeEventListener("abort", onAbort);
+        try {
+          this.moveToEndpoint(target);
+          resolve(true);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      this.pendingMoves.add(move);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private moveToEndpoint(target: EndpointTarget): void {
+    const origin = originOf(target.endpoint);
+    this.app.getAgent().setInferenceTarget({
+      ...target,
+      ...(target.apiKey && origin ? { credentialOrigin: origin } : {}),
+      authorizedDisclosureOrigins: [...new Set([...(this.app.getConfig().authorizedDisclosureOrigins ?? []), ...(origin ? [origin] : [])])],
+    });
+    this.emitSessionState();
   }
 
   private steerAck(id: string, status: SteerStatus, message: string, text?: string, attachment_ids?: string[]): void {
@@ -809,6 +940,9 @@ export class SidecarServer {
     void body(abort.signal)
       .catch((err) => this.emit({ type: "error", id, code: "INTERNAL", message: errorText(err) }))
       .finally(() => {
+        // Before anything else can start: the next turn, a queued one too, runs on the server that was chosen.
+        for (const move of [...this.pendingMoves]) move();
+        this.pendingMoves.clear();
         this.activeTurn = undefined;
         this.turnAbort = undefined;
         this.activeSpec = undefined;
@@ -1219,7 +1353,13 @@ export class SidecarServer {
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision, onApprovalContext));
     this.approvalTail = queued.catch(() => {});
-    return queued;
+    // A cancel also answers a question that still waits for another one. openApproval does not open it then.
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => resolve(false);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      queued.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
   }
 
   private openApproval(
@@ -1459,10 +1599,12 @@ export class SidecarServer {
       app: this.app,
       mode: () => this.app.getAgent().getApprovalMode(),
       setMode: (mode) => {
-        this.mode = mode as ApprovalMode;
-        this.app.getAgent().setApprovalMode(this.mode);
+        const agent = this.app.getAgent();
+        if (!agent.setApprovalMode(mode as ApprovalMode)) return false;
+        this.mode = agent.getApprovalMode();
         if (this.mode !== "auto") this.alwaysApprove = false;
         this.emitSessionState();
+        return true;
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
@@ -1659,6 +1801,7 @@ export class SidecarServer {
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
+        ...agent.bypassMarker(durableState),
         endpoint: persistableEndpoint(config.endpoint),
         messages,
         settledTurns: agent.getSettledTurns(),
@@ -2078,9 +2221,10 @@ export class SidecarServer {
       ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
-        sandbox: sandboxPostureText(sandboxInput),
+        sandbox: config.dangerouslyBypassApprovalsAndSandbox ? "dangerously_bypassed" : sandboxPostureText(sandboxInput),
         trusted,
         profile: describeSandboxPosture(sandboxInput).profile,
+        ...(config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       },
     };
   }
@@ -2113,6 +2257,15 @@ export class SidecarServer {
 /** The state without the snapshots only a client that negotiated may be sent. */
 const plainState = (event: SidecarEvent): SidecarEvent =>
   event.type === "session.state" ? { ...event, goal: undefined, rules: undefined, memory: undefined } : event;
+
+interface EndpointTarget {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+}
+
+const notAdopted = (name: string): string => `${name} is saved, but the setup was cancelled, so this session stays on its server.`;
 
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
@@ -2330,6 +2483,8 @@ export function createSidecarProgram(): Command {
     .option("--planner-endpoint <url>", "Inference endpoint for the planner model")
     .option("--coder-model <name>", "Model for code implementation")
     .option("--coder-endpoint <url>", "Inference endpoint for the coder model")
+    .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run without sandbox or approval prompts")
+    .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
     .option("--approve", "Require operator approval before edits and shell commands")
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -2382,7 +2537,9 @@ async function main(argv: string[]): Promise<void> {
   const options = program.opts();
   if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
-  const configured = buildConfig(options);
+  const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+  const configured = buildConfig(options, { dangerousBypass });
+  if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
   if (sandboxRefusal) throw new Error(sandboxRefusal);
   const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });

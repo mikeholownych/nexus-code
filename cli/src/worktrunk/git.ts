@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { envWithoutConfiguredHooks } from "../core/git_hook_guard.js";
-import { PATHSPEC_MODE_ENV, parseSubmoduleStatus, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
+import { MAX_POINTER_BYTES, PATHSPEC_MODE_ENV, parseGitfilePointer, parseSubmoduleStatus, programSettingReason, readSmallFile, redirectReason, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
 export { parseSubmoduleStatus, untrustedCheckoutReason };
 import { redactSecrets } from "../ui.js";
 
@@ -98,7 +98,7 @@ const LISTING_BUFFER = 256 * 1024 * 1024;
 export function nestedRepositoryReason(dir: string, depth = 0): string | undefined {
   const own = verifyCheckout(dir);
   if (own.reason) return own.reason;
-  if (!own.gitDir) return undefined;
+  if (!own.gitDir) return plantedSubmoduleReason(dir);
   if (depth > MAX_SUBMODULE_DEPTH) return `submodules are nested more than ${MAX_SUBMODULE_DEPTH} levels deep below ${dir}`;
   const candidates = new Set<string>();
   // Large trees: the listings can be long, and one that does not fit is a refusal, not a pass.
@@ -136,6 +136,61 @@ export function nestedRepositoryReason(dir: string, depth = 0): string | undefin
   return undefined;
 }
 
+/** The file type of a submodule in an index entry's mode. Git goes by the type and ignores what the other bits say. */
+const GITLINK_TYPE = 0o160000;
+const FILE_TYPE = 0o170000;
+/** Several million files; Git reads the index whole. */
+const MAX_INDEX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * The same question for an ordinary repository. Git runs in a submodule's own directory, with that repository's
+ * configuration, when it reports status or stages, and a sandboxed command can put a repository of its own in the index.
+ * Git itself lists the entries: reading the index here could miss one that Git sees.
+ */
+function plantedSubmoduleReason(dir: string, depth = 0): string | undefined {
+  let root = path.resolve(dir);
+  while (!fs.existsSync(path.join(root, ".git"))) {
+    if (path.dirname(root) === root) return undefined;
+    root = path.dirname(root);
+  }
+  const gitDir = fs.realpathSync(path.resolve(root, resolveGitDir(root)));
+  const indexes = fs.readdirSync(gitDir).filter((name) => name === "index" || name.startsWith("sharedindex."));
+  if (indexes.length === 0) return undefined;
+  for (const name of indexes) {
+    const stat = fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.size > MAX_INDEX_BYTES)) return `${path.join(gitDir, name)} is not a plain file of at most ${MAX_INDEX_BYTES} bytes`;
+  }
+  if (depth > MAX_SUBMODULE_DEPTH) return `submodules are nested more than ${MAX_SUBMODULE_DEPTH} levels deep below ${dir}`;
+  const listed = spawnSync("git", [...PINNED_GIT_FLAGS, "ls-files", "-s", "-z"], { cwd: root, env: baseEnv(), timeout: 30_000, maxBuffer: LISTING_BUFFER });
+  if (listed.status !== 0) return `the submodules of ${root} could not be listed`;
+  for (const entry of listed.stdout.toString("utf8").split("\0")) {
+    if ((Number.parseInt(entry, 8) & FILE_TYPE) !== GITLINK_TYPE) continue;
+    if (entry.includes("\uFFFD")) return `a submodule path below ${root} is not valid UTF-8; it cannot be checked for a planted repository`;
+    const sub = path.join(root, entry.slice(entry.indexOf("\t") + 1));
+    if (!fs.lstatSync(path.join(sub, ".git"), { throwIfNoEntry: false })) continue; // not initialised here
+    let subGitDir: string;
+    try { subGitDir = fs.realpathSync(path.resolve(sub, resolveGitDir(sub))); } catch { return `${path.join(sub, ".git")} could not be verified`; }
+    const redirect = redirectReason(subGitDir);
+    if (redirect) return redirect;
+    // The one hook that reporting a submodule's status can run; the others, which git-lfs also installs, need a command there.
+    const hook = path.join(subGitDir, "hooks", "post-index-change");
+    if (fs.lstatSync(hook, { throwIfNoEntry: false })) return `the submodule ${sub} has the Git hook ${hook}`;
+    const reason = programSettingReason(subGitDir) ?? plantedSubmoduleReason(sub, depth + 1);
+    if (reason) return reason;
+  }
+  return undefined;
+}
+
+/** The Git directory `<root>/.git` is or points to. Throws when it is neither a directory nor a plain pointer. */
+function resolveGitDir(root: string): string {
+  const dotGit = path.join(root, ".git");
+  if (fs.lstatSync(dotGit).isDirectory()) return dotGit;
+  const content = readSmallFile(dotGit, MAX_POINTER_BYTES);
+  const target = content === undefined ? undefined : parseGitfilePointer(content);
+  if (target === undefined) throw new Error(`${dotGit} is not a plain pointer file`);
+  return target;
+}
+
 /** Directories at or below `root` that hold a `.git`, and how many entries were read; undefined when `budget` runs out. */
 function gitDirectoriesBelow(root: string, budget: number, skip: ReadonlySet<string>): { repos: string[]; scanned: number; undecodable?: string } | undefined {
   const repos: string[] = [];
@@ -159,7 +214,8 @@ let hookEnvCache: { key: string; env: NodeJS.ProcessEnv } | undefined;
 
 function baseEnv(): NodeJS.ProcessEnv {
   // Computed per process-environment value: envWithoutConfiguredHooks spawns `git --version`.
-  const key = process.env.GIT_CONFIG_PARAMETERS ?? "";
+  // PATH counts: pinHostGit changes it, and the old value could still find a program in the workspace.
+  const key = JSON.stringify([process.env.PATH, process.env.GIT_CONFIG_PARAMETERS]);
   if (!hookEnvCache || hookEnvCache.key !== key) {
     hookEnvCache = { key, env: envWithoutConfiguredHooks(process.cwd(), SUPPRESSED_HOOK_EVENTS) };
   }

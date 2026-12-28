@@ -11,6 +11,7 @@
 import { after } from "node:test";
 import childProcess from "node:child_process";
 import { RustCoreBridge } from "../../src/tools.js";
+import { gateProbesSettled } from "../../src/worktrunk/gate_async.js";
 import { survivors, trackResource, clearTracked } from "./leak_registry.js";
 import { signalIfAlive } from "./expected_errors.js";
 
@@ -44,6 +45,8 @@ export function describeSurvivors(): string[] {
 queueMicrotask(() => {
   baselineTimers = activeTimers();
   after(async () => {
+    // A gate probe ends by itself, within its own time limit, and can outlast the grace below on a loaded host.
+    await gateProbesSettled();
     let lines = describeSurvivors();
     for (let i = 0; i < 20 && lines.length; i++) {
       await new Promise((r) => setTimeout(r, 100));

@@ -309,7 +309,7 @@ export function classifyHttpFailure(status: number, hints: ProviderHints = {}, b
 }
 
 const CONNECT_NEVER_COMPLETED = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
-const TLS_VERIFICATION = /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_ALTNAME_INVALID|ERR_SSL_)/;
+const TLS_VERIFICATION = /^(CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_ALTNAME_INVALID|ERR_TLS_CERT_PIN_MISMATCH|ERR_SSL_)/;
 
 export function isTlsVerificationError(chain: TransportCause[]): boolean {
   return chain.some((c) => Boolean(c.code && TLS_VERIFICATION.test(c.code)));

@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
 import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { assertRecognizedRemoteSchema, CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { assertRemoteExecutionEvolution, isRemoteExecutionTransition } from "./remote_execution_store.js";
 import { qualityReviewerRoleName } from "./roles.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
@@ -168,10 +169,16 @@ export class OperationStore {
   }
 
   private preflightFutureVersion(id: string): void {
-    const version = this.manager.readRawOperationSchemaVersion(id);
-    if (typeof version === "number" && Number.isInteger(version) && version > CURRENT_OPERATION_SCHEMA_VERSION) {
-      throw new UnsupportedOperationSchemaError(version);
-    }
+    withStateStoreGuard(this.manager.getBaseDir(), () => {
+      const version = this.manager.readRawOperationSchemaVersion(id);
+      if (typeof version === "number" && Number.isInteger(version) && version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        throw new UnsupportedOperationSchemaError(version);
+      }
+      if (version === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        const raw = JSON.parse(fs.readFileSync(this.manager.getStateFilePath(id), "utf8"));
+        assertRecognizedRemoteSchema(raw.operation);
+      }
+    });
   }
 
   has(id: string): boolean {
@@ -184,8 +191,40 @@ export class OperationStore {
     goalJournal?: GoalRecord | null,
     goalProgress?: GoalProgressState | null,
   ): void {
+    // Validate the previous revision and publish under the same store guard.
+    // A concurrent save must not pass validation against an older snapshot.
+    withStateStoreGuard(this.manager.getBaseDir(), () => this.saveLocked(op, objective, goalJournal, goalProgress));
+  }
+
+  /** Synchronous journal transactions share the publication guard with driver saves. */
+  remoteTransaction<T>(work: () => T): T {
+    return withStateStoreGuard(this.manager.getBaseDir(), work);
+  }
+
+  /** The driver owns scheduler fields. Remote transitions own their journal fields. */
+  saveDriverProgress(op: DurableOperationState): void {
+    this.remoteTransaction(() => {
+      const current = this.load(op.id);
+      if (current.nxeRemoteExecutions) {
+        op.schemaVersion = 28;
+        op.nxeRemoteExecutions = structuredClone(current.nxeRemoteExecutions);
+      }
+      this.save(op);
+    });
+  }
+
+  private saveLocked(
+    op: DurableOperationState,
+    objective?: NonNullable<DurableTaskState["objective"]>,
+    goalJournal?: GoalRecord | null,
+    goalProgress?: GoalProgressState | null,
+  ): void {
+    const remoteTransition = isRemoteExecutionTransition(op);
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
+    // This holds for every writer: an ordinary resume can open a record that has remote executions.
+    if (op.status === "COMPLETE" && op.nxeRemoteExecutions?.length)
+      throw new Error("Remote execution requires independently verified completion");
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
     const existing = this.manager.hasTaskState(op.id) ? this.manager.loadTaskState(op.id) : undefined;
     let journal = existing ? readGoalJournalField(existing) : null;
@@ -209,16 +248,20 @@ export class OperationStore {
     // A newer operation document is never overwritten by an older build. Writing over it would destroy the only copy
     // a later build can read, which is exactly what the load gate refuses to do.
     const onDisk = existing?.operation?.schemaVersion;
-    if (typeof onDisk === "number" && onDisk > CURRENT_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(onDisk);
+    if (typeof onDisk === "number" && onDisk > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(onDisk);
     if (existing?.operation) {
       // Compare current schema shapes so an additive migration does not look
       // like evidence removal or rewriting.
       assertQualityEvidenceAppendOnly(migrateOperationState(existing.operation), op);
+      if (onDisk === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION && op.schemaVersion !== REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        throw new Error("Remote execution schema cannot be downgraded");
+      }
+      assertRemoteExecutionEvolution(migrateOperationState(existing.operation), op, remoteTransition);
     }
     // A v1.0.0 operation document is upgraded by this write. Keep the record this build cannot re-create, once,
     // before the first v2 write, so an operator can diff or restore it. The envelope's own migration backup is a
     // different file and a different concern.
-    if (existing?.operation && needsMigrationBackup(onDisk)) {
+    if (existing?.operation && (needsMigrationBackup(onDisk) || onDisk !== op.schemaVersion)) {
       this.backupBeforeMigration(op.id, typeof onDisk === "number" ? onDisk : LEGACY_OPERATION_SCHEMA_VERSION);
     }
     const state: DurableTaskState = {
@@ -269,16 +312,20 @@ export class OperationStore {
   saveGoalJournal(id: string, journal: GoalRecord): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal journal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    this.migrateGoalDocument(state);
-    const previous = readGoalJournalField(state);
-    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
-        || validated.record.revision < previous.revision
-        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
-      throw new Error("Goal journal identity or revision changed");
-    writeGoalJournalField(state, validated.record);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.record;
+    // The operation lock does not cover remote journal writers. Hold the
+    // publication guard from the read through the write as ordinary saves do.
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      this.migrateGoalDocument(state);
+      const previous = readGoalJournalField(state);
+      if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+          || validated.record.revision < previous.revision
+          || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+        throw new Error("Goal journal identity or revision changed");
+      writeGoalJournalField(state, validated.record);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.record;
+    });
   }
 
   /** The durable GOAL2 progress state for an operation, or undefined for a legacy goal. A corrupt state fails closed. */
@@ -295,29 +342,33 @@ export class OperationStore {
   saveGoalProgress(id: string, progress: GoalProgressState): GoalProgressState {
     const validated = validateGoalProgressState(progress);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal progress for '${id}': ${validated.reason}`);
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    this.migrateGoalDocument(state);
-    if (validated.state.goalId !== id) throw new Error("Goal progress identity mismatch");
-    writeGoalProgressField(state, validated.state);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.state;
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      this.migrateGoalDocument(state);
+      if (validated.state.goalId !== id) throw new Error("Goal progress identity mismatch");
+      writeGoalProgressField(state, validated.state);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.state;
+    });
   }
 
   /** Atomically publish the sealed journal with the updated objective ledger in one task-state write. */
   saveGoalSeal(id: string, journal: GoalRecord, objective: NonNullable<DurableTaskState["objective"]>): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    state.objective = objective;
-    this.migrateGoalDocument(state);
-    const previous = readGoalJournalField(state);
-    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
-        || validated.record.revision < previous.revision
-        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
-      throw new Error("Goal journal identity or revision changed");
-    writeGoalJournalField(state, validated.record);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.record;
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      state.objective = objective;
+      this.migrateGoalDocument(state);
+      const previous = readGoalJournalField(state);
+      if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+          || validated.record.revision < previous.revision
+          || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+        throw new Error("Goal journal identity or revision changed");
+      writeGoalJournalField(state, validated.record);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.record;
+    });
   }
 
   /**
@@ -437,7 +488,7 @@ export class OperationStore {
       }
       if (!raw.operation) throw new Error(`Task ${id} is not an operation`);
       const opVersion = raw.operation.schemaVersion;
-      if (typeof opVersion === "number" && Number.isInteger(opVersion) && opVersion > CURRENT_OPERATION_SCHEMA_VERSION) {
+      if (typeof opVersion === "number" && Number.isInteger(opVersion) && opVersion > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
         throw new UnsupportedOperationSchemaError(opVersion);
       }
       const protectedRecord = redactTaskStateForPersistence(raw as DurableTaskState, [this.workspace]);

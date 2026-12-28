@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "1.4.1-rc.2"
+version = "1.4.2-rc.1"
 dependencies = [
  "clap",
  "crossterm",

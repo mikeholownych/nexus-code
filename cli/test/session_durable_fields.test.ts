@@ -45,6 +45,7 @@ function fixture(prefix: string) {
     getHistoryCompleteness: () => ({ complete: true, compactions: 0, archivedMessages: 0 }),
     getWorkspacePathIdentity: () => WorkspacePath.fromSelectedWorkspace(workspace),
     getLastTurnResult: () => undefined,
+    bypassMarker: () => ({}),
   });
   return { root, workspace, manager, operation, providerRecovery, changeBaseline, durableState, agent, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }

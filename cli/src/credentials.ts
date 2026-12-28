@@ -23,6 +23,7 @@ import {
   getKeychainSecret,
   keychainAccountFor,
   readConfigEnvSecret,
+  readConfigEnvSecretOrThrow,
   readApiKey,
   removeConfigEnvSecret,
   setKeychainSecret,
@@ -550,6 +551,66 @@ function removeCredentialUnlocked(providerId: string): boolean {
 
 export function saveCredential(providerId: string, credential: StoredCredential): void {
   withCredentialStoreGuard(() => saveCredentialUnlocked(providerId, credential));
+}
+
+/**
+ * Saves an API key like saveCredential. Returns a function that puts back what Nexus held for the provider before, unless
+ * another process has saved or removed the credential since.
+ */
+export function replaceCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): () => void {
+  let earlier: StoredCredential | undefined;
+  withCredentialStoreGuard(() => {
+    earlier = ownCredential(providerId);
+    saveCredentialUnlocked(providerId, credential);
+  });
+  return () => withCredentialStoreGuard(() => {
+    if (!holdsCredential(providerId, credential)) return;
+    const envVar = providerDefinition(providerId)?.credentialEnv;
+    if (earlier) saveCredentialUnlocked(providerId, earlier);
+    // The key went to config.env because there is no keychain, so a removal must not ask the keychain to confirm it.
+    else if (envVar && !readStore().providers[providerId]) removeConfigEnvSecret(envVar, credentialStorageHome());
+    else removeCredentialUnlocked(providerId);
+  });
+}
+
+/**
+ * What Nexus itself holds for the provider: its store, or config.env where no keychain is available. Throws when a key is
+ * there but cannot be read, so that it is not taken for one that is gone.
+ */
+function ownCredential(providerId: string): StoredCredential | undefined {
+  const record = readStore().providers[providerId];
+  if (record) {
+    const held = hydrateRecord(record, providerId)?.credential;
+    if (!held && isKeychainApiReference(record, providerId) && getKeychainSecret(record.account, keychainOptions()).status !== "not_found") {
+      throw new Error("The earlier key cannot be read from the keychain, so it was not replaced.");
+    }
+    return held;
+  }
+  const envVar = providerDefinition(providerId)?.credentialEnv;
+  let key: string | undefined;
+  try {
+    key = envVar && readConfigEnvSecretOrThrow(envVar, credentialStorageHome());
+  } catch (error) {
+    throw new Error(`The earlier key cannot be read, so it was not replaced: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return key ? { type: "api", key, savedAt: now() } : undefined;
+}
+
+/** Whether `credential` is still the one held. Throws when the keychain or config.env does not give the key to compare. */
+function holdsCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): boolean {
+  const record = readStore().providers[providerId];
+  if (!record) {
+    const envVar = providerDefinition(providerId)?.credentialEnv;
+    try {
+      return envVar !== undefined && readConfigEnvSecretOrThrow(envVar, credentialStorageHome()) === credential.key;
+    } catch (error) {
+      throw new Error(`The saved key cannot be read, so it was left as it is: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (record.savedAt !== credential.savedAt) return false;
+  const held = hydrateRecord(record, providerId)?.credential;
+  if (!held) throw new Error("The saved key cannot be read, so it was left as it is.");
+  return held.type === "api" && held.key === credential.key;
 }
 
 /** Removes Nexus's own credential; connections owned by other clients or the environment are untouched. */

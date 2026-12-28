@@ -229,7 +229,7 @@ function compareText(left: string, right: string): number {
 
 function gitBuffer(workspace: string, args: readonly string[]): Buffer {
   try {
-    return execFileSync("git", ["-C", workspace, ...args], {
+    return execFileSync("git", ["-c", "core.fsmonitor=false", "-C", workspace, ...args], {
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 30_000,

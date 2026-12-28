@@ -63,6 +63,8 @@ export interface SessionData extends DurableTaskState {
   id: string;
   workspace: string;
   model: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
   sessionAttachments?: Record<string, string>;
   settledTurns?: number;
 }
@@ -311,6 +313,7 @@ export class SessionManager {
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...((session.sandbox_mode === "dangerously_bypassed" || previous?.sandbox_mode === "dangerously_bypassed") ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       ...(Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0 ? { settledTurns: session.settledTurns } : {}),
       ...(session.sessionAttachments ? { sessionAttachments: Object.fromEntries(
         Object.entries(session.sessionAttachments).filter(([id, value]) =>
@@ -614,7 +617,8 @@ export class SessionManager {
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
           ...(whole && source.objective !== undefined ? { objective: source.objective } : {}),
-          forkedFrom: { sessionId: source.id, atMessage, at },
+          forkedFrom: { sessionId: source.id, atMessage, at,
+            ...(source.sandbox_mode === "dangerously_bypassed" || source.forkedFrom?.sourceBypass ? { sourceBypass: true as const } : {}) },
         }, undefined, forkWorktree ? WorkspacePath.fromSelectedWorkspace(forkWorktree.manager.getGitRoot()) : undefined);
       } catch (err) {
         if (this.stateManager.hasTaskState(id)) {

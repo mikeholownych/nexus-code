@@ -808,7 +808,7 @@ export function externalInputsContentIdentity(workspace: string): string {
 
 /** The git index (staged entries and their blob ids): staging a change is a state change even when files are unchanged. */
 export function gitIndexIdentity(workspace: string): string {
-  const out = execFileSync("git", ["diff", "--cached", "--raw", "--no-renames", "--abbrev=40", "-z"], {
+  const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--cached", "--raw", "--no-renames", "--abbrev=40", "-z"], {
     cwd: workspace,
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "ignore"],

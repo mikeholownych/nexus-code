@@ -183,20 +183,24 @@ export function captureChildMemory(workspace: string, role: string, batch?: obje
   const allowance: ChildMemoryAllowance = Object.freeze({ categories: Object.freeze(categories),
     paths, pathCompatible, allowUnscoped: allowUnscoped && pathCompatible, stage, stageCompatible, host, tools: Object.freeze(tools), maxTokens, write, pinnedOnly });
   const currentHost = os.hostname();
-  const eligible = parent.entries.filter(e => Boolean(parent.scope) && !e.invalidScope && allowance.pathCompatible && allowance.categories.includes(categoryFor(e)) &&
+  const eligible = parent.entries.filter(e => !e.invalidScope && allowance.pathCompatible && allowance.categories.includes(categoryFor(e)) &&
     (!allowance.pinnedOnly || e.pinned) &&
     allowance.stageCompatible && (!e.stages.length || (allowance.stage !== undefined && e.stages.includes(allowance.stage))) &&
     (!e.hosts.length || e.hosts.includes(allowance.host)) &&
     (!e.tools.length || e.tools.some(tool => allowance.tools.includes(tool))) &&
     pathAllowed(e.paths, allowance.paths, allowance.allowUnscoped) && allowance.host === currentHost);
   let usedBytes = Buffer.byteLength("### Parent memory snapshot (unverified, not evidence)\n", "utf8");
-  const entries = Object.freeze(eligible.filter(e => {
+  const fitting = Object.freeze(eligible.filter(e => {
     const bytes = Buffer.byteLength(`- [${categoryFor(e)}] ${e.key}: ${e.value}\n`, "utf8");
     if (usedBytes + bytes > allowance.maxTokens) return false;
     usedBytes += bytes;
     return true;
   }));
-  const id = hash([parent.revision, role, allowance, entries]);
+  // Identifies the memory this child may be given. The workspace fingerprint is left out: it moves with any write, and on
+  // macOS it is unavailable once there is an untracked file. `revision` covers it and is checked separately
+  // (assertChildMemoryCurrent). Without a fingerprint the entries are withheld, which only narrows what was admitted.
+  const id = hash([workspace, role, allowance, fitting]);
+  const entries = parent.scope ? fitting : Object.freeze([]);
   return Object.freeze({ workspace, role, scope: parent.scope, revision: parent.revision, allowance, entries,
     id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]),
     usedTokens: entries.length ? usedBytes : 0, omitted: eligible.length - entries.length });

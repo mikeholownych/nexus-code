@@ -63,6 +63,50 @@ export interface StreamParser {
 }
 
 /**
+ * Makes an abort end a pending `reader.read()` and release the connection. Aborting the `fetch` is not enough: on
+ * Node 22 a request made with `redirect: "error"` can lose its link to the signal once garbage collection runs, and a
+ * read waiting on a quiet stream then never ends. Call the returned function when reading is over.
+ */
+export function cancelOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined): () => void {
+  if (!signal) return () => {};
+  const onAbort = () => {
+    reader.cancel(signal.reason).catch(() => {});
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return () => signal.removeEventListener("abort", onAbort);
+}
+
+/**
+ * Reads a whole Fetch response body as text or JSON until `signal` aborts. The body is read here and not through
+ * `res.text()` or `res.json()`: those lock the stream, so an abort could not cancel it and the connection stayed open.
+ */
+export function readResponseBodyWithSignal(res: Response, as: "json", signal: AbortSignal): Promise<unknown>;
+export function readResponseBodyWithSignal(res: Response, as: "text", signal: AbortSignal): Promise<string>;
+export async function readResponseBodyWithSignal(res: Response, as: "json" | "text", signal: AbortSignal): Promise<unknown> {
+  if (!res.body) {
+    signal.throwIfAborted();
+    return res[as]();
+  }
+  const reader = res.body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    stopCancelling();
+  }
+  text += decoder.decode();
+  return as === "json" ? JSON.parse(text) : text;
+}
+
+/**
  * Finish consuming a stream after a provider-reported error event before surfacing the error. A provider error is
  * terminal for the stream's application data, but the HTTP response may still be sending its final frame; canceling
  * mid-response tears down a keep-alive connection that a recovery replay could otherwise reuse cleanly. Returns true
@@ -94,6 +138,7 @@ export async function readSse(
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let name: string | undefined;
@@ -148,6 +193,8 @@ export async function readSse(
       try { await reader.cancel(); } catch {}
     }
     throw err;
+  } finally {
+    stopCancelling();
   }
 }
 

@@ -14,9 +14,18 @@ This section is for anyone outside the maintainer's own workflow. Below it, "Bui
 # Maintainer agents
 The sections below are the maintainer's process. "Build and test" and "Release branches" also apply to external contributors.
 
+## Critical mutation qualification
+
+For safety-critical changes, maintain targeted mutations against production
+enforcement paths and run the mandatory gate described in
+[Critical mutation testing](docs/CRITICAL_MUTATION_TESTING.md). Require all
+designated critical cases to be killed. Invalid, blocked and surviving cases
+cannot establish acceptance. Obtain independent review of the harness,
+registry, assertions and exact-head CI evidence.
+
 ## Build and test
 - Build: `make build` (core, then `tsc` in `cli/`). Everything: `make test`; the CI-equivalent run: `make test-ci`. Lint the core with `cargo clippy`; `cli/` has no lint script, `npm --prefix cli run build` type-checks it.
-- One TypeScript test file: `cd cli && HOME=$(mktemp -d) node --import tsx --test test/<name>.test.ts`. A throwaway `HOME` is mandatory: a test that touched the real `HOME` once overwrote `~/.config/nexus/config.env`.
+- One TypeScript test file: `cd cli && node scripts/run_tests.mjs test/<name>.test.ts`. The runner gives the test a throwaway `HOME` and keeps it away from your keyring (the D-Bus session). A throwaway `HOME` is mandatory: a test that touched the real `HOME` once overwrote `~/.config/nexus/config.env`.
 - Done = the affected test files pass, plus `tsc` for TypeScript changes. CI is the arbiter; a failure that appears only locally comes from host state first (an unbuilt `cli/dist` or Rust core, a stray `/tmp/.git`), so rule that out before calling it a defect.
 - Test-runner or process-handling changes run on Node 22 and 24: the two emit different `node:test` events.
 - Rust builds use an isolated `CARGO_TARGET_DIR` per worktree.

@@ -898,43 +898,99 @@ case ":$PATH:" in *":$BIN_DIR:"*) note "PATH already includes $BIN_DIR" ;; *) mo
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
-# Report a missing sandbox now rather than at the first session, and offer to install it. The same system directories
-# Nexus trusts are checked. This is the only step that can use sudo, and it runs only after an explicit yes.
-offer_sandbox_install() {
-  for d in /usr/bin /bin /usr/sbin /sbin; do
-    if [ -x "$d/bwrap" ]; then return 0; fi
-  done
-  warn "Bubblewrap (bwrap) is not installed. It is the default sandbox; without it, v1.4.2 and later start only with --sandbox docker or --sandbox none."
-  as_root="sudo "
-  if [ "$(id -u)" -eq 0 ]; then as_root=; fi
-  if command -v apt-get >/dev/null 2>&1; then sandbox_cmd="${as_root}apt-get update && ${as_root}apt-get install -y bubblewrap"
-  elif command -v dnf >/dev/null 2>&1; then sandbox_cmd="${as_root}dnf install -y bubblewrap"
-  elif command -v pacman >/dev/null 2>&1; then sandbox_cmd="${as_root}pacman -S bubblewrap"
-  elif command -v zypper >/dev/null 2>&1; then sandbox_cmd="${as_root}zypper install bubblewrap"
-  else note "Install the bubblewrap package with your package manager."; return 0
-  fi
-  # Ask only a person at a terminal. Under `curl | sh` stdin is this script, so the answer and the package manager's
-  # input come from /dev/tty.
-  if [ -n "${CI:-}" ] || [ ! -t 2 ] || ! (: </dev/tty) 2>/dev/null || { [ -n "$as_root" ] && ! command -v sudo >/dev/null 2>&1; }; then
-    note "Install it: $sandbox_cmd"
-    return 0
-  fi
-  printf '  Install it now? This runs: %s [y/N] ' "$sandbox_cmd" >&2
+# Report a missing or blocked sandbox now rather than at the first session, and offer to fix it. The same system
+# directories Nexus trusts are checked. These are the only steps that can use sudo, and each runs only after an explicit yes.
+sandbox_as_root="sudo "
+if [ "$(id -u)" -eq 0 ]; then sandbox_as_root=; fi
+# Ask only a person at a terminal who can run the commands. Under `curl | sh` stdin is this script, so the answer and
+# the commands' input come from /dev/tty.
+sandbox_can_ask() {
+  [ -z "${CI:-}" ] && [ -t 2 ] && (: </dev/tty) 2>/dev/null && { [ -z "$sandbox_as_root" ] || command -v sudo >/dev/null 2>&1; }
+}
+sandbox_confirm() {
+  printf '  %s [y/N] ' "$1" >&2
   answer=
   read -r answer </dev/tty || printf '\n' >&2
-  case "$answer" in
-    y|Y|yes|Yes|YES) ;;
-    *) note "Not installed. To install it later: $sandbox_cmd"; return 0 ;;
-  esac
+  case "$answer" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
+}
+sandbox_find() {
+  sandbox_bwrap=
+  for d in /usr/bin /bin /usr/sbin /sbin; do
+    if [ -x "$d/bwrap" ]; then sandbox_bwrap=$d/bwrap; return 0; fi
+  done
+  return 1
+}
+offer_sandbox_install() {
+  if sandbox_find; then return 0; fi
+  warn "Bubblewrap (bwrap) is not installed. It is the default sandbox; without it, v1.4.2 and later start only with --sandbox docker or --sandbox none."
+  if command -v apt-get >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}apt-get update && ${sandbox_as_root}apt-get install -y bubblewrap"
+  elif command -v dnf >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}dnf install -y bubblewrap"
+  elif command -v pacman >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}pacman -S bubblewrap"
+  elif command -v zypper >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}zypper install bubblewrap"
+  else note "Install the bubblewrap package with your package manager."; return 0
+  fi
+  if ! sandbox_can_ask; then note "Install it: $sandbox_cmd"; return 0; fi
+  if ! sandbox_confirm "Install it now? This runs: $sandbox_cmd"; then note "Not installed. To install it later: $sandbox_cmd"; return 0; fi
   # Nexus itself is already installed, so a failure here is reported and does not fail the installer.
-  if sh -c "$sandbox_cmd" </dev/tty >&2; then good "Installed Bubblewrap"
+  # The package manager asks its own question and its exit status may not show a no, so look for bwrap itself.
+  if sh -c "$sandbox_cmd" </dev/tty >&2 && sandbox_find; then good "Installed Bubblewrap"
   else warn "Bubblewrap was not installed. To try again: $sandbox_cmd"
+  fi
+}
+# Whether bwrap can create a sandbox here; it prints why not. A bwrap that is stuck, or ignores the first signal, is killed
+# so that it cannot hold up the installer. offer_sandbox_profile checks that `timeout` exists.
+# `</dev/null`: under `curl | sh`, stdin is the rest of this script.
+sandbox_probe() {
+  LC_ALL=C timeout -k 2 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
+}
+# Ubuntu 23.10 and newer let AppArmor refuse an installed bwrap. Offer the profile Ubuntu ships for it, with the steps
+# `nexus doctor` prints (cli/src/sandbox_guidance.ts, which explains the `sed`). Any other failure is left to `nexus doctor`.
+offer_sandbox_profile() {
+  sandbox_find || return 0
+  [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
+  command -v timeout >/dev/null 2>&1 || return 0
+  # This may run as root, so run only what Nexus itself would: a root-owned file that no one else can write.
+  [ -n "$(find -L "$sandbox_bwrap" -prune -type f -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ] || return 0
+  if sandbox_error=$(sandbox_probe); then return 0; fi
+  case "$sandbox_error" in
+    *[Pp]"ermission denied"*|*[Oo]"peration not permitted"*|*[Nn]"o permissions"*) ;;
+    *) return 0 ;;
+  esac
+  warn "Bubblewrap is installed, but it was denied permission to create a sandbox, most likely by AppArmor. Until that is fixed, sessions start only with --sandbox docker or --sandbox none."
+  # A profile that is already there may be the administrator's own: load it, never replace it.
+  if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+    note "A profile file for it is already there. This command loads that file, without changing it:"
+    sandbox_cmd="${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
+  elif command -v apt-get >/dev/null 2>&1; then
+    note "These commands load the AppArmor profile Ubuntu ships for it, with one fix from newer Ubuntu releases:"
+    # Prepared under a name AppArmor ignores, then moved with `-n`: a profile that appears in the meantime is loaded as it is.
+    # Some versions of `mv` call that a failure, hence the `test`.
+    sandbox_cmd="${sandbox_as_root}apt-get update &&
+${sandbox_as_root}apt-get install -y apparmor-profiles &&
+${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new &&
+${sandbox_as_root}sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
+{ ${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
+${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
+  else
+    note "Load an AppArmor profile that lets bwrap create user namespaces. Your distribution's AppArmor documentation says how."
+    return 0
+  fi
+  printf '%s\n' "$sandbox_cmd" | sed 's/^/    /' >&2
+  note "The profile applies to every program that uses Bubblewrap, such as Flatpak. Other programs stay restricted as they are now."
+  if ! sandbox_can_ask; then return 0; fi
+  if ! sandbox_confirm "Run this now?"; then note "These commands were not run. 'nexus doctor' prints them again."; return 0; fi
+  sandbox_failed=
+  sh -c "$sandbox_cmd" </dev/tty >&2 || sandbox_failed=1
+  if sandbox_error=$(sandbox_probe); then good "Bubblewrap can create sandboxes now"
+  elif [ -n "$sandbox_failed" ]; then warn "One of these commands failed, so Bubblewrap is still blocked. The error is above; commands after it were not run. 'nexus doctor' prints the steps that are left."
+  else warn "The commands ran, but Bubblewrap still cannot create a sandbox ($(printf '%s\n' "${sandbox_error:-bwrap did not answer}" | sed 1q)). Run 'nexus doctor' to see what to do."
   fi
 }
 if [ "$PLATFORM_OS" = linux ]; then
   # Nexus is in place: do not hold the install lock while waiting for an answer.
   release_install_lock
   offer_sandbox_install
+  offer_sandbox_profile
 fi
 note "Run 'nexus doctor' to check the setup, then 'nexus' to start."
 printf '%s\n' "$VERSION_OUTPUT"

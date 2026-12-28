@@ -32,6 +32,7 @@ import {
 } from "./skill_activation.js";
 import { FILE_EDIT_TOOLS, describeChange, editTarget, snapshot } from "../file_diff.js";
 import { hasExecutedTests, isFilteredVerifierCommand, isVerifierDeliverableBound, verifierTimeoutSecs } from "../tester.js";
+import type { AutonomousAgent } from "../agent.js";
 import type { ConfirmHandler } from "./agent_support.js";
 import {
   failedCheckFrom,
@@ -144,6 +145,22 @@ function shouldDeferRoleCheckToReadOnly(agent: any, toolName: string): boolean {
   if (!agent.isReadOnly() || !isWriteOrExecTool(toolName) || toolName === "run_command") return false;
   const capForRole = agent.capabilityRegistry.getByToolName(toolName);
   return !capForRole || !isCapabilityPermittedInReadOnly(capForRole, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).permitted;
+}
+
+/** WP-GS-02 live integrity: whether the active skill's file no longer matches what was activated. */
+export function liveSkillIntegrity(agent: Pick<AutonomousAgent, "skillActivations">): { blocked: boolean; reason?: string } {
+  const cur = agent.skillActivations?.current?.();
+  if (!cur || skillIntegrityMode() !== "live") return { blocked: false };
+  return agent.skillActivations.liveIntegrityBlocked(() => {
+    try {
+      const raw = fs.readFileSync(cur.sourcePath, "utf8");
+      const close = raw.indexOf("\n---", 3);
+      if (raw.startsWith("---") && close > 0) return raw.slice(close + 4).trim();
+      return raw.trim();
+    } catch {
+      return null;
+    }
+  });
 }
 
 /** Argument normalization and the pre-approval admission checks, in their original order. */
@@ -278,43 +295,31 @@ export function admitToolCall(
   }
 
   // WP-GS-02 live integrity: block tools if activated skill file drifted.
-  if (toolName !== "activate_skill" && skillIntegrityMode() === "live") {
-    const cur = this.skillActivations?.current?.();
-    if (cur) {
-      const check = this.skillActivations.liveIntegrityBlocked(() => {
-        try {
-          const raw = fs.readFileSync(cur.sourcePath, "utf8");
-          const close = raw.indexOf("\n---", 3);
-          if (raw.startsWith("---") && close > 0) return raw.slice(close + 4).trim();
-          return raw.trim();
-        } catch {
-          return null;
-        }
-      });
-      if (check.blocked) {
-        return {
-          receipt: recordReceipt({
-            invocationId: call.id,
-            taskId: this.activeWorktree?.taskId || this.currentTaskId,
-            actor,
-            executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
-            capabilityId: this.capabilityRegistry.getByToolName(toolName)?.id || toolName,
-            toolName,
-            targetResources: [],
-            success: false,
-            output: "",
-            error: check.reason || "SKILL_INTEGRITY",
-            durationMs: 0,
-            candidateMutated: false,
-            status: "DENIED",
-            denialReason: "SKILL_INTEGRITY",
-            timestamp: new Date().toISOString(),
-            simulated: Boolean(this.config.dryRun),
-            ...skillAttr(),
-          }),
-          shouldExit: false,
-        };
-      }
+  if (toolName !== "activate_skill") {
+    const check = liveSkillIntegrity(this);
+    if (check.blocked) {
+      return {
+        receipt: recordReceipt({
+          invocationId: call.id,
+          taskId: this.activeWorktree?.taskId || this.currentTaskId,
+          actor,
+          executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+          capabilityId: this.capabilityRegistry.getByToolName(toolName)?.id || toolName,
+          toolName,
+          targetResources: [],
+          success: false,
+          output: "",
+          error: check.reason || "SKILL_INTEGRITY",
+          durationMs: 0,
+          candidateMutated: false,
+          status: "DENIED",
+          denialReason: "SKILL_INTEGRITY",
+          timestamp: new Date().toISOString(),
+          simulated: Boolean(this.config.dryRun),
+          ...skillAttr(),
+        }),
+        shouldExit: false,
+      };
     }
   }
 
@@ -541,7 +546,11 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
       recordTestEdit(this.objective, { path: c.path, before: c.beforeText, after: c.afterText ?? "" });
     }
   } : undefined);
-  const verificationAuthority: VerificationEditContext = { role: this.role, fullAccess: policyContext.fullAccess, operator: Boolean(onConfirm) };
+  const verificationAuthority: VerificationEditContext = {
+    role: this.role,
+    fullAccess: policyContext.fullAccess || (Boolean(this.config.dangerouslyBypassApprovalsAndSandbox) && !this.isReadOnly()),
+    operator: Boolean(onConfirm),
+  };
   let verificationEdit = verificationSecurity.verificationEditDecision(toolName, args, verificationAuthority);
   let verificationQuestion: NeedsInputQuestion | undefined;
   if (verificationEdit?.action === "deny" && verificationEdit.needsDecision) {
@@ -657,11 +666,10 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   const ruleAsks = ruleVerdict?.decision === "prompt" && !policyContext.fullAccess;
   if (ruleVerdict && ruleSkipsPrompt && policyAsk) recordRule(ruleVerdict, "allowed without prompt");
   else if (ruleVerdict && ruleAsks && !policyAsk) recordRule(ruleVerdict, "prompted");
-  const askOperator = (policyAsk && !ruleSkipsPrompt)
-    || ruleAsks
-    || verificationEdit?.action === "ask"
-    || injectionAsk
-    || reissuesInterrupted;
+  const askOperator = verificationEdit?.action === "ask" ||
+    (this.config.dangerouslyBypassApprovalsAndSandbox && !human && !reissuesInterrupted
+      ? false
+      : (policyAsk && !ruleSkipsPrompt) || ruleAsks || injectionAsk || reissuesInterrupted);
 
   if (toolName === "activate_skill") {
     const skillName = args?.name;
@@ -913,7 +921,7 @@ export async function confirmToolCall(
     if (human) console.log(`⚠️ ${human.message}`);
     // Where managed policy requires a human or disables automatic approval, a front end's own "approve everything"
     // state must not answer: the operator decides this call.
-    const operatorMustDecide = reissuesInterrupted || Boolean(human) || managed.approval.disable_auto.value;
+    const operatorMustDecide = reissuesInterrupted || Boolean(human) || verificationEdit?.action === "ask" || managed.approval.disable_auto.value;
     let approvalCtx: ApprovalDecisionContext | undefined;
     const approved = await onConfirm(toolName, args, undefined, {
       ...(operatorMustDecide ? { requireOperatorDecision: true } : {}),

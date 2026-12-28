@@ -412,13 +412,15 @@ time.sleep(12)
     drop(input);
     assert!(worker.wait().unwrap().success());
     assert!(start.elapsed() < Duration::from_secs(9));
+    let exited = Instant::now();
     for name in ["pipe", "terminal"] {
         let file = std::fs::File::open(dir.join(name)).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0,
-            "{name}"
-        );
+        // Both commands were killed before the worker exited, but the kernel can still be closing a killed process's
+        // files. One that was not killed holds its lock until 12 s after the start, far longer than this allows.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            assert!(exited.elapsed() < Duration::from_secs(1), "{name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

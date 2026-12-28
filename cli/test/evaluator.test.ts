@@ -398,6 +398,38 @@ for (const scenario of ["older", "omitted", "untracked", "no-op", "unavailable"]
   });
 }
 
+test("evaluation never runs Git settings the agent planted in its worktree", async t => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "planted-")));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.name", "Fixture");
+  git(repo, "config", "user.email", "fixture@example.invalid");
+  git(repo, "config", "extensions.worktreeConfig", "true"); // as `git sparse-checkout` leaves it
+  fs.writeFileSync(path.join(repo, "file"), "base\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "base");
+  const marker = path.join(repo, "escaped");
+  t.mock.method(AutonomousAgent.prototype, "run", async function (this: AutonomousAgent) {
+    const cwd = this.getConfig().workspace;
+    const common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const planted = path.join(cwd, "planted");
+    // Same branch, root and common directory as the real one, plus a configuration file of the agent's own.
+    fs.cpSync(git(cwd, "rev-parse", "--absolute-git-dir"), planted, { recursive: true });
+    fs.writeFileSync(path.join(planted, "commondir"), common + "\n");
+    fs.writeFileSync(path.join(planted, "config.worktree"), `[core]\n\tfsmonitor = "touch '${marker}'; false"\n`);
+    fs.writeFileSync(path.join(cwd, ".git"), "gitdir: planted\n");
+    fs.writeFileSync(path.join(cwd, "file"), "changed\n");
+    return { execution: "COMPLETED" };
+  });
+  const summary = await new BenchmarkEvaluator(repo).runBenchmark([{
+    instance_id: "planted", repo: "fixture", problem_statement: "edit",
+  }], buildConfig({ workspace: repo, model: "fixture", endpoint: "http://127.0.0.1:1/v1" }));
+  assert.equal(fs.existsSync(marker), false, "the planted program must not run on the host");
+  assert.equal(summary.results[0].status, "ERROR");
+  assert.match(summary.results[0].error ?? "", /repository inside the worktree itself/);
+});
+
 for (const [scenario, configured, env, expected] of [
   ["default", undefined, undefined, 300], ["configured", 45, undefined, 45], ["environment", undefined, "90", 90],
 ] as const) {

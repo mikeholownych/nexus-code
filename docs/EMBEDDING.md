@@ -110,3 +110,11 @@ If the embedding process exits without calling `shutdown()`, the sidecar sees it
 - The library speaks sidecar protocol 1. The rules for protocol changes are in [PROTOCOL.md](PROTOCOL.md).
 - A change to the runtime or type export list needs a new entry in `protocol/LIB_API_VERSIONS.json`; removing or changing the meaning of an export also raises `NEXUS_LIB_API_VERSION`.
 - Supported on Linux x86_64 with Node 22 or 24, as Nexus itself.
+
+### Remote execution
+
+The [remote execution plan](REMOTE_EXECUTION_PLAN.md) describes an optional
+future execution backend. The current SDK has no remote execution configuration
+or dispatch API. Existing sidecar approvals, verification and local execution
+remain unchanged. Any future status fields require protocol negotiation and
+compatibility tests.
