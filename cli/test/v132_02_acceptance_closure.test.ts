@@ -399,7 +399,9 @@ test("V132-02: mid-stream SIGKILL across all 4 native streaming adapters recover
           executor: { run: async () => {
             await new LocalLlmClient({ model: "m", endpoint: process.env.TEST_GATEWAY, apiKey: "test-key", provider: process.env.TEST_PROVIDER_ID })
               .chatCompletionStream([{ role: "user", content: "hello" }], [], (chunk) => {
-                fs.writeFileSync(process.env.TEST_PARTIAL_MARKER, chunk);
+                // Renamed into place: the parent polls for this file and could otherwise read it before its text is written.
+                fs.writeFileSync(process.env.TEST_PARTIAL_MARKER + ".tmp", chunk);
+                fs.renameSync(process.env.TEST_PARTIAL_MARKER + ".tmp", process.env.TEST_PARTIAL_MARKER);
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
               });
             return { kind: "completed", summary: "unreachable", outcome: "NOT_REQUIRED" };
