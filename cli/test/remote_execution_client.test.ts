@@ -101,7 +101,7 @@ test("denial and journal failure cannot dispatch", async () => {
   const s = setup();
   assert.equal((await dispatchRemoteRequest({ ...s.options, authorize: async () => false })).action, "denied");
   await assert.rejects(dispatchRemoteRequest({ ...s.options, journal: { ...s.options.journal,
-    async intent() { throw new Error("disk failed"); } } }));
+    async intent() { throw new Error("disk failed"); } } }), { message: "disk failed" });
   assert.equal(s.submits(), 0);
 });
 

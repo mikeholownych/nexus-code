@@ -40,7 +40,8 @@ function startWorker<T>(home: string, source: string): Worker<T> {
   let stderr = "";
   child.stderr!.on("data", (chunk) => (stderr += chunk));
   const closed = once(child, "close").then(([code]) => assert.equal(code, 0, stderr));
-  closed.catch(() => {}); // Reported where it is awaited, which can be after another worker has failed.
+  // A bad exit is reported where it is awaited, which can be after another worker has failed.
+  closed.catch((error) => { if (!(error instanceof assert.AssertionError)) throw error; });
   // A worker that dies or hangs while loading fails the test instead of leaving it waiting.
   const ready = Promise.race([
     once(child, "message", { signal: AbortSignal.timeout(LOAD_LIMIT_MS) }),

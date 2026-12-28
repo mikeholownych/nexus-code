@@ -16,6 +16,7 @@ import { performUpgrade, compareInstallationWithRelease, parseSemver, rollbackBi
 import { withStateStoreGuard } from "../src/core/state_store_guard.js";
 import { hasPendingStateRestore, recoverPendingStateRestore, restoreFromSources } from "../src/core/state_restore.js";
 import { clientInvocationKind } from "../src/core/client_lease.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 describe("managed client invocation classification",()=>{
  it("keeps ambiguous maintenance options on the normal client path",()=>{
@@ -892,7 +893,7 @@ describe("complete private state/config backup restore",()=>{
    assert.match(String(restoreError),/legacy Nexus client.*Do not launch version-pinned legacy binaries/i);
    assert.equal(hasPendingStateRestore(home),true,"the launcher recovery route must remain durable while the detached client is alive");
    assert.equal(fs.readFileSync(session,"utf8"),"changed during detached legacy session");
-   try{process.kill(-childPid,"SIGTERM");}catch{}
+   signalIfAlive(-childPid, "SIGTERM");
    for(let attempt=0;attempt<100;attempt++){
     try{process.kill(childPid,0);await new Promise(resolve=>setTimeout(resolve,10));}
     catch(error:any){if(error?.code==="ESRCH")break;throw error;}
@@ -901,7 +902,7 @@ describe("complete private state/config backup restore",()=>{
    assert.equal(fs.readFileSync(session,"utf8"),"original session");
   }finally{
    if(!childPid&&fs.existsSync(pidFile)) childPid=Number(fs.readFileSync(pidFile,"utf8"));
-   if(childPid){try{process.kill(-childPid,"SIGKILL");}catch{}}
+   if(childPid){signalIfAlive(-childPid, "SIGKILL");}
    fs.rmSync(root,{recursive:true,force:true});
   }
  });

@@ -99,9 +99,7 @@ async function startUsageGateway(
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       let body: { stream?: boolean; messages?: unknown[] } = {};
-      try {
-        body = JSON.parse(raw) as { stream?: boolean; messages?: unknown[] };
-      } catch {}
+      if (raw) body = JSON.parse(raw) as { stream?: boolean; messages?: unknown[] };
       if (!req.url?.endsWith("/chat/completions") && !Array.isArray(body.messages)) {
         res.statusCode = 404;
         res.end("{}");
@@ -263,11 +261,7 @@ test("examples/sdk: model-declared verifier is denied while configured verifier 
     .flatMap((message: unknown) => (message as { tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> }).tool_calls ?? [])
     .find((call) => {
       if (call.function?.name !== "verifier") return false;
-      try {
-        return String((JSON.parse(call.function.arguments ?? "{}") as { command?: string }).command ?? "").includes(marker);
-      } catch {
-        return false;
-      }
+      return String((JSON.parse(call.function.arguments ?? "{}") as { command?: string }).command ?? "").includes(marker);
     });
   assert.ok(attempted, "model-declared verifier request reached the sidecar");
   const toolResult = messages.find(

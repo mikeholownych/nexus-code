@@ -23,9 +23,7 @@ describe("RustCoreBridge hello handshake (REQ-REL-103)", () => {
     }
     activeBridges.length = 0;
     for (const d of cleanupDirs) {
-      try {
-        fs.rmSync(d, { recursive: true, force: true });
-      } catch {}
+      fs.rmSync(d, { recursive: true, force: true });
     }
     cleanupDirs.length = 0;
   });

@@ -17,6 +17,7 @@ import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { runnerWorld, stalledGateway, until, type RunnerWorld } from "./helpers/runner_fixture.js";
 import { trustRepo } from "./helpers/schedule_fixture.js";
 import { approveInRepo, fileSpec, hookPath, post, signed, webhookSpec } from "./helpers/trigger_fixture.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 const triggerJobs = (world: RunnerWorld, id: string): JobRecord[] => listJobs(world.paths).jobs.filter((job) => job.origin.kind === "trigger" && job.origin.triggerId === id);
@@ -173,7 +174,7 @@ test("a runner with no approved triggers opens no listener and writes no trigger
     await new Promise((resolve) => setTimeout(resolve, 7_000));
     assert.equal(fs.existsSync(triggerStatePaths(world.paths).dir), false);
     // /proc/<pid>/net/tcp lists the whole network namespace: keep the listening sockets whose inode this process holds.
-    const held = new Set(fs.readdirSync(`/proc/${runner.proc.pid}/fd`).map((fd) => { try { return /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(`/proc/${runner.proc.pid}/fd/${fd}`))?.[1]; } catch { return undefined; } }).filter(Boolean));
+    const held = new Set(fs.readdirSync(`/proc/${runner.proc.pid}/fd`).map((fd) => { return /^socket:\[(\d+)\]$/.exec(onlyCodes(["ENOENT"], () => fs.readlinkSync(`/proc/${runner.proc.pid}/fd/${fd}`), ""))?.[1]; }).filter(Boolean));
     const listening = fs.readFileSync(`/proc/${runner.proc.pid}/net/tcp`, "utf8").split("\n").slice(1).map((line) => line.trim().split(/\s+/)).filter((cols) => cols[3] === "0A" && held.has(cols[9]!));
     assert.deepEqual(listening, [], "no listening TCP socket");
   } finally { await world.cleanup(); }

@@ -585,7 +585,7 @@ test("prompt removes the originally registered signal on success, rejection and 
     const replacement = new AbortController();
     const opts = { signal: original.signal };
     const pending = client.prompt("one", opts);
-    const settled = pending.then(() => undefined, () => undefined);
+    const settled = outcome === "success" ? pending : assert.rejects(pending, outcome === "error" ? /^SidecarClientError: failed$/ : /^SidecarClientError: the sidecar closed its output before answering$/);
     opts.signal = replacement.signal;
     if (outcome === "success") await f.say(turnResult("lib-1"));
     else if (outcome === "error") await f.say({ type: "error", id: "lib-1", code: "INTERNAL", message: "failed" });

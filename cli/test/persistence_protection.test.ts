@@ -156,7 +156,7 @@ test("caller-supplied WorkspacePath cannot override selected SessionManager or s
       id: "override-session",
       workspace: other,
       messages: [],
-    }, otherIdentity));
+    }, otherIdentity), /Session workspace identity is not selected by the application/);
     assert.equal(fs.existsSync(path.join(sessionsDir, "override-session.json")), false);
 
     const stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [selectedIdentity] });
@@ -200,7 +200,7 @@ test("legacy state with a classified identity fails recovery without writing a s
     }), "utf8");
 
     const manager = new DurableStateManager({ baseDir: tempDir });
-    assert.throws(() => manager.loadTaskState(secretTaskId));
+    assert.throws(() => manager.loadTaskState(secretTaskId), /Failed to read task state for/);
     assert.equal(fs.existsSync(originalPath), true);
     assert.equal(fs.readdirSync(tempDir).filter((name) => name.endsWith(".json")).length, 1);
     assert.equal(fs.readFileSync(originalPath, "utf8").includes(secretTaskId), true);
@@ -818,7 +818,7 @@ test("WorkspacePath rejects normalization changes and detects a changed symlink 
   fs.mkdirSync(targetB);
   fs.symlinkSync(targetA, alias, "dir");
   try {
-    assert.throws(() => WorkspacePath.fromSelectedWorkspace(`${alias}${path.sep}..${path.sep}selected-workspace`));
+    assert.throws(() => WorkspacePath.fromSelectedWorkspace(`${alias}${path.sep}..${path.sep}selected-workspace`), /Workspace identity must be normalized/);
     const identity = WorkspacePath.fromSelectedWorkspace(alias);
     const stateDir = path.join(root, "state");
     const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
@@ -908,7 +908,7 @@ test("selected WorkspacePath capability is immutable and rejects forged instance
       milestones: [],
       validationReceipts: [],
       messages: [],
-    } as any, [forged]));
+    } as any, [forged]), /Failed to write task state for 'unknown': Sensitive-data protection/);
     assert.equal(fs.existsSync(path.join(stateDir, "forged-workspace-capability.json")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

@@ -50,9 +50,7 @@ describe("WP-07: Durable Task State Persistence & Milestone Recovery (INC-08, PE
   });
 
   afterEach(() => {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   test("PERS-001: Durable milestone state round-trip with atomic persistence", () => {

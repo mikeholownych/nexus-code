@@ -23,6 +23,8 @@ function init(dir: string): void {
   git(path.dirname(dir), "init", "-q", "-b", "main", dir);
   git(dir, "config", "user.name", "Fixture");
   git(dir, "config", "user.email", "fixture@example.invalid");
+  // From Git 2.47 a commit leaves maintenance running, which changes the Git directory while a test copies it.
+  git(dir, "config", "maintenance.auto", "false");
 }
 function repository(): { base: string; repo: string; marker: string } {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-host-git-")));

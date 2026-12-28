@@ -450,7 +450,7 @@ describe("replay safety and non-temporary conditions", () => {
       classify: () => fUnknown(),
       newRequestId: () => "r2",
       shouldYield: (f) => { asked.push(f.execution!); return true; },
-    }));
+    }), { message: "x" });
     assert.deepEqual(asked, []);
     assert.equal(ctl.record!.state, "EXHAUSTED");
     const ctl2 = new ProviderRecoveryController(DEFAULT_RECOVERY_POLICY, fakeClock(), 1);
@@ -460,7 +460,7 @@ describe("replay safety and non-temporary conditions", () => {
       classify: () => f429(),
       newRequestId: () => "r2",
       shouldYield: (f) => { asked.push(f.execution!); return true; },
-    }));
+    }), { message: "x" });
     assert.deepEqual(asked, ["NOT_EXECUTED"]);
     assert.equal(ctl2.record!.state, "YIELDED");
   });

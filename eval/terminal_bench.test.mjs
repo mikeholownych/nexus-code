@@ -124,7 +124,7 @@ test("an answer cut before its usage report is charged by estimate, not for free
     setTimeout(() => res.destroy(), 5);
   });
   const { proxy, ledger } = await proxyFor(t, up);
-  await assert.rejects((await chat(proxy.origin, { stream: true })).text());
+  await assert.rejects((await chat(proxy.origin, { stream: true })).text(), { name: "TypeError", message: "terminated" });
   assert.equal(proxy.stats()["trial-1"].estimatedRequests, 1);
   assert.ok(ledger.spentUsd > 0);
   assert.equal(ledger.reservedUsd, 0);
@@ -134,7 +134,7 @@ test("a model server that breaks off or stays away is noted on the trial, an age
   const sse = (res, text) => { res.writeHead(200, { "content-type": "text/event-stream" }); res.write(text); };
   const interrupted = async (answer, call = async (origin) => { await (await chat(origin, { stream: true })).text(); }) => {
     const { proxy } = await proxyFor(t, await upstream(t, answer), 100, { retries: 1 });
-    await call(proxy.origin).catch(() => {});
+    await call(proxy.origin).catch((error) => assert.equal(error.message, "terminated"));
     await new Promise((resolve) => setTimeout(resolve, 50));
     return proxy.stats()["trial-1"].interrupted;
   };

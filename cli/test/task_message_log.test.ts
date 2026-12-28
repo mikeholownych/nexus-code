@@ -121,7 +121,7 @@ test("redirected and hard-linked logs cannot redirect either reads or writes", (
   fs.renameSync(file, target);
   fs.symlinkSync(target, file);
   assert.throws(() => readTaskMessages(file, task, cursor), corrupt);
-  assert.throws(() => appendTaskMessages(file, task, null, [], [message("two")]));
+  assert.throws(() => appendTaskMessages(file, task, null, [], [message("two")]), /Message log path is redirected or linked/);
   fs.unlinkSync(file);
   fs.linkSync(target, file);
   assert.throws(() => readTaskMessages(file, task, cursor), corrupt);

@@ -19,7 +19,7 @@ try {
   // This file models a provider's durable, bound cancellation acknowledgement.
   if (mode === "tombstone") fs.writeFileSync(path.join(home, "cancelled"), binding.requestHash);
   fs.writeFileSync(path.join(home, "done"), "");
-} catch {
-  fs.writeFileSync(path.join(home, "failed"), "");
+} catch (error) {
+  fs.writeFileSync(path.join(home, "failed"), String(error));
   process.exitCode = 2;
 }

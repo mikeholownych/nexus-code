@@ -90,7 +90,7 @@ test("a stalled server fails after the configured request timeout instead of han
       async (base) => {
         const c = new LocalLlmClient({ model: "m", endpoint: base, apiKey: "k" } as any);
         const t0 = Date.now();
-        await assert.rejects(() => c.chatCompletion([{ role: "user", content: "x" }], []));
+        await assert.rejects(() => c.chatCompletion([{ role: "user", content: "x" }], []), /Inference request timed out: Total inference timeout of 0\.3s exceeded/);
         assert.ok(Date.now() - t0 < 5000, "should give up promptly");
       },
     );

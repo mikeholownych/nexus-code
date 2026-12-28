@@ -29,23 +29,25 @@ test("candidate delta binds base, modes, deletions and binary hashes without loc
   assert.notEqual(plan.digest, planRemoteCandidateDelta(candidate(), { ...policy(), profileDigest: "1".repeat(64) }).digest);
 });
 
+const refused = { message: "Candidate delta cannot be safely planned" };
+
 test("candidate delta refuses omitted, unsafe, duplicate and oversized paths", () => {
-  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), allowedPaths: ["src/main.ts"] }));
-  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), expectedCandidateId: "other" }));
-  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), maxBytes: 20 }));
-  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), maxEntries: 2 }));
+  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), allowedPaths: ["src/main.ts"] }), refused);
+  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), expectedCandidateId: "other" }), refused);
+  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), maxBytes: 20 }), refused);
+  assert.throws(() => planRemoteCandidateDelta(candidate(), { ...policy(), maxEntries: 2 }), refused);
   for (const path of ["../escape", "/absolute", ".git/config", "src/../escape", "a\\b", ".env", "x/.ssh/key"]) {
     const c = candidate();
     c.untrackedFiles[0].path = path;
-    assert.throws(() => planRemoteCandidateDelta(c, { ...policy(), allowedPaths: [...policy().allowedPaths, path] }));
+    assert.throws(() => planRemoteCandidateDelta(c, { ...policy(), allowedPaths: [...policy().allowedPaths, path] }), refused);
   }
   const symlink = candidate();
   symlink.untrackedFiles[0].mode = "120000";
-  assert.throws(() => planRemoteCandidateDelta(symlink, policy()));
+  assert.throws(() => planRemoteCandidateDelta(symlink, policy()), refused);
   const duplicate = candidate();
   duplicate.untrackedFiles[0].path = "src/main.ts";
-  assert.throws(() => planRemoteCandidateDelta(duplicate, policy()));
-  assert.throws(() => planRemoteCandidateDelta({ ...candidate(), isGit: false }, policy()));
+  assert.throws(() => planRemoteCandidateDelta(duplicate, policy()), refused);
+  assert.throws(() => planRemoteCandidateDelta({ ...candidate(), isGit: false }, policy()), refused);
 });
 
 test("a real Git candidate preserves delta metadata or refuses unsupported traversal", async () => {
@@ -85,10 +87,10 @@ test("a real Git candidate preserves delta metadata or refuses unsupported trave
       allowedPaths: ["old.txt", "main.txt", "image.bin"] };
     assert.deepEqual(revalidateRemoteCandidateDelta(dir, exportPolicy, plan), plan);
     const tampered = { ...plan, entries: plan.entries.slice(1) };
-    assert.throws(() => revalidateRemoteCandidateDelta(dir, exportPolicy, tampered));
+    assert.throws(() => revalidateRemoteCandidateDelta(dir, exportPolicy, tampered), { message: "Candidate delta changed" });
     fs.writeFileSync(path.join(dir, "image.bin"), Buffer.from([0, 255, 1, 128]));
     const changed = computeCandidateIdentitySync(dir, { includeUntracked: true });
     assert.throws(() => planRemoteCandidateDelta(changed, { ...policy(), expectedCandidateId: identity.candidateId,
-      allowedPaths: ["old.txt", "main.txt", "image.bin"] }));
+      allowedPaths: ["old.txt", "main.txt", "image.bin"] }), refused);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

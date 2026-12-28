@@ -69,7 +69,8 @@ for (const [write, kept] of [
       const pause = new Int32Array(new SharedArrayBuffer(4));
       while (!fs.existsSync(path.join(root, "decision")) && !fs.existsSync(path.join(root, "failed")) && Date.now() < deadline)
         Atomics.wait(pause, 0, 0, 10);
-      assert.ok(fs.existsSync(path.join(root, "decision")), "worker must attempt the guarded write");
+      const failed = path.join(root, "failed");
+      assert.ok(fs.existsSync(path.join(root, "decision")), `worker must attempt the guarded write${fs.existsSync(failed) ? `: ${fs.readFileSync(failed, "utf8")}` : ""}`);
     }
     return state;
   };
@@ -167,8 +168,8 @@ test("changed bindings, stale epochs and unauthorized owners cannot advance stat
   f.journal.intent(f.binding);
   f.journal.claim(f.binding, "owner-a");
   assert.equal(f.journal.intent({ ...f.binding, requestHash: "c".repeat(64) }), "conflict");
-  assert.throws(() => f.journal.observe(f.binding, { ...f.binding, leaseEpoch: 2, state: "completed" }));
-  assert.throws(() => f.journal.denyBeforeSubmit(f.binding, "owner-b"));
+  assert.throws(() => f.journal.observe(f.binding, { ...f.binding, leaseEpoch: 2, state: "completed" }), { message: "Remote observation binding mismatch" });
+  assert.throws(() => f.journal.denyBeforeSubmit(f.binding, "owner-b"), { message: "Dispatch ownership changed" });
   assert.equal(f.journal.read(f.binding)?.phase, "submission_possible");
   f.journal.denyBeforeSubmit(f.binding, "owner-a");
   assert.equal(f.journal.read(f.binding)?.phase, "denied_before_submit");

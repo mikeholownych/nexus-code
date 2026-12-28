@@ -20,8 +20,9 @@ import { makeRepo } from "./helpers/fixtures.js";
 
 type T = { after(fn: () => void): void };
 const check = (id: string, actual: unknown, expected: unknown) => assert.deepEqual(actual, expected, "NXE-" + id);
-const throws = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
-const attempt = async (fn: () => Promise<unknown>) => { try { return await fn(); } catch { return "threw"; } };
+/** The message of the error `fn` throws, or false when it throws none. */
+const throws = (fn: () => unknown) => { try { fn(); return false; } catch (error) { return (error as Error).message; } };
+const attempt = async (fn: () => Promise<unknown>) => { try { return await fn(); } catch (error) { return (error as Error).message; } };
 
 function fixture(t: T) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-mutant-"));
@@ -60,7 +61,7 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
     await attempt(() => dispatchRemoteRequest(f.options)); check(id, f.submits(), 0); },
   async D03(t, id) { const f = fixture(t); const r = await attempt(() => dispatchRemoteRequest(f.options)); check(id, [typeof r === "object" && r.action, f.submits()], ["poll", 1]); },
   D04(t, id) { const f = fixture(t); f.journal.intent(f.binding); const first = f.journal.claim(f.binding, "a");
-    let second: unknown; try { second = f.journal.claim(f.binding, "b"); } catch { second = "threw"; }
+    let second: unknown; try { second = f.journal.claim(f.binding, "b"); } catch (error) { second = (error as Error).message; }
     check(id, [first, second, f.journal.read(f.binding)?.owner], [true, false, "a"]); },
   D05(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
     const stale = f.store.load("parent").nxeRemoteExecutions!;
@@ -82,7 +83,7 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
     const native = createRequire(import.meta.url)("node:fs") as typeof fs; const original = native.fsyncSync;
     native.fsyncSync = fd => { if (native.fstatSync(fd).isDirectory()) throw Error("directory"); return original(fd); }; syncBuiltinESMExports();
     let failed; try { failed = throws(() => f.journal.claim(f.binding, "a")); }
-    finally { native.fsyncSync = original; syncBuiltinESMExports(); } check(id, failed, true); },
+    finally { native.fsyncSync = original; syncBuiltinESMExports(); } check(id, failed, "directory"); },
   D08(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
     f.journal.observe(f.binding, { ...f.binding, state: "completed" });
     const rejected = throws(() => f.journal.observe(f.binding, { ...f.binding, state: "running" }));
@@ -101,7 +102,7 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
   D12(t, id) { const f = fixture(t); f.journal.intent(f.binding);
     const forged = f.store.load("parent"); const row = forged.nxeRemoteExecutions![0];
     forged.nxeRemoteExecutions!.push({ ...row, binding: { ...row.binding, operationId: "forged" } });
-    check(id, throws(() => f.store.save(forged)), true); },
+    check(id, throws(() => f.store.save(forged)), "Remote execution records require a fenced transition"); },
   A02(t, id) { const f = fixture(t); const changed = bindRemoteRequest({ ...f.request, args: { command: "changed" } });
     check(id, matchesRemoteApproval(changed, f.options.approval, 1500), false); },
   A03(t, id) { const f = fixture(t); check(id, matchesRemoteApproval(f.binding, f.options.approval, 3000), false); },
@@ -126,10 +127,10 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
     await attempt(() => dispatchRemoteRequest(f.options)); await attempt(() => dispatchRemoteRequest({ ...f.options, resumeUnclaimedIntent: true }));
     check(id, attempts, 1); },
   R04(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.requestCancel(f.binding);
-    let result: unknown; try { result = f.journal.claim(f.binding, "a"); } catch { result = "threw"; }
+    let result: unknown; try { result = f.journal.claim(f.binding, "a"); } catch (error) { result = (error as Error).message; }
     check(id, result, false); },
   R05(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
-    check(id, throws(() => f.journal.observe(f.binding, { ...f.binding, leaseEpoch: 2, state: "completed" })), true); },
+    check(id, throws(() => f.journal.observe(f.binding, { ...f.binding, leaseEpoch: 2, state: "completed" })), "Remote observation binding mismatch"); },
   async R06(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
     f.journal.observe(f.binding, { ...f.binding, state: "running" });
     const r = await reconcileRemoteExecution(f.binding, f.transport, f.journal);

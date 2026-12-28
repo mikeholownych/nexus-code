@@ -141,8 +141,8 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     // The sidecar appends to this log while the test reads it: only newline-terminated lines are complete events.
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
 
-    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch(() => {
-      throw new Error(`the live TUI never became ready${diag()}`);
+    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch((error) => {
+      throw new Error(`the live TUI never became ready${diag()}`, { cause: error });
     });
     await sleep(300);
 
@@ -162,8 +162,8 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     await send("\r");
 
     // 1. Exactly one prompt.submit, byte-exact.
-    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch(() => {
-      throw new Error(`no turn.result within 30 s${diag()}`);
+    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch((error) => {
+      throw new Error(`no turn.result within 30 s${diag()}`, { cause: error });
     });
     const commands = read(commandsLog);
     assert.ok(commands.endsWith("\n"), `commands log is not newline-terminated${diag()}`);
@@ -212,7 +212,7 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
       const submitted = sent.findIndex(c => c.type === "prompt.submit");
       const replies = events();
       return sent.some((c, i) => c.type === "gate.status" && i > submitted) && checks.every(c => replies.some(e => e.type === "gate.status.result" && e.id === c.id));
-    }, 20_000).catch(() => { throw new Error(`gate status did not settle before shutdown${diag()}`); });
+    }, 20_000).catch((error) => { throw new Error(`gate status did not settle before shutdown${diag()}`, { cause: error }); });
 
     // 6. Ctrl-C on an idle, empty composer quits through a graceful shutdown.
     proc.stdin!.write("\x03");

@@ -111,7 +111,8 @@ test("rejects unsafe session identifiers before constructing a trace path", () =
 
 test("span export reports success only for a complete line, survives a failed write and keeps the next span readable (D477)", () => {
   const recorder = new LocalTraceRecorder({ sessionId: "session_partial_write", homeDir: home() });
-  const parsed = () => fs.readFileSync(recorder.filePath, "utf8").split("\n").filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
+  // The injected faults leave torn prefixes on their own lines; a complete record ends with its closing brace.
+  const parsed = () => fs.readFileSync(recorder.filePath, "utf8").split("\n").filter((line) => line.endsWith("}")).map((line) => JSON.parse(line));
 
   // Partial progress that can be completed: three bytes at a time still yields one whole line.
   const first = recorder.startSpan({ name: "nexus.test.first" });

@@ -11,6 +11,7 @@ import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_run
 import type { OperationVerificationCheck } from "../src/core/operation_verification.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const resource: ResourceDescriptor = {
@@ -181,7 +182,7 @@ test("CLI persists its configured verifier before dispatch and keeps unverified 
       return;
     }
     try { observedChecks.push(store.load(operationId).git?.verificationChecks); }
-    catch { observedChecks.push(undefined); }
+    catch (error) { expectCode(error, "ENOENT"); observedChecks.push(undefined); }
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "No change is needed." } }] })}\n\n`);
     response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);

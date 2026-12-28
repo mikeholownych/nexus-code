@@ -215,7 +215,7 @@ test("--force keeps the existing destination file when the replacement cannot be
     assert.equal(fs.readFileSync(dest, "utf8"), "object", "the old file must survive a failed replacement");
     assert.deepEqual(fs.readdirSync(path.dirname(dest)), ["app.o"], "no temporary file is left behind");
   } finally {
-    try { fs.chmodSync(source, 0o644); } catch { /* already gone */ }
+    fs.chmodSync(source, 0o644);
     f.cleanup();
   }
 });

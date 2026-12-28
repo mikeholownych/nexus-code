@@ -15,6 +15,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { makeRepo, startGateway, type Gateway } from "./helpers/fixtures.js";
+import { onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 const cliRoot = fileURLToPath(new URL("..", import.meta.url));
 const tsxLoader = fileURLToPath(new URL("../node_modules/tsx/dist/esm/index.mjs", import.meta.url));
@@ -58,8 +59,7 @@ function waitUntil(check: () => boolean, timeoutMs: number, what: () => string):
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const tick = () => {
-      let ok = false;
-      try { ok = check(); } catch {}
+      const ok = onlyCodes(["ENOENT"], check, false);
       if (ok) return resolve();
       if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${what()}`));
       setTimeout(tick, 25);
@@ -82,10 +82,30 @@ function spawnDriver(env: NodeJS.ProcessEnv): Child {
   return { proc, exited, output: () => output };
 }
 
+/**
+ * The command records `$$`, which under a sandbox is its pid inside the sandbox's own pid namespace: signalling
+ * that number on the host would hit an unrelated process. On Linux the leftovers are found by their working
+ * directory, the one thing only this test's processes share.
+ */
+function killCommandLeftovers(workspace: string, commandPid: string): void {
+  if (process.platform !== "linux") {
+    // No pid namespace here, so `$$` is the host pid.
+    const pid = Number(onlyCodes(["ENOENT"], () => fs.readFileSync(commandPid, "utf8"), "0").trim());
+    if (pid > 0) signalIfAlive(pid, "SIGKILL");
+    return;
+  }
+  const root = fs.realpathSync(workspace);
+  for (const entry of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    // EACCES: another user's process, so not one of ours.
+    const cwd = onlyCodes(["ENOENT", "ESRCH", "EACCES", "EPERM"], () => fs.readlinkSync(`/proc/${entry}/cwd`), "");
+    if (cwd === root || cwd.startsWith(`${root}/`)) signalIfAlive(Number(entry), "SIGKILL");
+  }
+}
+
 async function reap(child: Child | undefined): Promise<void> {
   if (!child) return;
   if (child.proc.exitCode === null && child.proc.signalCode === null) child.proc.kill("SIGKILL");
-  await Promise.race([child.exited.catch(() => undefined), new Promise((r) => setTimeout(r, 3_000).unref())]);
+  await Promise.race([child.exited, new Promise((r) => setTimeout(r, 3_000).unref())]);
 }
 
 test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silently replayed and never verified", async () => {
@@ -179,7 +199,7 @@ test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silent
     assert.equal(JSON.parse(fs.readFileSync(taskFile(), "utf8")).unverifiedChangesPending, true);
   } finally {
     for (const child of children) await reap(child);
-    try { process.kill(Number(fs.readFileSync(commandPid, "utf8").trim()), "SIGKILL"); } catch {}
+    killCommandLeftovers(workspace, commandPid);
     await gw.close();
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });

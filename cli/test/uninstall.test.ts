@@ -192,17 +192,17 @@ test("uninstall refuses an upgrade lock before changing packages, launcher, stat
 });
 
 test("uninstall refuses modified, extra, or escaping files before changing anything", () => {
-  for (const mutate of [
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "VERSION"), "tampered\n"),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "unlisted.txt"), "extra\n"),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "MANIFEST.sha256"), `${"0".repeat(64)}  ../outside\n`),
-    (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(path.dirname(f.install), ".upgrade-journal.json"), "{broken\n"),
-    (f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(path.dirname(f.install), ".tmp-upgrade-incomplete")),
-  ]) {
+  for (const [mutate, expected] of [
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "VERSION"), "tampered\n"), /does not match the manifest \(VERSION\)/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "unlisted.txt"), "extra\n"), /do not exactly match the manifest/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "MANIFEST.sha256"), `${"0".repeat(64)}  ../outside\n`), /path outside the installation/],
+    [(f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(path.dirname(f.install), ".upgrade-journal.json"), "{broken\n"), /upgrade journal must be recovered/],
+    [(f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(path.dirname(f.install), ".tmp-upgrade-incomplete")), /unrecognized entry/],
+  ] as const) {
     const f = fixture();
     try {
       mutate(f);
-      assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }));
+      assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), expected);
       assert.equal(fs.existsSync(f.install), true);
       assert.equal(fs.existsSync(path.join(f.install, "VERSION")), true);
       assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
@@ -353,7 +353,7 @@ test("nexus uninstall --purge dispatches through the CLI and preserves workspace
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       execFile(process.execPath, [cli, "uninstall", "--purge"], {
         env: { ...process.env, HOME: f.home, XDG_CONFIG_HOME: path.join(f.home, ".config"), NEXUS_HOME: f.install },
-        timeout: 10000,
+        timeout: 60_000, // a busy test machine has taken more than 10 seconds
       }, (error, stdout, stderr) => resolve({ code: error ? (error.code as number) ?? 1 : 0, stdout, stderr }));
     });
     assert.equal(result.code, 0, result.stderr);

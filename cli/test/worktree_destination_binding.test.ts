@@ -212,7 +212,9 @@ describe("agent entry point", () => {
     return {
       base, repo, agent, config, movedHead,
       cleanup: async () => {
-        try { if (agent.getActiveWorktree()) agent.discardActiveWorktree(); } catch {}
+        // A test may have removed the checkout through a restarted session; only a checkout that exists is discarded.
+        const active = agent.getActiveWorktree();
+        if (active && fs.existsSync(active.worktreePath)) agent.discardActiveWorktree();
         agent.shutdown();
         await gateway.close();
         for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

@@ -40,9 +40,7 @@ describe("ACC-PER-04 & ACC-PER-07: State Compatibility, Migration & Corruption R
   });
 
   afterEach(() => {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   test("ACC-PER-07: docs/STATE_COMPATIBILITY.md exists and documents schema evolution & stores", () => {

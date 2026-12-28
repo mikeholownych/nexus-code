@@ -94,8 +94,9 @@ test("gate.status rejects malformed commands and extra authority fields", async 
   const { parseCommand } = await import("../src/protocol.js");
   const request = { v: 1, type: "gate.status", id: "check", cwd: "/project" };
   assert.equal(parseCommand(JSON.stringify(request)).type, "gate.status");
-  for (const extra of [{ id: "" }, { cwd: "" }, { branch: 1 }, { branch: "" }, { valid: true }, { home: "/other" }]) {
-    assert.throws(() => parseCommand(JSON.stringify({ ...request, ...extra })));
+  const fields = /requires a workspace and optional branch/;
+  for (const [extra, expected] of [[{ id: "" }, /requires id/], [{ cwd: "" }, fields], [{ branch: 1 }, fields], [{ branch: "" }, fields], [{ valid: true }, fields], [{ home: "/other" }, fields]] as const) {
+    assert.throws(() => parseCommand(JSON.stringify({ ...request, ...extra })), expected);
   }
 });
 

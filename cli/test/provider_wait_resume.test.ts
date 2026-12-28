@@ -27,6 +27,7 @@ import type { TurnResult } from "../src/core/turn.js";
 import { fakeClock, startGateway as startRecoveryGateway } from "./helpers/provider_fixture.js";
 import { autoDetectModel } from "../src/config.js";
 import { comparableEndpoint, persistableEndpoint } from "../src/core/endpoint_identity.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tsxLoader = import.meta.resolve("tsx");
@@ -130,7 +131,7 @@ function sidecar(args: string[], o: { cwd: string; home: string }) {
     while ((nl = buffer.indexOf("\n")) >= 0) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
-      try { events.push({ at: Date.now(), e: JSON.parse(line) }); } catch {}
+      if (line.startsWith("{")) events.push({ at: Date.now(), e: JSON.parse(line) });
     }
   });
   return {
@@ -400,12 +401,9 @@ describe("a provider wait interrupted inside an operation", () => {
       // The suspend point: the unit's task is bound in the operation document and its checkpoint shows the in-place wait.
       const opFile = path.join(home, ".nexus", "tasks", "pw-op.json");
       const unitWaiting = () => {
-        try {
-          const unitTaskId = JSON.parse(fs.readFileSync(opFile, "utf-8")).operation?.units?.[0]?.agentTaskId;
-          return Boolean(unitTaskId) && readers(home, ws).task(unitTaskId).providerRecovery?.state === "WAITING";
-        } catch {
-          return false;
-        }
+        const text = onlyCodes(["ENOENT"], () => fs.readFileSync(opFile, "utf-8"), undefined);
+      const unitTaskId = text === undefined ? undefined : JSON.parse(text).operation?.units?.[0]?.agentTaskId;
+      return Boolean(unitTaskId) && readers(home, ws).task(unitTaskId).providerRecovery?.state === "WAITING";
       };
       await until(unitWaiting, () => `the unit's in-place provider wait (requests ${arrivals.length}; stderr: ${run.io.err.slice(-300)})`);
       run.interrupt();

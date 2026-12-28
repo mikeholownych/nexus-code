@@ -13,15 +13,14 @@ import { mergePolicies } from "../src/core/managed_policy.js";
 import { pinBase, VerifyService, type PinnedBase, type VerifyServiceConfig, type VerifyServiceDeps } from "../src/core/verify_service.js";
 import { makeHome, processGone, waitUntil } from "./helpers/fixtures.js";
 import { GOOD, BASE_FILES, withRepos, writeFiles } from "./helpers/verify_fixture.js";
+import { onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 function processStartTime(pid: number): string | undefined {
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+
+    const stat = onlyCodes(["ENOENT", "ESRCH"], () => fs.readFileSync(`/proc/${pid}/stat`, "utf8"), undefined);
+    if (stat === undefined) return undefined;
     const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
     return fields[19]; // field 22 (starttime), relative to field 3 after the command name
-  } catch {
-    return undefined;
-  }
 }
 
 const processes = () => spawnSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" }).stdout.split("\n").map((line) => {
@@ -54,7 +53,7 @@ async function cancelledLeavesNothing(command: string, marker: string, wanted: n
     const svc = service(repo, command, { killGraceMs: 2_000 });
     const controller = new AbortController();
     const running = svc.verify({ base }, controller.signal);
-    void running.catch(() => undefined);
+    void running;
     const live = () => processes().filter((entry) => entry.args.includes(marker));
     try {
       await waitUntil(() => live().length >= wanted, 60_000);
@@ -65,14 +64,14 @@ async function cancelledLeavesNothing(command: string, marker: string, wanted: n
     } finally {
       controller.abort();
       // On assertion/timeout paths, give VerifyService its normal cleanup window before cleaning any leak.
-      await waitUntil(() => live().length === 0, 8_000).catch(() => undefined);
+      await waitUntil(() => live().length === 0, 8_000);
       for (const leakedProcess of live()) {
         // Never signal a PID saved before a wait: it may have exited and been reused. On Linux, also bind cleanup
         // to /proc starttime and the exact argv observed immediately before the signal.
         if (!leakedProcess.startTime) continue;
         const current = processes().find((entry) =>
           entry.pid === leakedProcess.pid && entry.startTime === leakedProcess.startTime && entry.args === leakedProcess.args && entry.args.includes(marker));
-        if (current) try { process.kill(current.pid, "SIGKILL"); } catch { /* gone */ }
+        if (current) signalIfAlive(current.pid, "SIGKILL");
       }
     }
     assert.deepEqual(live().map((entry) => entry.pid).filter((pid) => !processGone(pid)), [], "no process of the tree outlives the cancellation");

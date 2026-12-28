@@ -19,7 +19,7 @@ async function server(handler: (req: http.IncomingMessage, body: any, res: http.
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = null;
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       seen.push({ url: req.url, body });
       handler(req, body, res);
     });
@@ -295,8 +295,8 @@ test("model listing and embeddings stop waiting on a silent server (PRV-05)", { 
   const srv = await server(() => { /* never answers */ });
   try {
     const started = Date.now();
-    await assert.rejects(client(srv.url).listModels());
-    await assert.rejects(client(srv.url).generateEmbedding("x"));
+    await assert.rejects(client(srv.url).listModels(), { name: "TimeoutError" });
+    await assert.rejects(client(srv.url).generateEmbedding("x"), { name: "TimeoutError" });
     assert.ok(Date.now() - started < 35_000);
   } finally { await srv.close(); }
 });
@@ -305,7 +305,7 @@ test("embeddings are switched off for the session after the endpoint says it has
   const srv = await server((_req, _b, res) => { res.writeHead(404); res.end("no embeddings"); });
   try {
     const c = client(srv.url);
-    await assert.rejects(c.generateEmbedding("a"));
+    await assert.rejects(c.generateEmbedding("a"), /Embedding request failed \(404\): no embeddings/);
     await assert.rejects(c.generateEmbedding("b"), /off for this session/);
     assert.equal(srv.seen.filter((r) => r.url?.endsWith("/embeddings")).length, 1, "the second call made no request");
   } finally { await srv.close(); }

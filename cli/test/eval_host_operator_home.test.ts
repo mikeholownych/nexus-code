@@ -26,15 +26,16 @@ test("operator protection selects the account home despite an isolated HOME", ()
 
 test("invalid account identity or home fails closed", async () => {
   const { operatorAccountHome } = await import(pathToFileURL(MODULE).href);
-  for (const account of [null, {}, { uid: process.getuid(), homedir: "relative" },
-    { uid: process.getuid(), homedir: "/" }, { uid: process.getuid() + 1, homedir: os.tmpdir() },
-    { uid: process.getuid(), homedir: "/bad\0home" }]) {
-    assert.throws(() => operatorAccountHome(account));
+  const identity = /must identify the current uid and an absolute home directory/;
+  for (const [account, expected] of [[null, identity], [{}, identity], [{ uid: process.getuid(), homedir: "relative" }, identity],
+    [{ uid: process.getuid(), homedir: "/" }, /must be an existing non-root directory/], [{ uid: process.getuid() + 1, homedir: os.tmpdir() }, identity],
+    [{ uid: process.getuid(), homedir: "/bad\0home" }, identity]] as const) {
+    assert.throws(() => operatorAccountHome(account), expected);
   }
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-invalid-account-home-"));
   try {
     const file = path.join(scratch, "file"); fs.writeFileSync(file, "fixture");
-    assert.throws(() => operatorAccountHome({ uid: process.getuid(), homedir: file }));
-    assert.throws(() => operatorAccountHome({ uid: process.getuid(), homedir: path.join(scratch, "missing") }));
+    assert.throws(() => operatorAccountHome({ uid: process.getuid(), homedir: file }), /operator account home must be an existing non-root directory/);
+    assert.throws(() => operatorAccountHome({ uid: process.getuid(), homedir: path.join(scratch, "missing") }), { code: "ENOENT" });
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });

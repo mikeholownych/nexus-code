@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync, execSync, spawnSync } from "node:child_process";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 describe("WP-11: Security Lifecycle Gates & Segregation (INC-12, SCAN-001..005, REL-001..004, SEGR-001..003)", () => {
   const rootDir = path.resolve(import.meta.dirname, "../..");
@@ -88,12 +89,7 @@ ${bodies[report]}
         .split(path.delimiter)
         .map((entry) => path.join(entry, utility))
         .find((candidate) => {
-          try {
-            fs.accessSync(candidate, fs.constants.X_OK);
-            return true;
-          } catch {
-            return false;
-          }
+          return onlyCodes(["ENOENT", "EACCES", "ENOTDIR"], () => { fs.accessSync(candidate, fs.constants.X_OK); return true; }, false);
         });
       assert.ok(source, `Required test utility ${utility} must be available`);
       fs.symlinkSync(fs.realpathSync(source), path.join(dir, utility));
@@ -170,14 +166,11 @@ ${bodies[report]}
 
       // Run secret pattern match against repo
       const pattern = "ghp_[A-Za-z0-9_]{36,}";
-      let detected = false;
-      try {
-        const matches = execFileSync("git", ["grep", "-EI", pattern], {
+      // git grep exits 1 when nothing matches, which throws here and fails the test.
+      const detected = execFileSync("git", ["grep", "-EI", pattern], {
           cwd: tmpDir,
           encoding: "utf-8",
-        });
-        if (matches.length > 0) detected = true;
-      } catch {}
+        }).length > 0;
 
       assert.strictEqual(detected, true, "Secret scanner must detect synthetic GitHub token");
     } finally {

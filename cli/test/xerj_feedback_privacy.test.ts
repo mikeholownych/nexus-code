@@ -12,12 +12,12 @@ test("public feedback rejects synthetic private data and accepts fixed public fi
   assert.doesNotThrow(() => assertPublicFeedbackPreview(report));
   for (const privateValue of ["/home/example/private", "C:\\Users\\example", "192.168.1.1",
     "example@example.invalid", "ghp_SYNTHETIC", "token=synthetic", "alice.internal.example", "/srv/private/file"]) {
-    assert.throws(() => assertPublicFeedbackPreview(report + privateValue));
+    assert.throws(() => assertPublicFeedbackPreview(report + privateValue), { message: "Feedback preview contains private data or is unrecognized" });
     assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\n${privateValue}`), /ready-to-run/);
     assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --text "${privateValue}"`), /ready-to-run/);
   }
   assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --url https://github.com/private-org/private-repo`), /ready-to-run/);
   assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\ngh pr create --repo private-org/private-repo`), /ready-to-run/);
-  assert.throws(() => assertPublicFeedbackPreview("unrecognized output"));
+  assert.throws(() => assertPublicFeedbackPreview("unrecognized output"), { message: "Feedback preview contains private data or is unrecognized" });
   assert.ok(publicFeedbackArgs.includes("--no-autofill"));
 });

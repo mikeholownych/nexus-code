@@ -14,10 +14,10 @@ test("RH-QUEUE and RH-STEER validate bounded attachment and child identities", (
   const parse = (command: object) => parseCommand(JSON.stringify({ v: 1, ...command }));
   const ids = Array.from({ length: 8 }, (_, i) => `a${i}`);
   assert.deepEqual((parse({ type: "steer", id: "s", text: "hello", attachment_ids: ids }) as any).attachment_ids, ids);
-  assert.throws(() => parse({ type: "steer", id: "s", text: "hello", attachment_ids: [...ids, "extra"] }));
-  assert.throws(() => parse({ type: "steer", id: "s", text: "hello", attachment_ids: ["a", "a"] }));
+  assert.throws(() => parse({ type: "steer", id: "s", text: "hello", attachment_ids: [...ids, "extra"] }), /up to 8 distinct attachment ids/);
+  assert.throws(() => parse({ type: "steer", id: "s", text: "hello", attachment_ids: ["a", "a"] }), /up to 8 distinct attachment ids/);
   assert.equal((parse({ type: "child.steer", id: "s", child_id: "child", text: "hello", attachment_ids: ids }) as any).child_id, "child");
-  assert.throws(() => parse({ type: "child.steer", id: "s", text: "hello" }));
+  assert.throws(() => parse({ type: "child.steer", id: "s", text: "hello" }), /child\.steer requires a child id and text/);
 });
 
 test("RH-GOAL formats the same bounded pause sentence for both projections", () => {

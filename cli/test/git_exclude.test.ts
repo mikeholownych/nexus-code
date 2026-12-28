@@ -16,6 +16,7 @@ import { flockSync } from "fs-ext-extra-prebuilt";
 import { previewMemoryIgnore, previewMemoryRoot, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
 import { ensureGitExclude, ensureSelfIgnore } from "../src/core/git_exclude.js";
 import { withFileWriteFault } from "./helpers/write_fault.js";
+import { exitZero } from "./helpers/expected_errors.js";
 
 // Worktree helpers also spawn Git. Isolate the whole fixture process so
 // neither setup nor the code under test can update a caller-owned index.
@@ -33,7 +34,7 @@ function makeRepo(exclude: string | null): { root: string; excludePath: string }
   const excludePath = path.join(root, ".git", "info", "exclude");
   fs.mkdirSync(path.dirname(excludePath), { recursive: true });
   if (exclude === null) {
-    try { fs.unlinkSync(excludePath); } catch {}
+    fs.rmSync(excludePath, { force: true });
   } else {
     fs.writeFileSync(excludePath, exclude);
   }
@@ -41,12 +42,7 @@ function makeRepo(exclude: string | null): { root: string; excludePath: string }
 }
 
 function isIgnored(root: string, relative: string): boolean {
-  try {
-    execFileSync("git", ["check-ignore", "-q", relative], { cwd: root, stdio: "pipe" });
-    return true;
-  } catch {
-    return false;
-  }
+  return exitZero(() => execFileSync("git", ["check-ignore", "-q", relative], { cwd: root, stdio: "pipe" }), 1);
 }
 
 test("a comment mentioning .nexus does not suppress the ignore rule", () => {

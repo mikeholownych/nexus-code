@@ -37,8 +37,8 @@ test("RH-UNDO restores only the owning turn's paths and preserves unrelated work
     write("created", "agent new");
     write("existing", "agent edit");
     write("unrelated", "keep me");
-    assert.throws(() => manager.recordTurnPaths(cp.id, "other", ["tracked"]));
-    assert.throws(() => manager.recordTurnPaths(cp.id, "turn_1", ["../outside"]));
+    assert.throws(() => manager.recordTurnPaths(cp.id, "other", ["tracked"]), /Invalid checkpoint turn ownership or paths/);
+    assert.throws(() => manager.recordTurnPaths(cp.id, "turn_1", ["../outside"]), /Invalid checkpoint turn ownership or paths/);
     manager.recordTurnPaths(cp.id, "turn_1", ["tracked", "deleted", "created", "existing"]);
     const result = manager.rollbackLast();
     assert.equal(result.success, true, result.message);

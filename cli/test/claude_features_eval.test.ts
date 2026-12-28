@@ -418,9 +418,9 @@ test("reviewed workflow evaluation refuses replay of a quarantined partial opera
   const record = world.store.manager.getStateFilePath(first.id);
   fs.writeFileSync(record, '{"schemaVersion":1,"operation":');
   let refused = 0;
-  for (const name of ["partial record", "same ID after quarantine"]) {
+  for (const [name, expected] of [["partial record", /Corrupt state for task ID/], ["same ID after quarantine", /already admitted, but its durable operation is missing/]] as const) {
     await t.test(name, async () => {
-      await assert.rejects(world.reopenBatch().runAcceptedPlan(world.plans, world.draft.id, world.draft.digest));
+      await assert.rejects(world.reopenBatch().runAcceptedPlan(world.plans, world.draft.id, world.draft.digest), expected);
       assert.equal(world.stats.attempts, 1, "a corrupt prior record must not be treated as permission to rerun work");
       refused++;
     });

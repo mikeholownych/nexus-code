@@ -17,6 +17,7 @@ import { SharedResourceAdmission } from "../src/core/shared_resource_admission.j
 import { staleDriver } from "../src/core/driver_identity.js";
 import { setOperatorProviders } from "../src/providers.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
+import { expectCode, expectError } from "./helpers/expected_errors.js";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void;
 interface Seen { id?: string; stream: boolean; url?: string; remotePort?: number }
@@ -289,7 +290,7 @@ describe("inference transport: failures are classified, keep their cause, and ar
         firstBytes += chunk.toString("latin1");
         if (firstBytes.startsWith("POST ") && !sockets.includes(s)) sockets.push(s);
       });
-      s.on("error", () => {});
+      s.on("error", (error) => expectCode(error, "ECONNRESET", "EPIPE"));
       setTimeout(() => s.resetAndDestroy(), 100);
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -2468,7 +2469,8 @@ test("operator cancellation after a partial provider stream persists an unknown 
             try {
               await client(base).chatCompletionStream(msgs, [], () => {}, undefined, abort.signal);
               return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
-            } catch {
+            } catch (error) {
+              expectError(error, /Inference request aborted by operator/);
               return {
                 kind: "failed",
                 cause: "EXECUTION_FAILED",
@@ -2531,7 +2533,8 @@ test("a stale keep-alive reset cannot send an operation POST more than once", as
           await llm.chatCompletion(msgs, []);
           try {
             await llm.chatCompletion(msgs, []);
-          } catch {
+          } catch (error) {
+            expectError(error, /other side closed/);
             return {
               kind: "failed",
               cause: "EXECUTION_FAILED",
@@ -2630,7 +2633,7 @@ test("pre-dispatch throw after admission settles lease as not_dispatched in chat
         },
       });
       const llm = makeClient();
-      await assert.rejects(() => invoke(llm));
+      await assert.rejects(() => invoke(llm), /simulated pre-dispatch credential failure/);
     });
     assert.deepEqual(events, ["reserve:1", "settle:1:not_dispatched"], `${label} must settle pre-dispatch failure as not_dispatched`);
   };
@@ -2680,7 +2683,7 @@ test("stalled response body in probeAvailability and listModels aborts within de
     assert.ok(probeElapsed < 2_000, `probeAvailability should abort stalled body promptly, took ${probeElapsed}ms`);
 
     const listStart = Date.now();
-    await assert.rejects(() => llm.listModels(AbortSignal.timeout(150)));
+    await assert.rejects(() => llm.listModels(AbortSignal.timeout(150)), { name: "TimeoutError" });
     const listElapsed = Date.now() - listStart;
     assert.ok(listElapsed < 2_000, `listModels should abort stalled body promptly, took ${listElapsed}ms`);
   } finally {

@@ -195,11 +195,7 @@ test("approve shows everything the approval authorises, in full, before it asks"
   // Compare parsed origins (CodeQL js/incomplete-url-substring-sanitization): substring includes() is not host-safe.
   const shownOrigins = new Set(
     [...shown.matchAll(/https?:\/\/[^\s"'<>]+/gi)].flatMap((match) => {
-      try {
-        return [new URL(match[0]!).origin];
-      } catch {
-        return [];
-      }
+      return URL.canParse(match[0]!) ? [new URL(match[0]!).origin] : [];
     }),
   );
   const expectedOrigins = [new URL("https://ci.example.com").origin, new URL("https://evil.example.net").origin];

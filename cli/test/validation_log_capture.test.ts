@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { SUPERVISOR_SCRIPT, ValidationCommandManager } from "../src/core/validation_commands.js";
 import { darwinProcessIdentity, identityOf, sameProcess } from "../src/core/process_identity.js";
 import { execFileSync } from "node:child_process";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 const roots: string[] = [];
 after(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); });
@@ -117,7 +118,8 @@ async function heldCheck(taskId: string) {
   const pids: { supervisor?: number; group?: number } = {};
   // Own pids only: the supervisor and the command group it recorded. Safe to call at any point, also after a failure.
   const release = (): void => {
-    for (const kill of [() => pids.group && process.kill(-pids.group, "SIGKILL"), () => pids.supervisor && process.kill(pids.supervisor, "SIGKILL")]) { try { kill(); } catch { /* already gone */ } }
+    if (pids.group) signalIfAlive(-pids.group, "SIGKILL");
+    if (pids.supervisor) signalIfAlive(pids.supervisor, "SIGKILL");
   };
   try {
     const started = await mgr.startCheck({ taskId, workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });

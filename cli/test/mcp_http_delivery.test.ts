@@ -266,7 +266,7 @@ test("MCP initialize timeout does not send a forbidden cancellation notification
     killed: false,
     stdin: { write(raw: string) { writes.push(JSON.parse(raw)); return true; } },
   };
-  await assert.rejects(connection.sendRequest("initialize", {}, 20));
+  await assert.rejects(connection.sendRequest("initialize", {}, 20), /MCP request 'initialize' timed out after 20ms/);
   (connection as any).child = null;
 
   assert.deepEqual(writes.map((message) => message.method), ["initialize"]);

@@ -150,8 +150,9 @@ async function observe(recording: WireRecording): Promise<Observed> {
         let errors: string[];
         try {
           errors = validate(JSON.parse(line), COMMAND, schema);
-        } catch {
-          errors = ["not JSON"];
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          errors = [`not JSON: ${error.message}`];
         }
         if (step.malformed === undefined && errors.length) observed.problems.push(`${label}: the line is not a valid command (${errors.join("; ")}); mark it "malformed" if that is intended`);
         if (step.malformed !== undefined && !errors.length) observed.problems.push(`${label}: marked malformed, but the line is a valid command`);

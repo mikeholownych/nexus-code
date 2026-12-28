@@ -7,6 +7,7 @@ import path from "node:path";
 import http from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -70,7 +71,7 @@ echo 'goose-storage-probe 1.0.0'
         stdio: ["ignore", "pipe", "pipe"], detached: true,
       });
       let stdout = "", stderr = "";
-      const stop = () => { if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch {} };
+      const stop = () => { if (child.pid) signalIfAlive(-child.pid, "SIGKILL"); };
       const timer = setTimeout(() => {
         stop(); child.stdout.destroy(); child.stderr.destroy();
         reject(new Error(`version-probe runner exceeded 45 seconds: ${stderr}`));
