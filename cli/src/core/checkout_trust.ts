@@ -235,10 +235,12 @@ export function programSettingReason(gitDir: string): string | undefined {
   return undefined;
 }
 
-/** Whether each workspace this process works in had a repository before any sandboxed command ran there. */
+/** Whether each workspace (by its real path) had a repository before any sandboxed command of this process ran there. */
 const repositoryAtStart = new Map<string, boolean>();
 /** Record it now, before the first sandboxed command; later calls change nothing. */
-export function rememberRepositoryPresence(root: string): void {
+export function rememberRepositoryPresence(workspace: string): void {
+  if (!fs.existsSync(workspace)) return; // no sandboxed command can start there yet
+  const root = fs.realpathSync(workspace);
   if (!repositoryAtStart.has(root)) repositoryAtStart.set(root, fs.existsSync(path.join(root, ".git")));
 }
 

@@ -229,7 +229,17 @@ test("a git that a command leaves in a PATH directory of the workspace never run
   fs.symlinkSync(path.join(repo, "bin/git"), path.join(direct, "git"));
   fs.symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), path.join(repo, "current"));
   fs.symlinkSync(path.join(repo, "current"), path.join(chained, "git"));
-  for (const entry of [path.join(repo, "bin"), "bin", direct, chained]) {
+  // `..` after a link is applied where the link leads: this names the workspace's bin, not one beside `around`.
+  const around = path.join(base, "around");
+  const beyond = path.join(base, "beyond");
+  fs.mkdirSync(around);
+  fs.mkdirSync(path.join(repo, "deep"));
+  fs.symlinkSync(path.join(repo, "deep"), path.join(around, "link"));
+  // The same, by a link that itself stays outside the workspace.
+  fs.mkdirSync(path.join(beyond, "deep"), { recursive: true });
+  fs.symlinkSync(path.join(repo, "bin"), path.join(beyond, "bin"));
+  fs.symlinkSync(path.join(beyond, "deep"), path.join(around, "outside"));
+  for (const entry of [path.join(repo, "bin"), "bin", direct, chained, `${around}/link/../bin`, `${around}/outside/../bin`]) {
     process.env.PATH = `${entry}${path.delimiter}${savedPath}`;
     const lock = gitSettingsLock(repo);
     assert.equal(lock.refusal, undefined);

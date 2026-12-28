@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { commitChanges, getGitInfo, trustedGitArgs, workspaceChangedPaths } from "../src/git.js";
+import { changedPathsSince, commitChanges, getGitInfo, trustedGitArgs, workspaceChangedPaths } from "../src/git.js";
 import { workspaceFingerprint } from "../src/loop.js";
 import { computeCandidateIdentitySync } from "../src/core/candidate.js";
 import { readPlainFile, rememberRepositoryPresence } from "../src/core/checkout_trust.js";
@@ -165,6 +165,46 @@ test("ordinary repositories and submodules keep working, with the operator's own
   fs.writeFileSync(path.join(repo, "libs/one/file"), "edited\n");
   assert.equal(getGitInfo(repo).dirtyCount, 1, "an edited submodule still shows as changed");
   assert.deepEqual(trustedGitArgs(repo), ["-c", "core.fsmonitor=false"]);
+});
+
+test("a submodule with a hook that a status or diff would run is refused; its other hooks are not", () => {
+  const { repo, marker } = repository();
+  const sub = path.join(repo, "sub");
+  init(sub);
+  fs.writeFileSync(path.join(sub, "x"), "one\n");
+  git(sub, "add", ".");
+  git(sub, "commit", "-qm", "sub");
+  git(repo, "add", "sub");
+  git(repo, "commit", "-qm", "with a submodule");
+  const plant = (hook: string) => {
+    fs.writeFileSync(path.join(sub, ".git/hooks", hook), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    const later = new Date(Date.now() + 5_000);
+    fs.utimesSync(path.join(sub, "x"), later, later); // makes Git refresh, and so rewrite, the submodule's index
+  };
+  plant("post-checkout");
+  assert.deepEqual(changedPathsSince(repo, "HEAD"), ["file"]);
+  plant("post-index-change");
+  assert.throws(() => changedPathsSince(repo, "HEAD"), /has the Git hook .*post-index-change/);
+  assert.equal(commitChanges(repo, "x").success, false);
+  assert.equal(fs.existsSync(marker), false);
+  git(repo, "diff", "--name-only"); // the control: Git does run it when nothing checks
+  assert.equal(fs.existsSync(marker), true);
+});
+
+test("a repository created during the session is recognised when the workspace was opened through a link", () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-host-git-")));
+  cleanup.push(base);
+  const repo = path.join(base, "repo");
+  const alias = path.join(base, "alias");
+  const marker = path.join(base, "escaped");
+  fs.mkdirSync(repo);
+  fs.symlinkSync(repo, alias);
+  rememberRepositoryPresence(alias);
+  init(repo);
+  fs.writeFileSync(path.join(repo, "file"), "base\n");
+  fs.writeFileSync(path.join(repo, ".git/hooks/pre-commit"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  for (const workspace of [alias, repo]) assert.equal(commitChanges(workspace, "x").success, false);
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test("a hook in a repository created during the session does not run, for a commit or a new worktree", () => {

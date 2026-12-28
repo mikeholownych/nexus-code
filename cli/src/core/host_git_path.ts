@@ -24,7 +24,10 @@ function isExecutable(file: string): boolean {
 
 const MAX_LINKS = 40;
 
-/** Whether `file` lies in one of `roots`, or is reached through a link that does: a command could point that elsewhere. */
+/**
+ * Whether `file` lies in one of `roots`, or is reached through a link that does: a command could point that elsewhere.
+ * Pass the path as written: joining or resolving it first would drop a `..` that the kernel applies after a link.
+ */
 function leadsInto(roots: readonly string[], file: string): boolean {
   let real = path.parse(file).root;
   const parts = file.slice(real.length).split(path.sep);
@@ -50,14 +53,14 @@ function leadsInto(roots: readonly string[], file: string): boolean {
 export function pinHostGit(workspace: string): void {
   const entries = (process.env.PATH ?? "").split(path.delimiter);
   const roots = [path.resolve(workspace), realOrSame(path.resolve(workspace))];
-  const trusted = (dir: string) => path.isAbsolute(dir) && !leadsInto(roots, path.resolve(dir));
-  const trustedProgram = (dir: string, name: string) => !leadsInto(roots, path.join(dir, name));
+  const trusted = (dir: string) => path.isAbsolute(dir) && !leadsInto(roots, dir);
+  const trustedProgram = (dir: string, name: string) => !leadsInto(roots, dir + path.sep + name);
   if (entries.every((dir) => trusted(dir) && PINNED_PROGRAMS.every((name) => trustedProgram(dir, name)))) return;
   const pinned = path.join(path.resolve(resolveStateRoot({})), "host-bin");
   const searched = entries.filter((dir) => trusted(dir) && !isWithin(pinned, dir));
   const find = (name: string): string | undefined => {
     for (const dir of searched) {
-      const file = path.join(dir, name);
+      const file = dir + path.sep + name;
       try {
         fs.accessSync(file, fs.constants.X_OK);
         if (fs.statSync(file).isFile() && trustedProgram(dir, name)) return file;

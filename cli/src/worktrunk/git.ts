@@ -172,6 +172,9 @@ function plantedSubmoduleReason(dir: string, depth = 0): string | undefined {
     let subGitDir: string;
     try { subGitDir = fs.realpathSync(path.resolve(sub, resolveGitDir(sub))); } catch { return `${path.join(sub, ".git")} could not be verified`; }
     if (fs.lstatSync(path.join(subGitDir, "commondir"), { throwIfNoEntry: false })) return `${path.join(subGitDir, "commondir")} redirects a submodule's configuration`;
+    // The one hook that reporting a submodule's status can run; the others, which git-lfs also installs, need a command there.
+    const hook = path.join(subGitDir, "hooks", "post-index-change");
+    if (fs.lstatSync(hook, { throwIfNoEntry: false })) return `the submodule ${sub} has the Git hook ${hook}`;
     const reason = programSettingReason(subGitDir) ?? plantedSubmoduleReason(sub, depth + 1);
     if (reason) return reason;
   }
