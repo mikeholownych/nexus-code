@@ -273,6 +273,19 @@
     "description": "Remove final authorization recheck"
   },
   {
+    "id": "A11",
+    "critical": true,
+    "file": "cli/src/core/remote_execution_authority.ts",
+    "before": "if (signal?.aborted) throw new Error(\"Remote authorization cancelled\");\n        confirmed = approved",
+    "after": "confirmed = approved",
+    "test": "cli/test/nxe_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-A11",
+    "marker": "NXE-A11",
+    "description": "Cache an approval that arrives after cancellation"
+  },
+  {
     "id": "R01",
     "critical": true,
     "file": "cli/src/core/remote_execution_store.ts",

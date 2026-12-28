@@ -1,10 +1,11 @@
 # NXE durable execution goal
 
 This is the persistent implementation and acceptance record for PR #1672.
-Keep the goal open until each gate has its own evidence. The existing draft
+Keep the goal open until each gate has its own evidence. The existing PR
 targets v1.4.2. On 2026-12-27 the owner explicitly included NXE in v1.4.2,
-superseding the earlier separate-milestone decision. The PR remains a draft.
-No merge or release is authorized.
+superseding the earlier separate-milestone decision. Later that day the owner
+approved merging this PR into `release/v1.4.2` once its required checks pass and
+every review point is settled. Tagging and publishing stay with the owner.
 
 ## State transitions
 
@@ -57,7 +58,7 @@ or establish exactly-once external effects. No production route is installed.
 | NXER-04 | Internal policy digest resolves effective resources, network, artifacts, output and deadline. Canonical authority rechecks candidate, role, tools and sandbox. Provider enforcement and EC-1 encoding remain blocked. |
 | NXER-05 | Remediated for the offline boundary. Pre-submit denial is distinct from submission-possible. Lost replies reconcile without replay. Cancellation remains uncertain; repeat delivery requires an explicitly idempotent transport. |
 | NXER-06 | Prior automated XERJ report reportedly included a local path. The incident-specific outbound payload and recipient cannot be independently established from repository evidence. Offline synthetic probes show explicit report fields can echo private values. Use generic allowlisted fields, disable autofill and inspect dry-run output. Native XERJ must enforce redaction at its submission boundary. Do not reproduce the path. |
-| NXER-07 | Resolved by explicit owner scope change on 2026-12-27. Include NXE in v1.4.2, retain the existing draft target. Later that day the owner approved merging this PR into `release/v1.4.2` once its required checks pass and every review point is settled. Tagging and publishing stay with the owner. |
+| NXER-07 | Resolved by explicit owner scope change on 2026-12-27. Include NXE in v1.4.2 and keep that target. Later that day the owner approved merging this PR into `release/v1.4.2` once its required checks pass and every review point is settled. Tagging and publishing stay with the owner. |
 
 ## EC-1 compatibility
 
@@ -309,7 +310,9 @@ survived D05, D06 and A09. The stale publication test now exercises a fenced
 write, the file-sync mutation targets the actual durable writer and the final
 authority test reaches the last recheck. An equivalent wrapper removal was
 replaced with a defect in the actual file synchronization path. The final
-qualification result must be read from the exact-head CI artifact.
+qualification result must be read from the exact-head CI artifact. A11, added
+after review, caches an approval that arrives after cancellation: the registry
+now has 31 required cases.
 
 NXER-12 preserves the earlier incomplete local full-suite run separately from
 hosted CI. The focused Node 22 and 24 runs reported 245 passing tests after

@@ -144,7 +144,7 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
     const r = await reconcileRemoteExecution(f.binding, f.transport, f.journal); check(id, r.action, "stop_unknown"); },
 };
 
-for (const id of ["A01", "A04", "A05", "A06"]) scenarios[id] = async (t, marker) => {
+for (const id of ["A01", "A04", "A05", "A06", "A11"]) scenarios[id] = async (t, marker) => {
   const repo = makeRepo({ "a.txt": "base\n" });
   const candidateId = computeCandidateIdentitySync(repo, { includeUntracked: true }).candidateId;
   const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:9/v1", model: "test", maxSteps: 4,
@@ -158,14 +158,23 @@ for (const id of ["A01", "A04", "A05", "A06"]) scenarios[id] = async (t, marker)
   const discovery = { enabled: true, expectedEndpoint: "endpoint", authenticatedEndpoint: "endpoint", profileDigest: policy.profileDigest,
     capability: "proc_exec", nowMs: 1500, requiredGuarantees: ["workspace_confinement", "network_policy", "process_cleanup"], resources: policy.resources };
   let prompts = 0, current = true;
+  const cancelled = new AbortController();
   const authorize = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy,
-    approvalCurrent: () => current, onConfirm: async () => { prompts++; if (id === "A04") current = false; return true; } });
+    approvalCurrent: () => current, onConfirm: async () => { prompts++; if (id === "A04") current = false;
+      if (id === "A11") cancelled.abort(); return true; } });
   if (id === "A01") {
     const engine = agent.getAuthorityEngine(); const original = engine.admit.bind(engine); let calls = 0;
     engine.admit = async (...args) => ++calls === 1 ? original(...args) : { admitted: false } as any;
   }
   if (id === "A05") policy.networkOrigins.push("https://example.invalid");
   if (id === "A06") fs.writeFileSync(path.join(repo, "a.txt"), "changed\n");
+  if (id === "A11") {
+    // The answer of a cancelled request is not reused: the next one asks again.
+    const late = await authorize(request, bindRemoteRequest(request), discovery, cancelled.signal);
+    const next = await authorize(request, bindRemoteRequest(request), discovery);
+    check(marker, [late, next, prompts], [false, true, 2]);
+    return;
+  }
   const allowed = await authorize(request, bindRemoteRequest(request), discovery);
   check(marker, id === "A06" ? [allowed, prompts] : allowed, id === "A06" ? [false, 0] : false);
 };

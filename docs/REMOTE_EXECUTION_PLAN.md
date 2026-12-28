@@ -4,8 +4,9 @@
 
 The owner accepted the NXE scope on 2026-12-27 and explicitly included NXE in
 v1.4.2. This supersedes the earlier separate-milestone decision. PR #1672
-remains a draft targeting release/v1.4.2. Scope inclusion does not authorize
-merging, publishing, live execution or release qualification. See
+targets release/v1.4.2. The owner approved merging it there once its required
+checks pass and every review point is settled. That does not authorize tagging,
+publishing, live execution or release qualification. See
 [the durable execution record](REMOTE_EXECUTION_DURABILITY.md) for current gates.
 
 Nexus owns tool admission, approvals, candidate identity, operation state,
