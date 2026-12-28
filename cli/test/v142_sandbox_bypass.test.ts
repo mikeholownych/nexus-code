@@ -267,6 +267,14 @@ test("audit export includes the recorded bypass posture", t => {
     tasksDir: path.join(root, "tasks"), out: path.join(root, "bundle"), workspace: root });
   const posture = JSON.parse(fs.readFileSync(path.join(result.written.dir, "receipts", "execution-posture.json"), "utf8"));
   assert.deepEqual(posture, { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
+
+  // A fork that ran in the sandbox says what its source did, and does not claim that for itself.
+  manager.saveSession({ id: "test-fork", workspace: root, model: "test",
+    forkedFrom: { sessionId: "test-session", atMessage: 1, at: "2026-12-27T00:00:00.000Z", sourceBypass: true } });
+  const fork = exportAuditBundle({ id: "test-fork", store: "sessions", sessionsDir,
+    tasksDir: path.join(root, "tasks"), out: path.join(root, "fork-bundle"), workspace: root });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fork.written.dir, "receipts", "execution-posture.json"), "utf8")),
+    { source_sandbox_mode: "dangerously_bypassed" });
 });
 
 
@@ -319,6 +327,32 @@ test("sidecar refuses review mode under dangerous bypass", async t => {
     assert.equal(result?.success, false);
     assert.equal(app.getAgent().getApprovalMode(), "auto");
   } finally { app.shutdown(); }
+});
+
+test("the REPL keeps auto mode under dangerous bypass, and still asks about an edit of the verification policy", async t => {
+  const root = fixture(t);
+  const app = new ApplicationCore({ ...buildConfig({ workspace: root }, { dangerousBypass: true }), coreBinaryPath: path.resolve("../core/target/release/harness-core") });
+  t.after(() => app.shutdown());
+  t.mock.method(console, "log", () => {});
+  const repl: any = new InteractiveRepl(app, "review");
+  assert.equal(repl.getApprovalMode(), "auto", "the mode asked for at the start");
+  assert.equal(repl.setApprovalMode("review"), false);
+  assert.deepEqual([repl.getApprovalMode(), app.getAgent().getApprovalMode()], ["auto", "auto"]);
+
+  // A terminal stand-in: only the operator's answers are given.
+  repl.rl = {};
+  const answers = ["n", "y"];
+  repl.askDuringTurn = async () => answers.shift() ?? null;
+  const policy = path.join(root, ".nexus-security.json");
+  const write = () => (app.getAgent() as any).dispatchToolCall({ id: "policy", type: "function", function: {
+    name: "write_file", arguments: JSON.stringify({ path: ".nexus-security.json", content: "{}" }),
+  } }, 1, "agent", (tool: string, args: any, question: any, options: any) => repl.confirmAction(tool, args, question, options));
+  assert.equal((await write()).receipt.success, false);
+  assert.equal(fs.existsSync(policy), false);
+  const approved = await write();
+  assert.equal(approved.receipt.success, true, approved.receipt.error);
+  assert.equal(fs.readFileSync(policy, "utf8"), "{}");
+  assert.deepEqual(answers, [], "both edits were asked about");
 });
 
 test("saving a resumed fork preserves bypass provenance", t => {

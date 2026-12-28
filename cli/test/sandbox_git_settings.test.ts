@@ -463,6 +463,47 @@ test("the next command says which services ended with the old sandbox", { skip: 
   }
 });
 
+test("a linked worktree's command on macOS cannot read its repository's Git directory", { skip: process.platform === "darwin" ? SKIP : "macOS only" }, () => {
+  const { base, repo } = repository();
+  const linked = path.join(base, "linked");
+  git(repo, "config", "test.private", "fixture-secret");
+  git(repo, "worktree", "add", "-qb", "topic", linked);
+  const config = path.join(repo, ".git", "config");
+  const read = run(`cat '${config}'; echo kept > kept; cat kept`, linked);
+  assert.equal(read.stdout, "kept\n", "the command runs, and sees nothing of the configuration");
+  assert.match(read.stderr, /Operation not permitted/);
+  for (const command of ["git status", "git add kept"]) {
+    const refused = run(command, linked);
+    assert.notEqual(refused.status, 0, command);
+    assert.doesNotMatch(refused.stdout + refused.stderr, /fixture-secret/);
+  }
+  assert.equal(git(linked, "diff", "--cached", "--name-only"), "");
+});
+
+test("a command cancelled while the old sandbox lists its services leaves the note to the next one", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  try {
+    assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    const turn = new AbortController();
+    bridge.setTurnSignal(turn.signal);
+    const cancelled = bridge.executeTool("run_command", { command: "true" });
+    const channel = (bridge as any).channels.primary;
+    for (let i = 0; i < 1000 && !channel.replacing; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(channel.replacing, "precondition: the old sandbox is being replaced");
+    turn.abort();
+    const result = await cancelled;
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /the turn was cancelled/);
+    bridge.setTurnSignal(undefined);
+    const next = await bridge.executeTool("run_command", { command: "true" });
+    assert.match(next.output, /ended with it: web\. Start them again/);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
