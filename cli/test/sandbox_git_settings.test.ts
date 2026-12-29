@@ -728,18 +728,22 @@ test("a command that fails without a result still says which services ended", { 
     const next = await bridge.executeTool("run_command", { command: "true" });
     assert.doesNotMatch(next.output + (next.error ?? ""), /Start them again/, "told once");
   } finally {
-    // Also release the gate on assertion or setup failure.
-    fs.writeSync(gateFd, "\n");
-    // A command that has not opened the FIFO yet must fail its open instead
-    // of waiting after the fixture closes its last writer.
-    fs.unlinkSync(gate);
-    fs.closeSync(gateFd);
-    let shutdownSucceeded = false;
-    try { await bridge.shutdown(); shutdownSucceeded = true; }
-    finally {
-      await observer.finish();
-      trace.add("shutdown", { success: shutdownSucceeded });
-      t.diagnostic("sandbox lifecycle " + JSON.stringify({ events: trace.entries(), dropped: trace.dropped() }));
+    try {
+      // Release the gate even on assertion failure. Unlink before closing
+      // so a late command cannot block opening the FIFO.
+      try { fs.writeSync(gateFd, "\n"); }
+      finally {
+        try { fs.unlinkSync(gate); }
+        finally { fs.closeSync(gateFd); }
+      }
+    } finally {
+      let shutdownSucceeded = false;
+      try { await bridge.shutdown(); shutdownSucceeded = true; }
+      finally {
+        await observer.finish();
+        trace.add("shutdown", { success: shutdownSucceeded });
+        t.diagnostic("sandbox lifecycle " + JSON.stringify({ events: trace.entries(), dropped: trace.dropped() }));
+      }
     }
   }
 });
