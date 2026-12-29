@@ -697,6 +697,46 @@ function terminateSandboxFixtureGroup(worker: ChildProcess): boolean {
   return process.kill(-worker.pid, "SIGKILL");
 }
 
+function openSandboxFixtureGate(gate: string): number {
+  execFileSync("mkfifo", [gate]);
+  try { return fs.openSync(gate, fs.constants.O_RDWR | fs.constants.O_NONBLOCK); }
+  catch (error) {
+    fs.unlinkSync(gate);
+    throw error;
+  }
+}
+
+function releaseSandboxFixtureService(fd: number, gate: string): void {
+  // The background command owns a separate process group. Release it even
+  // when killing the worker prevents its normal service cleanup.
+  try { fs.writeSync(fd, "\n"); }
+  finally {
+    try { fs.unlinkSync(gate); }
+    finally { fs.closeSync(fd); }
+  }
+}
+
+test("sandbox fixture service release acknowledges the waiting process", { skip: process.platform === "win32" }, async () => {
+  const { repo } = repository();
+  const gate = path.join(repo, "service-gate");
+  const fd = openSandboxFixtureGate(gate);
+  const child = spawn("bash", ["-c", "exec 3< service-gate; printf ready; read -t 5 -r _ <&3"], {
+    cwd: repo, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"],
+  });
+  let released = false;
+  try {
+    await once(child.stdout!, "data", { signal: AbortSignal.timeout(5000) });
+    const closed = once(child, "close", { signal: AbortSignal.timeout(6000) });
+    released = true;
+    releaseSandboxFixtureService(fd, gate);
+    const [code] = await closed;
+    assert.equal(code, 0, "service must receive the release message");
+  } finally {
+    try { if (!released) releaseSandboxFixtureService(fd, gate); }
+    finally { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
+  }
+});
+
 test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async (t) => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
@@ -704,12 +744,19 @@ test("a command that fails without a result still says which services ended", { 
   // Release the command explicitly even if the worker is killed. Its command
   // process has a separate group and must not remain as an orphan.
   const gate = path.join(repo, "gate");
-  execFileSync("mkfifo", [gate]);
-  const gateFd = fs.openSync(gate, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  const gateFd = openSandboxFixtureGate(gate);
+  const serviceGate = path.join(repo, "service-gate");
+  let serviceFd: number;
+  try { serviceFd = openSandboxFixtureGate(serviceGate); }
+  catch (error) {
+    releaseSandboxFixtureService(gateFd, gate);
+    throw error;
+  }
   const trace = makeSandboxLifecycleTrace();
   const observer = observeSandboxWorker(bridge, trace);
   try {
-    assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
+    const service = await bridge.executeTool("run_command", { command: "read -t 60 -r _ < service-gate", background: true, service_name: "web" });
+    assert.equal(service.success, true);
     git(repo, "config", "user.name", "Operator");
     const running = bridge.executeTool("run_command", { command: "exec 3< gate; touch started; read -r _ <&3" });
     for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 100));
@@ -740,7 +787,8 @@ test("a command that fails without a result still says which services ended", { 
       let shutdownSucceeded = false;
       try { await bridge.shutdown(); shutdownSucceeded = true; }
       finally {
-        await observer.finish();
+        try { releaseSandboxFixtureService(serviceFd, serviceGate); }
+        finally { await observer.finish(); }
         trace.add("shutdown", { success: shutdownSucceeded });
         t.diagnostic("sandbox lifecycle " + JSON.stringify({ events: trace.entries(), dropped: trace.dropped() }));
       }
