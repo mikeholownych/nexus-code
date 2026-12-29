@@ -2,7 +2,8 @@ import "./helpers/leak_guard.js";
 import "./helpers/throwaway_home.js";
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
@@ -689,23 +690,36 @@ function observeSandboxWorker(bridge: RustCoreBridge, trace: SandboxLifecycleTra
   return { sample, finish: () => Promise.all(probes) };
 }
 
+// The bridge launches a detached process group. On macOS the group leader
+// can be a shell wrapper with the Rust worker as its child.
+function terminateSandboxFixtureGroup(worker: ChildProcess): boolean {
+  if (!worker.pid || process.platform === "win32") throw new Error("sandbox fixture requires an owned process group");
+  return process.kill(-worker.pid, "SIGKILL");
+}
+
 test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async (t) => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const marker = path.join(repo, "started");
+  // Release the command explicitly even if the worker is killed. Its command
+  // process has a separate group and must not remain as an orphan.
+  const gate = path.join(repo, "gate");
+  execFileSync("mkfifo", [gate]);
+  const gateFd = fs.openSync(gate, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
   const trace = makeSandboxLifecycleTrace();
   const observer = observeSandboxWorker(bridge, trace);
   try {
     assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
     git(repo, "config", "user.name", "Operator");
-    const running = bridge.executeTool("run_command", { command: "touch started; sleep 60" });
+    const running = bridge.executeTool("run_command", { command: "exec 3< gate; touch started; read -r _ <&3" });
     for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(fs.existsSync(marker), true, "precondition: the command runs in the new sandbox");
     const worker = Reflect.get(bridge, "rpcProcess") as ChildProcess;
     const channel = (bridge as any).channels.primary;
     trace.add("marker", { pid: worker.pid, pending: channel.pending.size, id: [...channel.pending.keys()][0] });
     observer.sample(worker.pid);
-    trace.add("signal", { pid: worker.pid, signal: os.constants.signals.SIGKILL, delivered: worker.kill("SIGKILL") });
+    trace.add("signal", { pid: worker.pid, signal: os.constants.signals.SIGKILL, delivered: terminateSandboxFixtureGroup(worker) });
+    fs.writeSync(gateFd, "\n");
     const lost = await running;
     trace.add("result", { success: lost.success, unknown: lost.outcomeUnknown, cancelled: lost.cancelled, bytes: Buffer.byteLength(lost.output) });
     assert.equal(lost.success, false);
@@ -714,6 +728,12 @@ test("a command that fails without a result still says which services ended", { 
     const next = await bridge.executeTool("run_command", { command: "true" });
     assert.doesNotMatch(next.output + (next.error ?? ""), /Start them again/, "told once");
   } finally {
+    // Also release the gate on assertion or setup failure.
+    fs.writeSync(gateFd, "\n");
+    // A command that has not opened the FIFO yet must fail its open instead
+    // of waiting after the fixture closes its last writer.
+    fs.unlinkSync(gate);
+    fs.closeSync(gateFd);
     let shutdownSucceeded = false;
     try { await bridge.shutdown(); shutdownSucceeded = true; }
     finally {
@@ -740,4 +760,30 @@ test("sandbox process roles expose only known executable categories", () => {
   assert.equal(sandboxProcessRole("/fixture/bin/harness-core"), 3);
   assert.equal(sandboxProcessRole("/fixture/bin/sleep"), 4);
   assert.equal(sandboxProcessRole("/private/fixture/unknown"), 0);
+});
+
+// A launcher can exit while its worker still holds the inherited pipes open.
+// This fixture checks termination of the whole owned process group.
+test("sandbox worker loss terminates the launcher and its child", { skip: process.platform === "win32" }, async () => {
+  const childCode = "process.stdout.write(String(process.pid)); setInterval(() => {}, 1000)";
+  const launcherCode = "require('node:child_process').spawn(process.execPath, ['-e', " + JSON.stringify(childCode) + "], { stdio: ['ignore', 'inherit', 'inherit'] }); setInterval(() => {}, 1000)";
+  const launcher = spawn(process.execPath, ["-e", launcherCode], {
+    detached: true, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"],
+  });
+  let closedConfirmed = false;
+  try {
+    assert.ok(launcher.pid);
+    const [ready] = await once(launcher.stdout!, "data", { signal: AbortSignal.timeout(5000) });
+    assert.match(String(ready), /^\d+$/);
+    const closed = once(launcher, "close", { signal: AbortSignal.timeout(5000) });
+    terminateSandboxFixtureGroup(launcher);
+    await closed;
+    closedConfirmed = true;
+    assert.equal(launcher.signalCode, "SIGKILL");
+  } finally {
+    if (launcher.pid && !closedConfirmed) {
+      try { process.kill(-launcher.pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    }
+  }
 });
