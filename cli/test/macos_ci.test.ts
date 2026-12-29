@@ -32,15 +32,17 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.doesNotMatch(macos, /continue-on-error|^ {4}if:/m);
 
   const aggregate = jobSection("test-matrix");
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, critical-mutation, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[linux-preflight, test-gates, test-shard, diff-coverage, critical-mutation, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
+  assert.match(macos, /^ {4}needs: \[linux-preflight\]$/m);
+  assert.match(macos, /node scripts\/ci\/macos_policy\.mjs assert-platform/);
 });
 
 test("a macOS retry runs only for a job no runner took, and test-matrix accepts only the deciding attempt", () => {
   for (const [job, previous] of [["macos-arm64-retry-1", "macos-arm64"], ["macos-arm64-retry-2", "macos-arm64-retry-1"]]) {
     const retry = jobSection(job);
-    assert.ok(retry.includes(`\n    needs: [${previous}]\n`));
-    assert.ok(retry.includes(`\n    if: \${{ !cancelled() && needs.${previous}.result == 'abandoned' && needs.${previous}.outputs.started != 'true' }}\n`));
+    assert.ok(retry.includes(`\n    needs: [linux-preflight, ${previous}]\n`));
+    assert.ok(retry.includes(`\n    if: \${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.${previous}.result == 'abandoned' && needs.${previous}.outputs.started != 'true' }}\n`));
     assert.match(retry, /^ {4}runs-on: macos-15$/m);
     assert.match(retry, /^ {4}env: \*macos-env$/m);
     assert.match(retry, /^ {4}steps: \*macos-steps$/m, `${job} runs the same steps`);
@@ -49,12 +51,11 @@ test("a macOS retry runs only for a job no runner took, and test-matrix accepts 
   const macos = jobSection("macos-arm64");
   assert.match(macos, /^ {4}steps: &macos-steps\n {6}- name: .+\n {8}id: started\n {8}run: echo "started=true" >> "\$GITHUB_OUTPUT"$/m, "the marker is the first step");
 
-  // Run the real gate script over every combination of results.
-  const script = jobSection("test-matrix").split("        run: |\n")[1].replace(/^ {10}/gm, "");
+  // Run the real policy gate over every combination of results.
   const results = ["success", "failure", "cancelled", "skipped", "abandoned", ""];
   const accepted: string[] = [];
-  const gate = (macos: Record<string, string>, mutation = "success") => spawnSync("bash", ["-e", "-c", script], {
-    env: { PATH: process.env.PATH, GATES_RESULT: "success", SHARDS_RESULT: "success", COVERAGE_RESULT: "success", MUTATION_RESULT: mutation, ...macos },
+  const gate = (macosResults: Record<string, string>, mutation = "success", preflight = "success") => spawnSync(process.execPath, [path.join(root, "scripts/ci/macos_policy.mjs"), "enforce-aggregate"], {
+    env: { PATH: process.env.PATH, PREFLIGHT_RESULT: preflight, GATES_RESULT: "success", SHARDS_RESULT: "success", COVERAGE_RESULT: "success", MUTATION_RESULT: mutation, ...macosResults },
   }).status;
   for (const first of results) for (const second of results) for (const third of results) {
     if (gate({ MACOS_RESULT: first, MACOS_RETRY_1_RESULT: second, MACOS_RETRY_2_RESULT: third }) === 0) accepted.push([first, second, third].join("/"));
@@ -63,6 +64,7 @@ test("a macOS retry runs only for a job no runner took, and test-matrix accepts 
   for (const mutation of results.slice(1)) {
     assert.notEqual(gate({ MACOS_RESULT: "success", MACOS_RETRY_1_RESULT: "skipped", MACOS_RETRY_2_RESULT: "skipped" }, mutation), 0, `mutation gate '${mutation}'`);
   }
+  assert.notEqual(gate({ MACOS_RESULT: "success", MACOS_RETRY_1_RESULT: "skipped", MACOS_RETRY_2_RESULT: "skipped" }, "success", "failure"), 0, "failed preflight");
 });
 test("macOS CI reuses only compiled dependencies, which only a push run can write", () => {
   const macos = jobSection("macos-arm64");
@@ -92,5 +94,10 @@ test("workflow dispatch can test a selected same-repository ref without changing
     /^          ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_ref != '' && inputs\.macos_ref \|\| github\.sha \}\}$/m,
   );
   assert.doesNotMatch(macos, /^          repository:/m, "the selected ref is checked out from this repository");
-  assert.equal((ci.match(/^          ref:/gm) ?? []).length, 1, "only macOS dispatches can select a ref");
+  const preflight = jobSection("linux-preflight");
+  assert.match(
+    preflight,
+    /^          ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_ref != '' && inputs\.macos_ref \|\| github\.sha \}\}$/m,
+  );
+  assert.equal((ci.match(/^          ref:/gm) ?? []).length, 2, "preflight and macOS dispatches can select a ref");
 });

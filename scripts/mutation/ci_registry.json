@@ -1,0 +1,145 @@
+[
+  {
+    "id": "CI-M01",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "return preflightResult === \"success\";",
+    "after": "return true;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M01 linux preflight must succeed before a Mac is admitted",
+    "marker": "CI-M01",
+    "description": "Bypass Linux preflight"
+  },
+  {
+    "id": "CI-M02",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (workflowCancelled) return false;\n  return admitMacos(preflightResult);",
+    "after": "if (workflowCancelled) return false;\n  return true;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M02 a failed preflight cannot request a Mac runner",
+    "marker": "CI-M02",
+    "description": "Queue a Mac after failed preflight"
+  },
+  {
+    "id": "CI-M03",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.previousResult !== \"abandoned\") return false;",
+    "after": "if (input.previousResult !== \"abandoned\" && input.previousResult !== \"failure\") return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M03 an executed behavioral failure is never retried",
+    "marker": "CI-M03",
+    "description": "Retry an executed behavioral failure"
+  },
+  {
+    "id": "CI-M04",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.workflowCancelled) return false;",
+    "after": "if (false && input.workflowCancelled) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M04 a cancelled or superseded run is never retried",
+    "marker": "CI-M04",
+    "description": "Retry a user-cancelled or superseded run"
+  },
+  {
+    "id": "CI-M05",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.started === true || input.started === \"true\") return false;",
+    "after": "if (false && (input.started === true || input.started === \"true\")) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M05 the runner-start marker blocks a retry even if the result looks abandoned",
+    "marker": "CI-M05",
+    "description": "Ignore the runner-start marker"
+  },
+  {
+    "id": "CI-M06",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (!(attempt >= 1 && attempt <= RETRY_BUDGET)) return false;",
+    "after": "if (!(attempt >= 1)) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M06 retry attempts stop at the recorded budget",
+    "marker": "CI-M06",
+    "description": "Bypass retry limits"
+  },
+  {
+    "id": "CI-M07",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.previousJob !== expectedPrevious) return false;",
+    "after": "if (false && input.previousJob !== expectedPrevious) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M07 a retry may follow only the matching previous macOS job",
+    "marker": "CI-M07",
+    "description": "Retry an unrelated failed job"
+  },
+  {
+    "id": "CI-M08",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (claims.has(key)) return { ok: false, reason: \"duplicate retry\" };",
+    "after": "if (false && claims.has(key)) return { ok: false, reason: \"duplicate retry\" };",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M08 a second retry claim for the same run and attempt is rejected",
+    "marker": "CI-M08",
+    "description": "Permit duplicate retry orchestration"
+  },
+  {
+    "id": "CI-M09",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (workflowName !== EXPECTED_WORKFLOW) return false;",
+    "after": "if (false && workflowName !== EXPECTED_WORKFLOW) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M09 evidence from an unexpected workflow identity is rejected",
+    "marker": "CI-M09",
+    "description": "Accept an unexpected workflow identity"
+  },
+  {
+    "id": "CI-M10",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if ([first, retry1, retry2].every((value) => value === \"skipped\" || value === \"\" || value == null)) {\n    return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: \"macOS qualification was skipped\" };\n  }",
+    "after": "if ([first, retry1, retry2].every((value) => value === \"skipped\" || value === \"\" || value == null)) {\n    return { ok: true, state: STATES.QUALIFICATION_PASSED };\n  }",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M10 skipped macOS qualification is not success",
+    "marker": "CI-M10",
+    "description": "Treat skipped macOS qualification as success"
+  },
+  {
+    "id": "CI-M11",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: false, state: STATES.BLOCKED_UPSTREAM_CAPACITY, reason: \"every macOS attempt was abandoned\" };\n  }",
+    "after": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: true, state: STATES.QUALIFICATION_PASSED };\n  }",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M11 exhausted acquisition attempts are not success",
+    "marker": "CI-M11",
+    "description": "Treat exhausted acquisition attempts as success"
+  },
+  {
+    "id": "CI-M12",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (!/^[0-9a-f]{40}$/.test(headSha) || headSha !== candidateSha) return false;",
+    "after": "if (!/^[0-9a-f]{40}$/.test(headSha)) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M12 evidence from an obsolete merge candidate is rejected",
+    "marker": "CI-M12",
+    "description": "Accept evidence from an obsolete merge candidate"
+  },
+  {
+    "id": "CI-M13",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "return os === \"Darwin\" && arch === \"arm64\" && label === QUALIFICATION_LABEL;",
+    "after": "return true;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M13 qualification requires Darwin arm64 on the macos-15 label",
+    "marker": "CI-M13",
+    "description": "Bypass the required ARM64 platform check"
+  }
+]

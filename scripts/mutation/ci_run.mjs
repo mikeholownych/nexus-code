@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+// Targeted mutation qualification for the hosted macOS CI policy. This runner
+// is separate from the NXE registry so that catalogue's required IDs stay intact.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "../..");
+const required = Array.from({ length: 13 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+
+function applyMutation(text, before, after) {
+  if (typeof before !== "string" || typeof after !== "string" || !before || before === after) {
+    throw new Error("Invalid mutation");
+  }
+  if (text.split(before).length !== 2) throw new Error("Mutation site is not unique");
+  return text.replace(before, () => after);
+}
+
+function validateRegistry() {
+  const bytes = fs.readFileSync(path.join(here, "ci_registry.json"));
+  const digest = sha(bytes);
+  if (digest !== fs.readFileSync(path.join(here, "ci_registry.sha256"), "utf8").trim()) {
+    throw new Error("CI registry digest mismatch");
+  }
+  const rows = JSON.parse(bytes);
+  if (!Array.isArray(rows) || rows.length !== required.length) throw new Error("Incomplete CI registry");
+  const ids = new Set();
+  for (const row of rows) {
+    if (!row.critical || ids.has(row.id) || !required.includes(row.id)) throw new Error("Invalid CI mutation identity");
+    ids.add(row.id);
+    if (!row.file || !row.before || typeof row.after !== "string" || row.marker !== row.id || !row.name) {
+      throw new Error("Invalid CI mutation");
+    }
+  }
+  if (!required.every((id) => ids.has(id))) throw new Error("Missing required CI mutation");
+  return { rows, digest };
+}
+
+function runNamedTest(policyPath, testName) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ci-mutation-home-"));
+  try {
+    const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern", `^${testName}$`, "scripts/ci/macos_policy.test.mjs"], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        XDG_CACHE_HOME: path.join(home, ".cache"),
+        NEXUS_MACOS_POLICY: policyPath,
+      },
+    });
+    return result;
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function classify(baseline, mutant, restored, marker) {
+  const passed = (result) => result.status === 0 && /# fail 0/.test(result.stdout + result.stderr);
+  if (!passed(baseline)) return "BLOCKED";
+  if (!passed(restored)) return "ERROR";
+  if (passed(mutant)) return "SURVIVED";
+  const text = `${mutant.stdout}\n${mutant.stderr}`;
+  if (mutant.status === 1 && text.includes(marker) && /AssertionError|ERR_ASSERTION/.test(text)) return "KILLED";
+  return "ERROR";
+}
+
+const { rows, digest } = validateRegistry();
+const source = path.join(root, "scripts/ci/macos_policy.mjs");
+const original = fs.readFileSync(source, "utf8");
+const results = [];
+for (const row of rows) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ci-mutation-"));
+  const mutatedPath = path.join(temp, "macos_policy.mjs");
+  try {
+    const baseline = runNamedTest(source, row.name);
+    fs.writeFileSync(mutatedPath, applyMutation(original, row.before, row.after));
+    const mutant = runNamedTest(mutatedPath, row.name);
+    const restored = runNamedTest(source, row.name);
+    const classification = classify(baseline, mutant, restored, row.marker);
+    results.push({ id: row.id, critical: true, classification, description: row.description });
+  } catch (error) {
+    results.push({ id: row.id, critical: true, classification: "ERROR", error: String(error) });
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+const passed = results.every((row) => row.classification === "KILLED");
+const report = { digest, passed, results };
+process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+process.exit(passed ? 0 : 1);
