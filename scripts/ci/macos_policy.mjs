@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-export const QUALIFICATION_LABEL = "macos-15";
+export const QUALIFICATION_LABEL = "macos-latest";
 export const RETRY_BUDGET = 2;
 export const EXPECTED_WORKFLOW = "CI";
 export const ACQUISITION_ANNOTATION =
@@ -119,7 +119,7 @@ export function shouldRetry(input = {}) {
   if (input.workflowCancelled) return false;
   if (input.started === true || input.started === "true") return false;
   if (input.previousResult !== "abandoned") return false;
-  if (input.classification && input.classification !== STATES.ACQUISITION_ABANDONED) return false;
+  if (input.classification !== STATES.ACQUISITION_ABANDONED) return false;
   if (input.preflightResult !== "success") return false;
   const attempt = Number(input.attempt ?? 0);
   if (!(attempt >= 1 && attempt <= RETRY_BUDGET)) return false;
@@ -138,7 +138,7 @@ export function aggregateQualification({ preflight, gates, shards, coverage, mut
   const key = `${first}/${retry1}/${retry2}`;
   if (ACCEPTED_MACOS.has(key)) return { ok: true, state: STATES.QUALIFICATION_PASSED };
   if (first === "abandoned" && retry1 === "abandoned" && retry2 === "abandoned") {
-    return { ok: false, state: STATES.BLOCKED_UPSTREAM_CAPACITY, reason: "every macOS attempt was abandoned" };
+    return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: "every macOS attempt was abandoned" };
   }
   if ([first, retry1, retry2].every((value) => value === "skipped" || value === "" || value == null)) {
     return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: "macOS qualification was skipped" };
@@ -213,6 +213,43 @@ export function claimRetry(claims, { runId, jobName, attempt } = {}) {
   return { ok: true, key };
 }
 
+// Only the named job in this exact workflow attempt can authorize a new Mac.
+// A zero-step cancellation alone is ambiguous. Missing REST data fails closed.
+export function retryFromJobs(input, jobs, annotationsFor) {
+  const matching = jobs.filter(job => job.name === input.previousJob);
+  if (matching.length !== 1) return false;
+  const job = matching[0];
+  if (!Number.isSafeInteger(job.id) || job.id <= 0 || job.run_id !== input.runId ||
+      job.run_attempt !== input.runAttempt || job.head_sha !== input.head ||
+      job.status !== "completed" || job.conclusion !== "cancelled" ||
+      job.runner_id !== 0 || job.runner_name !== "" ||
+      !Array.isArray(job.steps) || job.steps.length !== 0) return false;
+  const messages = annotationsFor(job.id)
+    .filter(row => row.annotation_level === "failure" && row.message === ACQUISITION_ANNOTATION)
+    .map(row => row.message);
+  const evidence = evidenceFromRestJob(job, { annotations: messages, started: input.started,
+    actionsResult: input.previousResult });
+  return shouldRetry({ ...input, classification: classifyJob(evidence) });
+}
+
+function checkAcquisition(env) {
+  const runId = Number(env.GITHUB_RUN_ID);
+  const runAttempt = Number(env.GITHUB_RUN_ATTEMPT);
+  if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(runAttempt) || runAttempt <= 0 ||
+      !/^[a-f0-9]{40}$/.test(env.HEAD_SHA)) throw new Error("Invalid run identity");
+  const pages = endpoint => {
+    const result = spawnSync("gh", ["api", "--paginate", "--slurp",
+      "repos/" + env.GITHUB_REPOSITORY + "/" + endpoint], { encoding: "utf8", timeout: 30000 });
+    if (result.status !== 0) throw new Error("Could not retrieve hosted attempt evidence");
+    return JSON.parse(result.stdout);
+  };
+  const jobs = paginateJobs(pages("actions/runs/" + runId + "/attempts/" + runAttempt + "/jobs?per_page=100"));
+  const retry = retryFromJobs({ runId, runAttempt, head: env.HEAD_SHA, previousJob: env.PREVIOUS_JOB,
+    attempt: Number(env.RETRY_NUMBER), previousResult: env.PREVIOUS_RESULT, started: env.STARTED,
+    preflightResult: env.PREFLIGHT_RESULT }, jobs, id => pages("check-runs/" + id + "/annotations").flat());
+  console.log("retry=" + retry);
+}
+
 function uname(flag) {
   const result = spawnSync("uname", [flag], { encoding: "utf8" });
   if (result.status !== 0) return "";
@@ -238,7 +275,7 @@ function enforceAggregateFromEnv(env = process.env) {
   console.log(`macos-arm64: ${env.MACOS_RESULT}, retry 1: ${env.MACOS_RETRY_1_RESULT}, retry 2: ${env.MACOS_RETRY_2_RESULT}`);
   console.log(`macos-state: ${decision.state}`);
   if (!decision.ok) {
-    console.error(`::error::${decision.reason}. If every macOS attempt is abandoned, GitHub had no free Mac: re-run the failed jobs.`);
+    console.error(`::error::${decision.reason}. Inspect runner annotations before retrying.`);
     process.exit(1);
   }
 }
@@ -251,7 +288,7 @@ function assertPlatformFromHost(env = process.env) {
   };
   console.log(`platform: ${observed.os}/${observed.arch} label=${observed.label}`);
   if (!assertPlatform(observed)) {
-    console.error("::error::macOS qualification requires Darwin arm64 on the macos-15 label");
+    console.error("::error::macOS qualification requires Darwin arm64 on the macos-latest label");
     process.exit(1);
   }
 }
@@ -260,9 +297,10 @@ const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import
 if (isMain) {
   const command = process.argv[2];
   if (command === "enforce-aggregate") enforceAggregateFromEnv();
+  else if (command === "check-acquisition") checkAcquisition(process.env);
   else if (command === "assert-platform") assertPlatformFromHost();
   else {
-    console.error("usage: macos_policy.mjs enforce-aggregate|assert-platform");
+    console.error("usage: macos_policy.mjs enforce-aggregate|assert-platform|check-acquisition");
     process.exit(2);
   }
 }

@@ -113,7 +113,7 @@
     "id": "CI-M11",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: false, state: STATES.BLOCKED_UPSTREAM_CAPACITY, reason: \"every macOS attempt was abandoned\" };\n  }",
+    "before": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: \"every macOS attempt was abandoned\" };\n  }",
     "after": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: true, state: STATES.QUALIFICATION_PASSED };\n  }",
     "test": "scripts/ci/macos_policy.test.mjs",
     "name": "CI-M11 exhausted acquisition attempts are not success",
@@ -138,8 +138,30 @@
     "before": "return os === \"Darwin\" && arch === \"arm64\" && label === QUALIFICATION_LABEL;",
     "after": "return true;",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M13 qualification requires Darwin arm64 on the macos-15 label",
+    "name": "CI-M13 qualification requires Darwin arm64 on the macos-latest label",
     "marker": "CI-M13",
     "description": "Bypass the required ARM64 platform check"
+  },
+  {
+    "id": "CI-M14",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.classification !== STATES.ACQUISITION_ABANDONED) return false;",
+    "after": "if (input.classification && input.classification !== STATES.ACQUISITION_ABANDONED) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M14 missing acquisition classification cannot authorize retry",
+    "marker": "CI-M14",
+    "description": "missing acquisition classification cannot authorize retry"
+  },
+  {
+    "id": "CI-M15",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "classification: classifyJob(evidence)",
+    "after": "classification: STATES.ACQUISITION_ABANDONED",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M15 only the exact unassigned attempt with a hosted annotation may retry",
+    "marker": "CI-M15",
+    "description": "only the exact unassigned attempt with a hosted annotation may retry"
   }
 ]

@@ -20,7 +20,7 @@ function jobSection(name: string): string {
 
 test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required gate", () => {
   const macos = jobSection("macos-arm64");
-  assert.match(macos, /^ {4}runs-on: macos-15$/m);
+  assert.match(macos, /^ {4}runs-on: macos-latest$/m);
   assert.match(macos, /^ {4}timeout-minutes: \d+$/m);
   assert.match(macos, /CARGO_TARGET_DIR=\$RUNNER_TEMP\/nexus-cargo-target/);
   assert.match(macos, /rustup toolchain install 1\.95\.0/);
@@ -40,10 +40,15 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
 
 test("a macOS retry runs only for a job no runner took, and test-matrix accepts only the deciding attempt", () => {
   for (const [job, previous] of [["macos-arm64-retry-1", "macos-arm64"], ["macos-arm64-retry-2", "macos-arm64-retry-1"]]) {
+    const proof = job.replace("retry", "proof");
+    const evidence = jobSection(proof);
+    assert.ok(evidence.includes(`needs: [linux-preflight, ${previous}]`));
+    assert.match(evidence, /runs-on: ubuntu-22\.04/);
+    assert.match(evidence, /node scripts\/ci\/macos_policy\.mjs check-acquisition/);
     const retry = jobSection(job);
-    assert.ok(retry.includes(`\n    needs: [linux-preflight, ${previous}]\n`));
-    assert.ok(retry.includes(`\n    if: \${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.${previous}.result == 'abandoned' && needs.${previous}.outputs.started != 'true' }}\n`));
-    assert.match(retry, /^ {4}runs-on: macos-15$/m);
+    assert.ok(retry.includes(`\n    needs: [linux-preflight, ${previous}, ${proof}]\n`));
+    assert.ok(retry.includes(`\n    if: \${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.${previous}.result == 'abandoned' && needs.${previous}.outputs.started != 'true' && needs.${proof}.result == 'success' && needs.${proof}.outputs.retry == 'true' }}\n`));
+    assert.match(retry, /^ {4}runs-on: macos-latest$/m);
     assert.match(retry, /^ {4}env: \*macos-env$/m);
     assert.match(retry, /^ {4}steps: \*macos-steps$/m, `${job} runs the same steps`);
   }

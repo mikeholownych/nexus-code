@@ -17,8 +17,8 @@ const OTHER = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 function abandonedEvidence(overrides = {}) {
   return {
-    labels: ["macos-15"],
-    expectedLabels: ["macos-15"],
+    labels: ["macos-latest"],
+    expectedLabels: ["macos-latest"],
     conclusion: "cancelled",
     actionsResult: "abandoned",
     runnerId: 0,
@@ -45,7 +45,7 @@ test("CI-M02 a failed preflight cannot request a Mac runner", () => {
 
 test("CI-M03 an executed behavioral failure is never retried", () => {
   const evidence = {
-    labels: ["macos-15"],
+    labels: ["macos-latest"],
     conclusion: "failure",
     actionsResult: "failure",
     started: "true",
@@ -57,6 +57,7 @@ test("CI-M03 an executed behavioral failure is never retried", () => {
   assert.equal(policy.shouldRetry({
     workflowCancelled: false,
     previousResult: "failure",
+    classification: policy.STATES.ACQUISITION_ABANDONED,
     started: "",
     preflightResult: "success",
     attempt: 1,
@@ -66,7 +67,7 @@ test("CI-M03 an executed behavioral failure is never retried", () => {
 
 test("CI-M04 a cancelled or superseded run is never retried", () => {
   assert.equal(policy.classifyJob({
-    labels: ["macos-15"],
+    labels: ["macos-latest"],
     conclusion: "cancelled",
     started: "",
     stepCount: 0,
@@ -199,7 +200,7 @@ test("CI-M11 exhausted acquisition attempts are not success", () => {
     retry2: "abandoned",
   });
   assert.equal(exhausted.ok, false, "CI-M11");
-  assert.equal(exhausted.state, policy.STATES.BLOCKED_UPSTREAM_CAPACITY);
+  assert.equal(exhausted.state, policy.STATES.INFRASTRUCTURE_FAILURE, "abandonment alone is not proof of capacity");
   assert.equal(policy.classifyAttempts([
     abandonedEvidence(),
     abandonedEvidence(),
@@ -217,16 +218,16 @@ test("CI-M12 evidence from an obsolete merge candidate is rejected", () => {
   }), false, "CI-M12");
 });
 
-test("CI-M13 qualification requires Darwin arm64 on the macos-15 label", () => {
-  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "arm64", label: "macos-15" }), true);
-  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "x86_64", label: "macos-15" }), false, "CI-M13");
-  assert.equal(policy.assertPlatform({ os: "Linux", arch: "arm64", label: "macos-15" }), false, "CI-M13");
-  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "arm64", label: "macos-latest" }), false, "CI-M13");
+test("CI-M13 qualification requires Darwin arm64 on the macos-latest label", () => {
+  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "arm64", label: "macos-latest" }), true);
+  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "x86_64", label: "macos-latest" }), false, "CI-M13");
+  assert.equal(policy.assertPlatform({ os: "Linux", arch: "arm64", label: "macos-latest" }), false, "CI-M13");
+  assert.equal(policy.assertPlatform({ os: "Darwin", arch: "arm64", label: "macos-15" }), false, "CI-M13");
 });
 
 test("zero steps alone are not classified as acquisition abandonment", () => {
   assert.equal(policy.classifyJob({
-    labels: ["macos-15"],
+    labels: ["macos-latest"],
     conclusion: "cancelled",
     actionsResult: "cancelled",
     runnerId: 0,
@@ -241,7 +242,7 @@ test("zero steps alone are not classified as acquisition abandonment", () => {
 
 test("an executed failure stays behavioral even when the REST conclusion is cancelled", () => {
   assert.equal(policy.classifyJob({
-    labels: ["macos-15"],
+    labels: ["macos-latest"],
     conclusion: "cancelled",
     actionsResult: "failure",
     started: "true",
@@ -265,15 +266,15 @@ test("the aggregate accepts only a successful deciding macOS attempt after prefl
   assert.equal(policy.aggregateQualification({ ...base, preflight: "failure", first: "success", retry1: "skipped", retry2: "skipped" }).ok, false);
 });
 
-test("the CI workflow requests a Mac only after linux-preflight and keeps macos-15", () => {
+test("the CI workflow requests a Mac only after linux-preflight and keeps macos-latest", () => {
   const ci = fs.readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8");
   assert.match(ci, /\n  linux-preflight:\n/);
-  assert.match(ci, /\n  macos-arm64:\n    needs: \[linux-preflight\]\n    runs-on: macos-15\n/);
+  assert.match(ci, /\n  macos-arm64:\n    needs: \[linux-preflight\]\n    runs-on: macos-latest\n/);
   assert.match(ci, /needs: \[linux-preflight, macos-arm64\]/);
   assert.match(ci, /needs: \[linux-preflight, macos-arm64-retry-1\]/);
   assert.match(ci, /node scripts\/ci\/macos_policy\.mjs enforce-aggregate/);
   assert.match(ci, /node scripts\/ci\/macos_policy\.mjs assert-platform/);
-  assert.doesNotMatch(ci, /runs-on: macos-latest/);
+  assert.doesNotMatch(ci, /runs-on: macos-15/);
   assert.doesNotMatch(ci, /paths-ignore:/);
   assert.doesNotMatch(ci, /workflow_run:/);
   const preflight = ci.slice(ci.indexOf("\n  linux-preflight:"), ci.indexOf("\n  test-gates:"));
@@ -289,7 +290,7 @@ test("REST cancelled zero-step jobs are acquisition failures only with the hoste
     conclusion: "cancelled",
     runner_id: 0,
     runner_name: null,
-    labels: ["macos-15"],
+    labels: ["macos-latest"],
     started_at: "2026-12-15T20:29:59Z",
     completed_at: "2026-12-15T20:46:11Z",
     steps: [],
@@ -341,4 +342,59 @@ test("enforce-aggregate fails closed when preflight or macOS qualification is mi
   assert.equal(spawnSync(process.execPath, [script, "enforce-aggregate"], { env }).status, 0);
   assert.notEqual(spawnSync(process.execPath, [script, "enforce-aggregate"], { env: { ...env, PREFLIGHT_RESULT: "failure" } }).status, 0);
   assert.notEqual(spawnSync(process.execPath, [script, "enforce-aggregate"], { env: { ...env, MACOS_RESULT: "skipped" } }).status, 0);
+});
+
+test("release and keychain jobs enforce native Apple Silicon before use", () => {
+  for (const [file, label, operation] of [
+    ["release", "runs-on: macos-latest", "bash scripts/package-macos.sh"],
+    ["keychain-platform", "os: [ubuntu-24.04, macos-latest]", "Exercise the real macOS Keychain"],
+  ]) {
+    const workflow = fs.readFileSync(new URL("../../.github/workflows/" + file + ".yml", import.meta.url), "utf8");
+    assert.ok(workflow.includes(label), file);
+    const gate = workflow.indexOf("node scripts/ci/macos_policy.mjs assert-platform");
+    assert.ok(gate > workflow.indexOf(label) && gate < workflow.indexOf(operation), file);
+  }
+});
+
+test("CI-M14 missing acquisition classification cannot authorize retry", () => {
+  assert.equal(policy.shouldRetry({ previousJob: "macos-arm64", attempt: 1,
+    previousResult: "abandoned", preflightResult: "success" }), false, "CI-M14");
+});
+
+test("CI-M15 only the exact unassigned attempt with a hosted annotation may retry", () => {
+  const input = { runId: 102, runAttempt: 3, head: SHA, previousJob: "macos-arm64", attempt: 1,
+    previousResult: "abandoned", preflightResult: "success", started: "" };
+  const job = { id: 12, name: input.previousJob, run_id: 102, run_attempt: 3, head_sha: SHA,
+    labels: ["macos-latest"], status: "completed", conclusion: "cancelled", runner_id: 0, runner_name: "", steps: [] };
+  const annotations = [{ annotation_level: "failure", message: policy.ACQUISITION_ANNOTATION }];
+  const decide = (jobs, messages = annotations) => policy.retryFromJobs(input, jobs, id => {
+    assert.equal(id, 12);
+    return messages;
+  });
+  assert.equal(decide([job]), true);
+  assert.equal(decide([job], []), false, "CI-M15");
+  for (const change of [{ run_attempt: 2 }, { run_id: 101 }, { head_sha: OTHER }, { steps: [{}] },
+    { steps: undefined }, { runner_id: 3 }, { conclusion: "failure" }, { labels: ["macos-15"] }]) {
+    assert.equal(decide([{ ...job, ...change }]), false);
+  }
+  assert.equal(decide([job, job]), false);
+  assert.equal(decide([]), false);
+  assert.equal(decide([job], [{ ...annotations[0], message: "not " + policy.ACQUISITION_ANNOTATION }]), false);
+});
+
+test("CI verdict requires one named test and the exact assertion", async () => {
+  const { classify } = await import("../mutation/ci_verdict.mjs");
+  const name = "CI-M15 fixture", marker = "CI-M15";
+  const record = (status, ...events) => ({ status, stdout: JSON.stringify({ events }), stderr: "" });
+  const pass = { type: "pass", name, skip: false };
+  const fail = { type: "fail", name, message: marker, code: "ERR_ASSERTION" };
+  const baseline = record(0, pass);
+  const verdict = mutant => classify(baseline, mutant, baseline, { name, marker });
+  assert.equal(verdict(record(1, fail)), "KILLED");
+  for (const mutant of [record(1, { ...fail, message: "other" }), record(1, { ...fail, code: "SyntaxError" }),
+    record(1, fail, pass), record(1, { ...fail, name: "wrong" }), record(0), { status: null, stdout: "" }]) {
+    assert.notEqual(verdict(mutant), "KILLED");
+  }
+  assert.equal(classify(record(0), record(1, fail), baseline, { name, marker }), "BLOCKED");
+  assert.equal(classify(baseline, record(1, fail), record(0), { name, marker }), "ERROR");
 });

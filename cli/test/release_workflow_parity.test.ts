@@ -203,7 +203,7 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const ci = read("ci.yml");
   assert.match(ci, /^concurrency:\n {2}group: ci-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('run-\{0\}', github\.run_id\) \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   const names = [...ci.slice(ci.indexOf("\njobs:")).matchAll(/^ {2}([a-zA-Z0-9_-]+):$/gm)].map((match) => match[1]);
-  assert.deepEqual(names, ["linux-preflight", "test-gates", "test-shard", "macos-arm64", "macos-arm64-retry-1", "macos-arm64-retry-2", "critical-mutation", "test-matrix", "linux-x86_64", "diff-coverage"]);
+  assert.deepEqual(names, ["linux-preflight", "test-gates", "test-shard", "macos-arm64", "macos-arm64-proof-1", "macos-arm64-retry-1", "macos-arm64-proof-2", "macos-arm64-retry-2", "critical-mutation", "test-matrix", "linux-x86_64", "diff-coverage"]);
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
   const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*(?:\n {10}ref: [^\n]+)?\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");

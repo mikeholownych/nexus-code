@@ -36,7 +36,7 @@ concurrency:
 # to it, so a cache saved on a hosted runner restores into the wrong directory on a self-hosted one, whose workspace is deeper.
 jobs:
   # Fast hosted Linux admission. A candidate that cannot compile, lock, or pass the
-  # macOS policy tests never enters the macos-15 acquisition queue. The full Linux
+  # macOS policy tests never enters the macos-latest acquisition queue. The full Linux
   # suite starts independently and can overlap both this job and macOS.
   linux-preflight:
     runs-on: ubuntu-22.04
@@ -301,7 +301,7 @@ jobs:
 
   macos-arm64:
     needs: [linux-preflight]
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 90
     outputs: &macos-outputs
       started: ${{ steps.started.outputs.started }}
@@ -319,7 +319,7 @@ jobs:
           persist-credentials: false
       - name: Require Apple Silicon on the qualification image
         env:
-          RUNNER_LABEL: macos-15
+          RUNNER_LABEL: macos-latest
         run: node scripts/ci/macos_policy.mjs assert-platform
       - name: Isolate Rust build output under the runner temp directory
         run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/nexus-cargo-target" >> "$GITHUB_ENV"
@@ -357,19 +357,73 @@ jobs:
 
   # GitHub gives up on a job after about 15 minutes when it has no free Mac, and reports it as `abandoned`. These two jobs
   # ask again for such a job only. A test that failed, timed out or was cancelled has another result and is never retried.
-  macos-arm64-retry-1:
+  macos-arm64-proof-1:
     needs: [linux-preflight, macos-arm64]
     if: ${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.macos-arm64.result == 'abandoned' && needs.macos-arm64.outputs.started != 'true' }}
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      retry: ${{ steps.evidence.outputs.retry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RETRY_NUMBER: "1"
+          PREVIOUS_JOB: macos-arm64
+          PREVIOUS_RESULT: ${{ needs.macos-arm64.result }}
+          STARTED: ${{ needs.macos-arm64.outputs.started }}
+          PREFLIGHT_RESULT: ${{ needs.linux-preflight.result }}
+        run: node scripts/ci/macos_policy.mjs check-acquisition >> "$GITHUB_OUTPUT"
+
+  macos-arm64-retry-1:
+    needs: [linux-preflight, macos-arm64, macos-arm64-proof-1]
+    if: ${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.macos-arm64.result == 'abandoned' && needs.macos-arm64.outputs.started != 'true' && needs.macos-arm64-proof-1.result == 'success' && needs.macos-arm64-proof-1.outputs.retry == 'true' }}
+    runs-on: macos-latest
     timeout-minutes: 90
     outputs: *macos-outputs
     env: *macos-env
     steps: *macos-steps
 
-  macos-arm64-retry-2:
+  macos-arm64-proof-2:
     needs: [linux-preflight, macos-arm64-retry-1]
     if: ${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.macos-arm64-retry-1.result == 'abandoned' && needs.macos-arm64-retry-1.outputs.started != 'true' }}
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      retry: ${{ steps.evidence.outputs.retry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RETRY_NUMBER: "2"
+          PREVIOUS_JOB: macos-arm64-retry-1
+          PREVIOUS_RESULT: ${{ needs.macos-arm64-retry-1.result }}
+          STARTED: ${{ needs.macos-arm64-retry-1.outputs.started }}
+          PREFLIGHT_RESULT: ${{ needs.linux-preflight.result }}
+        run: node scripts/ci/macos_policy.mjs check-acquisition >> "$GITHUB_OUTPUT"
+
+  macos-arm64-retry-2:
+    needs: [linux-preflight, macos-arm64-retry-1, macos-arm64-proof-2]
+    if: ${{ !cancelled() && needs.linux-preflight.result == 'success' && needs.macos-arm64-retry-1.result == 'abandoned' && needs.macos-arm64-retry-1.outputs.started != 'true' && needs.macos-arm64-proof-2.result == 'success' && needs.macos-arm64-proof-2.outputs.retry == 'true' }}
+    runs-on: macos-latest
     timeout-minutes: 90
     env: *macos-env
     steps: *macos-steps

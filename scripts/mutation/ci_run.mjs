@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Targeted mutation qualification for the hosted macOS CI policy. This runner
 // is separate from the NXE registry so that catalogue's required IDs stay intact.
+import { classify } from "./ci_verdict.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
-const required = Array.from({ length: 13 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
+const required = Array.from({ length: 15 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 
 function applyMutation(text, before, after) {
@@ -44,7 +45,7 @@ function validateRegistry() {
 function runNamedTest(policyPath, testName) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ci-mutation-home-"));
   try {
-    const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern", `^${testName}$`, "scripts/ci/macos_policy.test.mjs"], {
+    const result = spawnSync(process.execPath, ["--test", "--test-reporter=./scripts/mutation/reporter.mjs", "--test-name-pattern", `^${testName}$`, "scripts/ci/macos_policy.test.mjs"], {
       cwd: root,
       encoding: "utf8",
       env: {
@@ -61,16 +62,6 @@ function runNamedTest(policyPath, testName) {
   }
 }
 
-function classify(baseline, mutant, restored, marker) {
-  const passed = (result) => result.status === 0 && /# fail 0/.test(result.stdout + result.stderr);
-  if (!passed(baseline)) return "BLOCKED";
-  if (!passed(restored)) return "ERROR";
-  if (passed(mutant)) return "SURVIVED";
-  const text = `${mutant.stdout}\n${mutant.stderr}`;
-  if (mutant.status === 1 && text.includes(marker) && /AssertionError|ERR_ASSERTION/.test(text)) return "KILLED";
-  return "ERROR";
-}
-
 const { rows, digest } = validateRegistry();
 const source = path.join(root, "scripts/ci/macos_policy.mjs");
 const original = fs.readFileSync(source, "utf8");
@@ -83,7 +74,8 @@ for (const row of rows) {
     fs.writeFileSync(mutatedPath, applyMutation(original, row.before, row.after));
     const mutant = runNamedTest(mutatedPath, row.name);
     const restored = runNamedTest(source, row.name);
-    const classification = classify(baseline, mutant, restored, row.marker);
+    if (fs.readFileSync(source, "utf8") !== original) throw new Error("CI policy source changed");
+    const classification = classify(baseline, mutant, restored, row);
     results.push({ id: row.id, critical: true, classification, description: row.description });
   } catch (error) {
     results.push({ id: row.id, critical: true, classification: "ERROR", error: String(error) });
