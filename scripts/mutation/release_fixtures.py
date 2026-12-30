@@ -66,6 +66,9 @@ ROWS = [
      "Expected values to be strictly equal:\n+ actual - expected\n\n+ 'SIGTERM'\n- 'SIGKILL'\n      ^\n"),
     ("publication", CRASH, "write(pending, value);", "write(file, value);",
      None, "crash readers never see a partial PID or failed publication", "incomplete PID became visible"),
+    ("pid-observation", CRASH, "  return { exited };",
+     '  return { exited, terminate: () => signal(pid, "SIGKILL") };',
+     None, "crash fixture PID observation never signals a recycled process", "numeric fixture PID was signalled"),
     ("retired", CRASH, "retired = true;", "retired = false;",
      None, "crash cleanup never signals a retired PID", "retired PID signalled again"),
 ]
