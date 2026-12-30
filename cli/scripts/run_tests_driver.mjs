@@ -14,7 +14,7 @@ const cwd = fs.realpathSync(process.cwd());
 // requested files own watchdogs, durations and parent restart positions.
 const requested = files.map(file => path.resolve(file));
 const remaining = new Set(requested);
-let nextFile = 0;
+
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
 const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
@@ -35,8 +35,7 @@ const watch = (file) => {
   const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs, hasExplicitTimeout);
   timer = setTimeout(() => report({ timeout: file, timeoutSecs, activeTest, tail }), timeoutSecs * 1000);
 };
-// The watchdog is armed by the first top-level event of each file. Node 24 emits one named after the file itself; Node 22
-// (process isolation) emits only the file's own top-level tests, so keying on a file-named event never armed it there.
+// Arm before discovery. A module can block before registering its first test.
 let current;
 let startedAt = 0;
 const secondsSinceStart = () => (Date.now() - startedAt) / 1000;
@@ -45,25 +44,32 @@ const reportDuration = (file) => {
   const canonicalFile = fs.realpathSync(file);
   report({ duration: { file: path.relative(cwd, canonicalFile).split(path.sep).join("/"), secs: Math.round(secondsSinceStart() * 100) / 100 } });
 };
-stream.on("test:dequeue", (e) => {
-  if (e.file) {
-    // Preserve the last test Node started so a file-level timeout identifies the blocked test, not only its file.
-    // This state is emitted only if the watchdog fires; successful runs remain silent.
-    activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
-  }
-  // Concurrency is one. Node 22 may report only the helper's location,
-  // so fall back to the next requested file after the prior file summary.
-  if (e.nesting !== 0 || !e.file) return;
-  const reported = path.resolve(e.file);
-  const owner = requested.includes(reported) ? reported : requested[nextFile];
-  if (owner && owner !== current) {
+// Files run serially. Helper locations never own the deadline. Node emits a
+// file summary for registered tests and a wrapper result for bare scripts.
+const begin = (file) => {
+  current = file;
+  activeTest = undefined;
+  startedAt = Date.now();
+  watch(file);
+};
+if (requested.length) begin(requested[0]);
+const complete = (file) => {
+  if (!file || !remaining.delete(path.resolve(file))) return;
+  if (current !== path.resolve(file)) return;
+  const next = requested[requested.indexOf(current) + 1];
+  if (next) {
     reportDuration(current);
-    remaining.delete(owner);
-    current = owner;
-    startedAt = Date.now();
-    watch(owner);
+    begin(next);
   }
+};
+stream.on("test:dequeue", (e) => {
+  if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
 });
+for (const type of ["test:pass", "test:fail"]) {
+  stream.on(type, (e) => {
+    if (e.nesting === 0 && e.name === e.file) complete(e.file);
+  });
+}
 stream.on("test:stdout", (e) => lastLines(e.message));
 stream.on("test:stderr", (e) => lastLines(e.message));
 stream.on("test:pass", (e) => lastLines(`ok ${e.name}`));
@@ -82,7 +88,7 @@ stream.on("test:fail", (e) => {
 let counts;
 stream.on("test:summary", (e) => {
   if (!e.file) counts = e.counts;
-  else if (path.resolve(e.file) === current) nextFile = requested.indexOf(current) + 1;
+  else complete(e.file);
 });
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });

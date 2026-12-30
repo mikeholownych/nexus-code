@@ -69,7 +69,7 @@ test("a helper-defined timeout belongs to its requested file and the next file r
   }
 });
 
-for (const drop of ["aggregate", "file"]) test(`a missing ${drop} result cannot turn a partial run into success`, () => {
+for (const drop of ["aggregate", "file", "summary"]) test(`a missing ${drop} result cannot turn a partial run into success`, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "driver-summary-"));
   try {
     const fixture = path.join(root, "lost.test.mjs");
@@ -93,7 +93,7 @@ for (const drop of ["aggregate", "file"]) test(`a missing ${drop} result cannot 
         const on = stream.on;
         stream.on = function (type, listener) {
           if (type !== "test:summary") return on.call(this, type, listener);
-          return on.call(this, type, event => { if (event.file) listener(event); });
+          return on.call(this, type, event => { if (${drop === "summary" ? '!event.file || !event.file.endsWith("omitted.test.mjs")' : "event.file"}) listener(event); });
         };
         return stream;
       };
@@ -111,6 +111,24 @@ for (const drop of ["aggregate", "file"]) test(`a missing ${drop} result cannot 
     assert.equal(result.status, 1, `lost ${drop} result reported success`);
     assert.match(result.stderr, /missing test result/);
     assert.doesNotMatch(String(result.output[3]), /"done":true/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the watchdog bounds a module before test registration", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "driver-discovery-"));
+  try {
+    const stalled = path.join(root, "discovery.test.mjs");
+    fs.writeFileSync(stalled, "await new Promise(resolve => setTimeout(resolve, 4000));");
+    const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "1" };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", stalled], {
+      cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8", timeout: 15_000,
+    });
+    assert.ifError(result.error);
+    assert.ok(result.stderr.includes("TEST FILE TIMEOUT after 1s: " + stalled), "discovery escaped the watchdog");
+    assert.equal(result.status, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
