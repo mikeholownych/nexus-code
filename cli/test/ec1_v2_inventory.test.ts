@@ -21,7 +21,8 @@ test("v2 validates baseline and rejects duplicate keys and stale pins", () => {
   const { raw, body, files, pin } = fixture();
   assert.equal(verifyV2Inventory(raw(body), files, pin), true);
   assert.equal(verifyV2Inventory(raw(body), files, "sha256:" + "a".repeat(64)), false);
-  assert.throws(() => verifyV2Inventory(Buffer.from('{"digest":"x",' + raw(body).toString().slice(1)), files, pin));
+  assert.throws(() => verifyV2Inventory(Buffer.from('{"digest":"x",' + raw(body).toString().slice(1)), files, pin),
+    { name: "Error", message: "Invalid or mismatched fixture bundle" });
 });
 
 test("NXE-C63", () => {

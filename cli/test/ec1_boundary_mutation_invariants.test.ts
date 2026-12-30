@@ -396,3 +396,9 @@ test("NXE-C62", async () => {
     "async_response_unsupported");
   assert.deepEqual(events, ["response_rejected"], "NXE-C62");
 });
+
+test("NXE-C66", async () => {
+  const events = await lateDiagnostic(() => cleanupResult(() => Promise.reject("sensitive cleanup data")),
+    "async_cleanup_unsupported");
+  assert.deepEqual(events, ["close_rejected_non_error"], "NXE-C66");
+});
