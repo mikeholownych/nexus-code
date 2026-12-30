@@ -58,6 +58,8 @@ def main(pin, filename):
     git = lambda *args: subprocess.check_output(["git", *args])
     require(git("rev-parse", "HEAD").decode().strip() == pin and not git("status", "--porcelain", "-uno"),
             "clean pinned source required")
+    require(Path(__file__).read_bytes() == git("show", pin + ":scripts/mutation/release_install.py"),
+            "registry does not match revision")
     archive = Path(filename).resolve(strict=True)
     digest = sha(archive.read_bytes())
     version = json.loads(git("show", pin + ":cli/package.json"))["version"]
@@ -107,20 +109,40 @@ def main(pin, filename):
     require(original.count(marker) == 1, "ambiguous npm notice boundary")
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / notices.name
-        def check_notices(data):
+        root = Path(td)
+        for directory in ("core", "cli"):
+            (root / directory).symlink_to(Path(directory).resolve(), target_is_directory=True)
+        checker = root / "scripts/check_notices.mjs"
+        checker.parent.mkdir()
+        good = git("show", pin + ":scripts/check_notices.mjs")
+        changed = change(good.decode(), "if (missingNpm.length > 0)", "if (false)").encode()
+        def probe(data):
             path.write_bytes(data)
-            result = execute(["node", "scripts/check_notices.mjs", str(path)])
+            result = execute(["node", str(checker), str(path)])
             require(path.read_bytes() == data, "notice drift")
-            return dict(status=result.returncode, sha256=sha(data), stderr=result.stderr)
-        before = check_notices(original)
-        require(before["status"] == 0, "invalid notices baseline")
-        outcome = check_notices(original.split(marker)[0])
-        restored = check_notices(original)
+            return result
+        def validate():
+            require(checker.read_bytes() == good, "checker drift")
+            positive = probe(original)
+            require(positive.returncode == 0 and "NOTICES_CHECK_PASS" in positive.stdout, "invalid notices baseline")
+            negative = probe(original.split(marker)[0])
+            require(negative.returncode == 1 and re.search(r"Missing [1-9][0-9]* npm production package", negative.stderr)
+                    and "Rust crate(s)" not in negative.stderr, "missing npm closure not isolated")
+            return dict(positive=positive.returncode, negative=negative.returncode, reason=negative.stderr, source=sha(good))
+        checker.write_bytes(good)
+        before = validate()
+        try:
+            checker.write_bytes(changed)
+            outcome = probe(original.split(marker)[0])
+            require(checker.read_bytes() == changed and outcome.returncode == 0 and not outcome.stderr
+                    and re.search(r"NOTICES_CHECK_PASS: Verified [1-9][0-9]* Rust crate.* and [1-9][0-9]* npm", outcome.stdout),
+                    "checker did not accept incomplete notices")
+        finally:
+            checker.write_bytes(good)
+        restored = validate()
         require(restored == before and notices.read_bytes() == original, "notice restoration failed")
-        require(outcome["status"] == 1 and re.search(r"Missing [1-9][0-9]* npm production package", outcome["stderr"])
-                and "Rust crate(s)" not in outcome["stderr"], "missing npm closure not isolated")
-        results.append(dict(id="missing-checker-output", baseline=before, mutant=outcome,
-                            restored=restored, classification="KILLED"))
+        results.append(dict(id="missing-checker-output", baseline=before, mutant=sha(changed),
+                            status=outcome.returncode, witness=outcome.stdout, restored=restored, classification="KILLED"))
     print(json.dumps(dict(commit=pin, registry=sha(Path(__file__).read_bytes()), archive=digest, results=results)))
 
 
