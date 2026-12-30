@@ -13,6 +13,31 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("inventory-denied", "../../eval/isolate.mjs",
+     'throw new Error("trusted compiler inventory could not complete");', "return { paths: [], problem: null };",
+     "../../scripts/mutation/inventory.test.mjs", "an inaccessible compiler subtree refuses qualification",
+     "incomplete compiler inventory accepted"),
+    ("delegated-progress", CRASH, "      progressAt = clock.now();", "      void clock.now();", None,
+     "delegated crash watchdog advances once on durable admission", "delegated end-journal probe timed out"),
+    ("watchdog-aggregate", "../scripts/run_tests_driver.mjs", "let counts;", "let counts = { tests: 0, failed: 0, cancelled: 0 };",
+     "run_tests_timeout_diagnostics.test.ts", "a missing aggregate result cannot turn a partial run into success",
+     "lost aggregate result reported success"),
+    ("watchdog-file", "../scripts/run_tests_driver.mjs", "!counts || remaining.size", "!counts",
+     "run_tests_timeout_diagnostics.test.ts", "a missing file result cannot turn a partial run into success",
+     "lost file result reported success"),
+    ("watchdog-output", "../scripts/run_tests_driver.mjs", "if (reason) process.stdout.write", "if (false) process.stdout.write",
+     "run_tests_timeout_diagnostics.test.ts", "a helper-defined timeout belongs to its requested file and the next file runs",
+     "lost failure before timeout"),
+    ("turn-cancel-rpc", "../src/tools.ts", "        this.sendCancel(channel, id);\n        cancelTimer = setTimeout(",
+     "        cancelTimer = setTimeout(", "turn_deadline_abort.test.ts",
+     "the active turn deadline cancels a running shell tool without a later side effect",
+     "shell produced a late effect after the cancellation request"),
+    ("turn-terminal-cancel", "../src/agent.ts", "if (!turn || turn.cancelRequestedAt || turn.resultPublished) return false;",
+     "if (!turn || turn.cancelRequestedAt) return false;", "turn_deadline_abort.test.ts",
+     "terminal publication closes cancellation admission before notifying the UI", "terminal result admitted a new cancellation"),
+    ("turn-monotonic", "../src/core/run_turn.ts", "    if (turn.resultPublished) throw err;",
+     "    // Late errors are remapped.", "turn_deadline_abort.test.ts",
+     "a failed terminal notification cannot replace a durable interruption", "notification failure republished the terminal result"),
     ("unterminated", JSONL, 'text.slice(0, text.lastIndexOf("\\n") + 1)',
      '(text.endsWith("}") ? text : text.slice(0, text.lastIndexOf("\\n") + 1))',
      "integrator_events.test.ts", PEER, "Peer log consumed a valid but unterminated record"),
@@ -111,10 +136,16 @@ def main(commit):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         subprocess.run(["tar", "-xf", "-", "-C", tmp], check=True,
-                       input=git("archive", commit, "cli", "scripts/mutation/reporter.mjs", "package.json"))
+                       input=git("archive", commit, "cli", "scripts/mutation/reporter.mjs", "package.json",
+                                 "scripts/mutation/inventory.test.mjs", "eval/isolate.mjs",
+                                 "eval/resources.mjs", "eval/scan-compiler-exposure.mjs"))
         shutil.copytree("cli/node_modules", root / "cli/node_modules", symlinks=True)
+        worker = Path("core/target/release/harness-core")
+        (root / worker).parent.mkdir(parents=True)
+        shutil.copy2(worker, root / worker)
+        identity = hashlib.sha256((root / worker).read_bytes()).hexdigest()
         results = [exercise(root, row) for row in ROWS]
-    print(json.dumps(dict(commit=commit, registry=hashlib.sha256(json.dumps(ROWS).encode()).hexdigest(),
+    print(json.dumps(dict(commit=commit, worker=identity, registry=hashlib.sha256(json.dumps(ROWS).encode()).hexdigest(),
                           results=results), indent=2))
     return int(any(r["classification"] != "KILLED" for r in results))
 
