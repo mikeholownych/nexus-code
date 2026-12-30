@@ -121,7 +121,7 @@ test("a failed snapshot cleanup publishes no report", () => {
     put("scripts/mutation/engine.mjs", 'export const runMutation = async (_, row) => ({ id: row.id, classification: "KILLED" });\n');
     for (const name of ["src/a.ts", "test/helpers/a.ts", "test/nxe_mutation_invariants.test.ts",
       "test/ec1_mutation_invariants.test.ts", "test/ec1_boundary_mutation_invariants.test.ts",
-      "test/ec1_proposal_d598_audit.ts",
+      "test/ec1_proposal_d598_audit.ts", "test/ec1_v2_inventory.test.ts",
       "package.json", "package-lock.json", "tsconfig.json"]) put("cli/" + name, "\n");
     const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root });
     git("init", "-q"); git("add", "."); git("commit", "-qm", "fixture");
