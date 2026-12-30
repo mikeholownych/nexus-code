@@ -26,7 +26,12 @@ test("an inaccessible compiler subtree refuses qualification", () => {
     fs.chmodSync(denied, 0);
     try {
       assert.throws(() => fs.readdirSync(denied), { code: "EACCES" });
-      assert.match(inspect().problem ?? "", /inventory find_stderr/, "incomplete compiler inventory accepted");
+      const result = inspect();
+      if (result.problem === null) {
+        assert.deepEqual(result, clear);
+        assert.fail("incomplete compiler inventory accepted");
+      }
+      assert.match(result.problem, /inventory find_stderr/);
     } finally {
       fs.chmodSync(denied, 0o700);
     }

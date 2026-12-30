@@ -14,7 +14,8 @@ CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
     ("inventory-denied", "../../eval/isolate.mjs",
-     'throw new Error("trusted compiler inventory could not complete");', "return { paths: [], problem: null };",
+     'throw new Error("trusted compiler inventory could not complete");',
+     'if (inventoryFailureReason === "find_stderr") return { paths: [], problem: null }; throw new Error("trusted compiler inventory could not complete");',
      "../../scripts/mutation/inventory.test.mjs", "an inaccessible compiler subtree refuses qualification",
      "incomplete compiler inventory accepted"),
     ("delegated-progress", CRASH, "      progressAt = clock.now();", "      void clock.now();", None,
