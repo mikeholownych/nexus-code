@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -353,4 +354,45 @@ test("NXE-C58", async () => {
     { previous_submission: { idempotency_key: "key-1" } }, "submit_job", request), false, "NXE-C58");
   assert.equal(checkProposalFixtureBindings("49df", "changed_key_payload",
     { previous_submission: { idempotency_key: "key-1", content_digest: "invalid" } }, "submit_job", request), false);
+});
+
+async function lateDiagnostic(run: () => ReturnType<typeof cleanupResult>, reason: string) {
+  const diagnostics: unknown[] = [];
+  const sink = channel("nexus.ec1.late_failure");
+  const collect = (code: unknown) => { diagnostics.push(code); };
+  sink.subscribe(collect);
+  try {
+    assert.deepEqual(run(), { status: "BLOCKED", reason });
+    await new Promise(resolve => setImmediate(resolve));
+    return diagnostics;
+  } finally {
+    sink.unsubscribe(collect);
+  }
+}
+
+test("NXE-C59", async () => {
+  const events = await lateDiagnostic(() => cleanupResult(() => {}, true,
+    () => Promise.reject(Error("sensitive adapter data"))), "async_response_unsupported");
+  assert.deepEqual(events, ["open_rejected"], "NXE-C59");
+});
+
+test("NXE-C60", async () => {
+  const events = await lateDiagnostic(() => cleanupResult(() => Promise.reject(Error("sensitive cleanup data"))),
+    "async_cleanup_unsupported");
+  assert.deepEqual(events, ["close_rejected"], "NXE-C60");
+});
+
+test("NXE-C61", async () => {
+  let closes = 0;
+  const events = await lateDiagnostic(() => cleanupResult(() => {}, true, () => Promise.resolve({
+    close() { closes++; return Promise.reject(Error("sensitive late cleanup data")); },
+  })), "async_response_unsupported");
+  assert.equal(closes, 1);
+  assert.deepEqual(events, ["late_close_rejected"], "NXE-C61");
+});
+
+test("NXE-C62", async () => {
+  const events = await lateDiagnostic(() => cleanupResult(() => {}, Promise.reject(Error("sensitive data"))),
+    "async_response_unsupported");
+  assert.deepEqual(events, ["response_rejected"], "NXE-C62");
 });

@@ -23,10 +23,18 @@ historical evidence and is not substituted for this proposal.
 ## Reproduction
 
 With a public clone containing the exact revision and its HTTPS origin set
-to the public repository, run from `cli` in an isolated test environment
+to the public repository, set `PUBLIC_CLONE` to its absolute directory and run from `cli`.
 
 ```sh
-node --import tsx test/ec1_proposal_d598_audit.ts <public-clone>
+(
+  set -eu
+  : "${PUBLIC_CLONE:?Set PUBLIC_CLONE to the public clone directory}"
+  isolated=$(mktemp -d)
+  trap 'rm -rf -- "$isolated"' EXIT
+  export HOME="$isolated" XDG_CONFIG_HOME="$isolated/config" XDG_STATE_HOME="$isolated/state"
+  export XDG_CACHE_HOME="$isolated/cache" XDG_DATA_HOME="$isolated/data"
+  node --import tsx test/ec1_proposal_d598_audit.ts "$PUBLIC_CLONE"
+)
 ```
 
 The command verifies the inventory, compiles the schemas with local Ajv

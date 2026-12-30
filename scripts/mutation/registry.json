@@ -749,7 +749,7 @@
     "id": "C26",
     "critical": true,
     "file": "cli/test/helpers/ec1_consumer_conformance.ts",
-    "before": "void Promise.resolve(cleanup).catch(error => bundleFailure(error));",
+    "before": "void Promise.resolve(cleanup).catch(() => lateFailure.publish(\"close_rejected\"));",
     "after": "void cleanup;",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
     "cwd": "cli",
@@ -1173,5 +1173,57 @@
     "name": "NXE-C58",
     "marker": "NXE-C58",
     "description": "Accept absent or malformed previous submission digests"
+  },
+  {
+    "id": "C59",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "lateFailure.publish(\"open_rejected\")",
+    "after": "undefined",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C59",
+    "marker": "NXE-C59",
+    "description": "Discard open rejection diagnostics while observing the rejection"
+  },
+  {
+    "id": "C60",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "lateFailure.publish(\"close_rejected\")",
+    "after": "undefined",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C60",
+    "marker": "NXE-C60",
+    "description": "Discard close rejection diagnostics while observing the rejection"
+  },
+  {
+    "id": "C61",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "lateFailure.publish(\"late_close_rejected\")",
+    "after": "undefined",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C61",
+    "marker": "NXE-C61",
+    "description": "Discard late_close rejection diagnostics while observing the rejection"
+  },
+  {
+    "id": "C62",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "lateFailure.publish(\"response_rejected\")",
+    "after": "undefined",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C62",
+    "marker": "NXE-C62",
+    "description": "Discard response rejection diagnostics while observing the rejection"
   }
 ]
