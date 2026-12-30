@@ -1,6 +1,6 @@
 import { channel } from "node:diagnostics_channel";
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import { compileConsumerSchemas } from "./ec1_schema_dialect.js";
 import { runObservedScenario, type ObservedScenario, type OpenObservedSession } from "./ec1_observed_scenario.js";
 
@@ -37,14 +37,19 @@ class AsyncCleanupUnsupported extends Unsupported {}
 class AsyncResponseUnsupported extends Unsupported {}
 // Observers receive fixed codes only. Never publish adapter values or rejection details.
 const lateFailure = channel("nexus.ec1.late_failure");
+function reportLateFailure(stage: "open" | "close" | "late_close" | "response", error: unknown): void {
+  // Brand checks do not invoke untrusted getters or inspect the rejection message.
+  const suffix = types.isNativeError(error) ? "rejected" : "rejected_non_error";
+  lateFailure.publish(`${stage}_${suffix}`);
+}
 function requireSynchronous(value: unknown, onLateValue?: (value: unknown) => unknown): void {
   if (value !== null && (typeof value === "object" || typeof value === "function") &&
       typeof (value as { then?: unknown }).then === "function") {
     if (onLateValue) {
-      void Promise.resolve(value).then(onLateValue, () => lateFailure.publish("open_rejected"))
-        .catch(() => lateFailure.publish("late_close_rejected"));
+      void Promise.resolve(value).then(onLateValue, (error) => reportLateFailure("open", error))
+        .catch((error) => reportLateFailure("late_close", error));
     } else {
-      void Promise.resolve(value).catch(() => lateFailure.publish("response_rejected"));
+      void Promise.resolve(value).catch((error) => reportLateFailure("response", error));
     }
     throw new AsyncResponseUnsupported();
   }
@@ -260,7 +265,7 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
         if (cleanup !== null && (typeof cleanup === "object" || typeof cleanup === "function") &&
             typeof (cleanup as { then?: unknown }).then === "function") {
           // Observe a rejection even though this synchronous API cannot await it.
-          void Promise.resolve(cleanup).catch(() => lateFailure.publish("close_rejected"));
+          void Promise.resolve(cleanup).catch((error) => reportLateFailure("close", error));
           cleanupReason = "async_cleanup_unsupported";
         }
       } catch (error) { cleanupReason = error instanceof Error ? "cleanup_failed" : "cleanup_non_error"; }
