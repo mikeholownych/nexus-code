@@ -154,6 +154,40 @@ test("a real process crash after a tool side effect does not silently replay the
   assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
 });
 
+async function awaitDelegatedJournal(admitted: () => boolean, blocked: () => boolean,
+  clock = { now: () => performance.now(), pause: () => delay(20) }) {
+  // Only the first confirmed operation-start write counts as progress. The
+  // existing 60 s test deadline still covers startup, crash and recovery.
+  let progressAt = clock.now();
+  let recorded = false;
+  while (clock.now() - progressAt < 20_000) {
+    const reached = blocked();
+    if (!recorded && admitted()) {
+      recorded = true;
+      progressAt = clock.now();
+    }
+    if (reached) {
+      assert.ok(recorded, "journal reached before durable admission");
+      return;
+    }
+    await clock.pause();
+  }
+  assert.fail("delegated end-journal probe timed out");
+}
+
+test("delegated crash watchdog advances once on durable admission", async () => {
+  let elapsed = 0;
+  const clock = { now: () => elapsed, pause: async () => { elapsed += 11_000; } };
+  const admitted = () => elapsed >= 11_000;
+  await awaitDelegatedJournal(admitted, () => elapsed >= 22_000, clock);
+  assert.equal(elapsed, 22_000);
+  elapsed = 0;
+  await assert.rejects(awaitDelegatedJournal(admitted, () => elapsed >= 33_000, clock),
+    /delegated end-journal probe timed out/);
+  await assert.rejects(awaitDelegatedJournal(() => false, () => true, clock),
+    /journal reached before durable admission/);
+});
+
 test("a process crash during a delegated side effect preserves the parent's unknown outcome without replay", { timeout: 60_000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-subagent-crash-"));
   const home = path.join(root, "home");
@@ -190,19 +224,25 @@ test("a process crash during a delegated side effect preserves the parent's unkn
     const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 6, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true, worktree: true }, 0, undefined, { durable: true });
     agent.ui = new Proxy({}, { get: () => () => {} });
     const state = agent.getStateManager();
+    ${publishFixtureRecord.toString()}
     const originalStart = state.recordOperationStart.bind(state);
     state.recordOperationStart = (taskId, operation) => {
-      if (operation.toolName === "spawn_subagent") fs.writeFileSync(process.env.TEST_EFFECT_WORKSPACE_FILE, agent.config.workspace);
-      return originalStart(taskId, operation);
+      const saved = originalStart(taskId, operation);
+      const pending = saved.currentOperation;
+      if (pending?.toolName === "spawn_subagent" && pending.status === "in_flight" &&
+          pending.invocationId === operation.invocationId && pending.seq === operation.seq) {
+        publishFixtureRecord(process.env.TEST_EFFECT_WORKSPACE_FILE, agent.config.workspace);
+      }
+      return saved;
     };
     const originalEnd = state.recordOperationEnd.bind(state);
     state.recordOperationEnd = (...args) => {
       const pending = state.loadTaskState(args[0])?.currentOperation;
       if (pending?.toolName !== "spawn_subagent") return originalEnd(...args);
-      fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, JSON.stringify({ args, pending }));
+      publishFixtureRecord(process.env.TEST_END_JOURNAL_REACHED, JSON.stringify({ args, pending }));
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     };
-    fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+    publishFixtureRecord(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
     await agent.runTurn("Delegate the marker write and report the outcome.");
     process.exit(0);
   `;
@@ -232,12 +272,10 @@ test("a process crash during a delegated side effect preserves the parent's unkn
 
   try {
     await waitFor("the delegated durable task id", () => fs.existsSync(taskIdFile));
-    try {
-      await waitFor("the delegated side effect and blocked end journal", () => fs.existsSync(endJournalReached));
-    } catch {
-      assert.fail(`delegated end-journal probe timed out; child output: ${childOutput}`);
-    }
-    assert.ok(fs.existsSync(effectWorkspaceFile), `the delegated command was not admitted; operation end: ${fs.readFileSync(endJournalReached, "utf8")}; child output: ${childOutput}; request count: ${gateway.requests.length}`);
+    await awaitDelegatedJournal(() => fs.existsSync(effectWorkspaceFile), () => {
+      assert.ok(child.exitCode === null && child.signalCode === null, "delegated child exited before crash injection");
+      return fs.existsSync(endJournalReached);
+    });
     const effectWorkspace = fs.readFileSync(effectWorkspaceFile, "utf8");
     const effects = path.join(effectWorkspace, "delegated-effects.txt");
     assert.equal(fs.readFileSync(effects, "utf8"), "ran\n", "the delegated effect completes before the simulated crash");
@@ -274,7 +312,10 @@ test("a process crash during a delegated side effect preserves the parent's unkn
     assert.equal(delegatedResults.length, 1, `the interrupted delegation has one parent-visible result: ${JSON.stringify(delegatedResults)}`);
     assert.match(delegatedResults[0], /effects, if any, are unknown/, delegatedResults[0]);
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await childExit;
+    }
     if (resumed?.getActiveWorktree()) resumed.discardActiveWorktree();
     resumed?.shutdown();
     InformationFlowBoundary.setGlobalInstance(previousBoundary);
@@ -318,7 +359,7 @@ test("crash cleanup never signals a retired PID", () => {
   }
 });
 
-function publishPid(file: string, value: string, write: (file: string, value: string) => void = fs.writeFileSync) {
+function publishFixtureRecord(file: string, value: string, write: (file: string, value: string) => void = fs.writeFileSync) {
   const pending = file + ".tmp";
   try {
     write(pending, value);
@@ -333,14 +374,14 @@ test("crash readers never see a partial PID or failed publication", () => {
   try {
     for (const value of ["12345", JSON.stringify({ worker: 12345, descendant: 67890 })]) {
       const file = path.join(root, "pid");
-      publishPid(file, value, (temporary, content) => {
+      publishFixtureRecord(file, value, (temporary, content) => {
         fs.writeFileSync(temporary, content.slice(0, 2));
         assert.equal(fs.existsSync(file), false, "incomplete PID became visible");
         fs.appendFileSync(temporary, content.slice(2));
       });
       assert.equal(fs.readFileSync(file, "utf8"), value);
       fs.unlinkSync(file);
-      assert.throws(() => publishPid(file, value, temporary => {
+      assert.throws(() => publishFixtureRecord(file, value, temporary => {
         fs.writeFileSync(temporary, "");
         throw new Error("interrupted PID write");
       }), /interrupted PID write/);
@@ -369,8 +410,8 @@ test("a process crash during run_tests preserves its unknown outcome without rep
   fs.writeFileSync(path.join(repo, "crash-test.mjs"), `
     import fs from "node:fs";
     fs.appendFileSync(process.env.TEST_RUN_TESTS_EFFECTS, "ran\\n");
-    ${publishPid.toString()}
-    publishPid(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
+    ${publishFixtureRecord.toString()}
+    publishFixtureRecord(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
     setInterval(() => {}, 1000);
   `);
   const gateway = await startGateway((n) => n === 1
@@ -593,8 +634,8 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
         handler: async () => {
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "started\\n");
           const descendant = spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').appendFileSync(process.env.TEST_PLUGIN_EFFECTS, 'descendant'), 700)"], { stdio: "ignore" });
-          ${publishPid.toString()}
-          publishPid(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
+          ${publishFixtureRecord.toString()}
+          publishFixtureRecord(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
           await new Promise((resolve) => setTimeout(resolve, 3000));
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "continued\\n");
           return { success: true, output: "completed" };
