@@ -286,6 +286,19 @@
     "description": "Cache an approval that arrives after cancellation"
   },
   {
+    "id": "A12",
+    "critical": true,
+    "file": "cli/src/core/remote_execution_client.ts",
+    "before": "if (requirements.enabled !== true) return denied(\"disabled\");",
+    "after": "void requirements.enabled;",
+    "test": "cli/test/nxe_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-A12",
+    "marker": "NXE-A12",
+    "description": "Invoke policy, authorization and discovery before rejecting disabled execution"
+  },
+  {
     "id": "R01",
     "critical": true,
     "file": "cli/src/core/remote_execution_store.ts",

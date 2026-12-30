@@ -114,6 +114,19 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
   async A09(t, id) { const f = fixture(t); let checks = 0;
     const r = await dispatchRemoteRequest({ ...f.options, authorize: async () => ++checks < 4 });
     check(id, [r.action, f.submits()], ["denied_before_submit", 0]); },
+  async A12(t, id) {
+    const f = fixture(t);
+    const calls: string[] = [];
+    const result = await dispatchRemoteRequest({
+      ...f.options,
+      discovery: { ...f.options.discovery, enabled: false },
+      resolvePolicy: () => { calls.push("policy"); return f.policy; },
+      authorize: async () => { calls.push("authorize"); return true; },
+      transport: { ...f.transport, discover: async () => { calls.push("discover"); return f.transport.discover(); } },
+    });
+    check(id, [result, calls, f.reserves(), f.submits(), f.journal.read(f.binding)],
+      [{ action: "denied", reason: "disabled" }, [], 0, 0, undefined]);
+  },
   R01(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
     f.journal.requestCancel(f.binding); check(id, [f.journal.read(f.binding)?.phase, f.journal.read(f.binding)?.reconciliationRequired], ["submission_possible", true]); },
   async R02(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
