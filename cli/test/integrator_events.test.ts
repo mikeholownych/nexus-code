@@ -30,7 +30,7 @@ function parsePeerRows(text: string) {
 
 test("peer log readers wait for complete newline-terminated records", () => {
   assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":'), [{ type: "hello" }]);
-  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}'), [{ type: "hello" }]);
+  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}'), [{ type: "hello" }], "Peer log consumed a valid but unterminated record");
   assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}\n'),
     [{ type: "hello" }, { type: "event" }]);
   assert.throws(() => parsePeerRows('{"type":}\n'), SyntaxError);
