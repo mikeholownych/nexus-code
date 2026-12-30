@@ -1225,5 +1225,44 @@
     "name": "NXE-C62",
     "marker": "NXE-C62",
     "description": "Discard response rejection diagnostics while observing the rejection"
+  },
+  {
+    "id": "C63",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_v2_inventory.ts",
+    "before": "\"sha256:\" + hash(canonicalCandidate(body)) !== pin",
+    "after": "false",
+    "test": "cli/test/ec1_v2_inventory.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C63",
+    "marker": "NXE-C63",
+    "description": "Skip digest preimage validation"
+  },
+  {
+    "id": "C64",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_v2_inventory.ts",
+    "before": "hash(bytes) !== entry.sha256",
+    "after": "false",
+    "test": "cli/test/ec1_v2_inventory.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C64",
+    "marker": "NXE-C64",
+    "description": "Ignore an inventory hash mismatch"
+  },
+  {
+    "id": "C65",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_v2_inventory.ts",
+    "before": "bytes.byteLength !== entry.bytes",
+    "after": "false",
+    "test": "cli/test/ec1_v2_inventory.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C65",
+    "marker": "NXE-C65",
+    "description": "Ignore an inventory length mismatch"
   }
 ]
