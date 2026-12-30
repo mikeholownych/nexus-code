@@ -14,7 +14,7 @@ CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
     ("unterminated", JSONL, 'text.slice(0, text.lastIndexOf("\\n") + 1)',
-     'text.endsWith("}") ? text : text.slice(0, text.lastIndexOf("\\n") + 1)',
+     '(text.endsWith("}") ? text : text.slice(0, text.lastIndexOf("\\n") + 1))',
      "integrator_events.test.ts", PEER, "Peer log consumed a valid but unterminated record"),
     ("malformed", JSONL, ".filter(accept).map((line) => JSON.parse(line))",
      """.filter(accept).filter(line => { try { JSON.parse(line); return true; } catch (error) { if (error instanceof SyntaxError) return false; throw error; } }).map((line) => JSON.parse(line))""",
