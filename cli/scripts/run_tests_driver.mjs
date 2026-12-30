@@ -10,6 +10,10 @@ import { timeoutSecondsForTestFile } from "./test_file_timeout_policy.mjs";
 
 const files = process.argv.slice(2);
 const cwd = fs.realpathSync(process.cwd());
+// A test registered by a shared helper reports the helper as its source. Only
+// requested files own watchdogs, durations and parent restart positions.
+const requested = files.map(file => path.resolve(file));
+let nextFile = 0;
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
 const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
@@ -46,11 +50,16 @@ stream.on("test:dequeue", (e) => {
     // This state is emitted only if the watchdog fires; successful runs remain silent.
     activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
   }
-  if (e.nesting === 0 && e.file && e.file !== current) {
+  // Concurrency is one. Node 22 may report only the helper's location,
+  // so fall back to the next requested file after the prior file summary.
+  if (e.nesting !== 0 || !e.file) return;
+  const reported = path.resolve(e.file);
+  const owner = requested.includes(reported) ? reported : requested[nextFile];
+  if (owner && owner !== current) {
     reportDuration(current);
-    current = e.file;
+    current = owner;
     startedAt = Date.now();
-    watch(e.file);
+    watch(owner);
   }
 });
 stream.on("test:stdout", (e) => lastLines(e.message));
@@ -64,7 +73,10 @@ stream.on("test:fail", (e) => {
   process.stdout.write(`\n[nexus-test-failure-v1] ${JSON.stringify({ worker, name: e.name })}\n`);
 });
 let counts = { tests: 0, failed: 0 };
-stream.on("test:summary", (e) => { if (!e.file) counts = e.counts; });
+stream.on("test:summary", (e) => {
+  if (!e.file) counts = e.counts;
+  else if (path.resolve(e.file) === current) nextFile = requested.indexOf(current) + 1;
+});
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });
 output.on("end", () => {
