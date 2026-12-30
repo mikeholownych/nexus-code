@@ -80,7 +80,7 @@ test("GOAL3 failed setup restores every fixture path", () => {
 test("GOAL3 fixture isolates default task and session stores", () => {
   const f = fixture();
   try {
-    assert.equal(defaultTaskStateDir(), path.join(f.root, "tasks"));
+    assert.equal(defaultTaskStateDir(), path.join(f.root, "tasks"), "Goal task store escaped its fixture");
     assert.equal(new SessionManager().getStateManager().getBaseDir(), path.join(f.root, "sessions"));
   } finally { f.cleanup(); }
 });
