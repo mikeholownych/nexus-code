@@ -144,7 +144,7 @@ def main(commit):
         subprocess.run(["tar", "-xf", "-", "-C", tmp], check=True,
                        input=git("archive", commit, "cli", "scripts/mutation/reporter.mjs", "package.json",
                                  "scripts/mutation/inventory.test.mjs", "eval/isolate.mjs",
-                                 "eval/resources.mjs", "eval/scan-compiler-exposure.mjs"))
+                                 "eval/resources.mjs", "eval/toolchain-versions.json", "eval/scan-compiler-exposure.mjs"))
         shutil.copytree("cli/node_modules", root / "cli/node_modules", symlinks=True)
         worker = Path("core/target/release/harness-core")
         (root / worker).parent.mkdir(parents=True)
