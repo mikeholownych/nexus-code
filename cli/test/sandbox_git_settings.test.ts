@@ -816,7 +816,7 @@ test("sandbox process roles expose only known executable categories", () => {
 
 // A launcher can exit while its worker still holds the inherited pipes open.
 // This fixture checks termination of the whole owned process group.
-test("sandbox worker loss terminates the launcher and its child", { skip: process.platform === "win32" }, async () => {
+test("sandbox worker loss terminates the launcher and its child", { skip: process.platform === "win32" }, async (t) => {
   const childCode = "process.stdout.write(String(process.pid)); setInterval(() => {}, 1000)";
   const launcherCode = "require('node:child_process').spawn(process.execPath, ['-e', " + JSON.stringify(childCode) + "], { stdio: ['ignore', 'inherit', 'inherit'] }); setInterval(() => {}, 1000)";
   const launcher = spawn(process.execPath, ["-e", launcherCode], {
@@ -828,9 +828,20 @@ test("sandbox worker loss terminates the launcher and its child", { skip: proces
     const [ready] = await once(launcher.stdout!, "data", { signal: AbortSignal.timeout(5000) });
     assert.match(String(ready), /^\d+$/);
     const closed = once(launcher, "close", { signal: AbortSignal.timeout(5000) });
-    terminateSandboxFixtureGroup(launcher);
-    await closed;
-    closedConfirmed = true;
+    // Observe the real syscall target before waiting for pipe closure. Killing
+    // only the launcher leaves the child holding stdout and would just time out.
+    const signal = t.mock.method(process, "kill");
+    try {
+      terminateSandboxFixtureGroup(launcher);
+      assert.equal(signal.mock.calls[0]?.arguments[0], -launcher.pid, "sandbox cleanup missed the owned process group");
+    } finally {
+      signal.mock.restore();
+      if (launcher.exitCode === null && launcher.signalCode === null && signal.mock.calls[0]?.arguments[0] !== -launcher.pid) {
+        process.kill(-launcher.pid, "SIGKILL");
+      }
+      await closed;
+      closedConfirmed = true;
+    }
     assert.equal(launcher.signalCode, "SIGKILL");
   } finally {
     if (launcher.pid && !closedConfirmed) {
