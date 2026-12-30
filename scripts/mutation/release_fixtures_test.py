@@ -1,8 +1,15 @@
 import unittest
-from release_fixtures import classify, change
+from release_fixtures import classify, change, ROWS
 
 
 class Attribution(unittest.TestCase):
+    def test_unrelated_assertions(self):
+        for key, _, _, _, _, name, marker in ROWS:
+            good = (0, [{"type": "pass", "name": name, "skip": False}])
+            for message in ["Expected values to be strictly deep-equal:", "Expected values to be strictly equal:"]:
+                bad = (1, [dict(type="fail", name=name, code="ERR_ASSERTION", message=message)])
+                self.assertEqual(classify(good, bad, good, name, marker), "ERROR", key)
+
     def test_unique(self):
         self.assertEqual(change("abc", "b", "x"), "axc")
         for anchor in ["", "a", "missing"]:

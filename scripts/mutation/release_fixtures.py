@@ -15,7 +15,7 @@ JSONL = "helpers/expected_errors.ts"
 ROWS = [
     ("unterminated", JSONL, 'text.slice(0, text.lastIndexOf("\\n") + 1)',
      'text.endsWith("}") ? text : text.slice(0, text.lastIndexOf("\\n") + 1)',
-     "integrator_events.test.ts", PEER, "Expected values to be strictly deep-equal:"),
+     "integrator_events.test.ts", PEER, "Peer log consumed a valid but unterminated record"),
     ("malformed", JSONL, ".filter(accept).map((line) => JSON.parse(line))",
      """.filter(accept).filter(line => { try { JSON.parse(line); return true; } catch (error) { if (error instanceof SyntaxError) return false; throw error; } }).map((line) => JSON.parse(line))""",
      "integrator_events.test.ts", PEER, 'Missing expected exception (SyntaxError).'),
@@ -23,7 +23,11 @@ ROWS = [
      None, "V132-02: a partially written streaming marker is never visible",
      "observers must not see incomplete marker contents"),
     ("goal", "goal_durable.test.ts", "NEXUS_STATE_DIR: root,", "NEXUS_STATE_DIR: home,",
-     None, "GOAL3 fixture isolates default task and session stores", "Expected values to be strictly equal:"),
+     None, "GOAL3 fixture isolates default task and session stores", "Goal task store escaped its fixture"),
+    ("worker-signal", "sandbox_git_settings.test.ts", 'return process.kill(-worker.pid, "SIGKILL");',
+     'return process.kill(-worker.pid, "SIGTERM");', None,
+     "sandbox worker loss terminates the launcher and its child",
+     "Expected values to be strictly equal:\n+ actual - expected\n\n+ 'SIGTERM'\n- 'SIGKILL'\n      ^\n"),
     ("publication", CRASH, "write(pending, value);", "write(file, value);",
      None, "crash readers never see a partial PID or failed publication", "incomplete PID became visible"),
     ("retired", CRASH, "retired = true;", "retired = false;",
@@ -51,7 +55,7 @@ def classify(before, mutant, restored, name, marker):
     failure = events[0]
     if (failure.get("name") == name and failure.get("type") == "fail"
             and failure.get("code") == "ERR_ASSERTION"
-            and failure.get("message", "").split("\n", 1)[0] == marker):
+            and (failure.get("message", "") if "\n" in marker else failure.get("message", "").split("\n", 1)[0]) == marker):
         return "KILLED"
     return "ERROR"
 
