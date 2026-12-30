@@ -286,6 +286,39 @@ test("a process crash during a delegated side effect preserves the parent's unkn
   }
 });
 
+function publishPid(file: string, value: string, write: (file: string, value: string) => void = fs.writeFileSync) {
+  const pending = file + ".tmp";
+  try {
+    write(pending, value);
+    fs.renameSync(pending, file);
+  } finally {
+    fs.rmSync(pending, { force: true });
+  }
+}
+
+test("crash readers never see a partial PID or failed publication", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "crash-pid-"));
+  try {
+    for (const value of ["12345", JSON.stringify({ worker: 12345, descendant: 67890 })]) {
+      const file = path.join(root, "pid");
+      publishPid(file, value, (temporary, content) => {
+        fs.writeFileSync(temporary, content.slice(0, 2));
+        assert.equal(fs.existsSync(file), false, "incomplete PID became visible");
+        fs.appendFileSync(temporary, content.slice(2));
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), value);
+      fs.unlinkSync(file);
+      assert.throws(() => publishPid(file, value, temporary => {
+        fs.writeFileSync(temporary, "");
+        throw new Error("interrupted PID write");
+      }), /interrupted PID write/);
+      assert.deepEqual(fs.readdirSync(root), []);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a process crash during run_tests preserves its unknown outcome without replay", { timeout: 60_000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-run-tests-crash-"));
   const home = path.join(root, "home");
@@ -304,7 +337,8 @@ test("a process crash during run_tests preserves its unknown outcome without rep
   fs.writeFileSync(path.join(repo, "crash-test.mjs"), `
     import fs from "node:fs";
     fs.appendFileSync(process.env.TEST_RUN_TESTS_EFFECTS, "ran\\n");
-    fs.writeFileSync(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
+    ${publishPid.toString()}
+    publishPid(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
     setInterval(() => {}, 1000);
   `);
   const gateway = await startGateway((n) => n === 1
@@ -534,7 +568,8 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
         handler: async () => {
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "started\\n");
           const descendant = spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').appendFileSync(process.env.TEST_PLUGIN_EFFECTS, 'descendant'), 700)"], { stdio: "ignore" });
-          fs.writeFileSync(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
+          ${publishPid.toString()}
+          publishPid(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
           await new Promise((resolve) => setTimeout(resolve, 3000));
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "continued\\n");
           return { success: true, output: "completed" };
