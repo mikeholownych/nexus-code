@@ -1,6 +1,8 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import type { TurnResult } from "../src/core/turn.js";
+import { ExecutionTracker } from "../src/core/execution_tracking.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import "./helpers/leak_guard.js";
@@ -38,10 +40,10 @@ test("the active turn deadline aborts pending inference and reports budget exhau
   }
 });
 
-test("the active turn deadline cancels a running shell tool without a later side effect", { timeout: 20_000 }, async () => {
+test("the active turn deadline cancels a running shell tool without a later side effect", { timeout: 20_000 }, async (t) => {
   const gateway = await startGateway(() => ({
     kind: "tools",
-    calls: [{ name: "run_command", args: { command: "trap 'printf terminated > deadline-stopped.txt; exit 143' TERM; sleep 5; printf late > deadline-side-effect.txt", timeout_secs: 30 } }],
+    calls: [{ name: "run_command", args: { command: "trap 'printf terminated > deadline-stopped.txt; exit 143' TERM; printf ready > deadline-ready.txt; sleep 5; printf late > deadline-side-effect.txt", timeout_secs: 30 } }],
   }));
   const workspace = makeRepo();
   const config: HarnessConfig = {
@@ -58,19 +60,53 @@ test("the active turn deadline cancels a running shell tool without a later side
   };
   const agent = new AutonomousAgent(config);
   (agent as any).ui = new Proxy({}, { get: () => () => {} });
-  const started = Date.now();
+  // Session hooks and extension discovery run before the active time budget.
+  // beginTurn follows timer installation synchronously, before dispatch.
+  const invoked = Date.now();
+  let started = 0;
+  const begin = ExecutionTracker.prototype.beginTurn;
+  t.mock.method(ExecutionTracker.prototype, "beginTurn", function (this: ExecutionTracker) {
+    assert.equal(started, 0, "the active deadline must not restart");
+    started = Date.now();
+    begin.call(this);
+  });
+  let requested = 0;
+  const acknowledgements: boolean[] = [];
+  const cancel = agent.requestCancel.bind(agent);
+  t.mock.method(agent, "requestCancel", (reason?: string) => {
+    requested = Date.now();
+    const accepted = cancel(reason);
+    acknowledgements.push(accepted);
+    // Repeat after abort delivery, while the real command group is settling.
+    queueMicrotask(() => acknowledgements.push(cancel("duplicate during cleanup")));
+    return accepted;
+  });
   try {
     const result = await agent.runTurn("Run the slow shell command.");
+    const returned = Date.now();
+    const ready = fs.statSync(`${workspace}/deadline-ready.txt`, { throwIfNoEntry: false });
+    const timing = `setup=${started - invoked}ms shell=${ready ? ready.mtimeMs - started : "absent"}ms request=${requested - started}ms result=${returned - started}ms`;
+    assert.ok(started && requested >= started, `missing active deadline cancellation: ${timing}`);
+    assert.ok(ready, `shell never reported readiness: ${timing}`);
+    assert.deepEqual(acknowledgements, [true, false], "deadline cancellation was not acknowledged exactly once");
+    assert.equal(fs.existsSync(`${workspace}/deadline-side-effect.txt`), false, "shell produced a late effect after the cancellation request");
     assert.equal(result.execution, "LIMIT_REACHED");
     assert.equal(result.reason, "TIME_BUDGET_EXHAUSTED");
     // The shell exits on TERM. The worker keeps its group identity through the
     // two-second escalation window so descendants cannot outlive cancellation.
     const stopped = `${workspace}/deadline-stopped.txt`;
+    assert.ok(fs.existsSync(stopped), `shell did not acknowledge TERM: ${timing}`);
     assert.equal(fs.readFileSync(stopped, "utf8"), "terminated");
     const terminationMs = fs.statSync(stopped).mtimeMs - started;
-    assert.ok(terminationMs >= 0 && terminationMs < 3_000, `late shell termination: ${terminationMs} ms`);
-    assert.ok(Date.now() - started < 5_000, "cleanup exceeded the cancellation grace and scheduling margin");
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 5_500 - (Date.now() - started))));
+    assert.ok(terminationMs >= 0 && terminationMs < 3_000, `late shell termination: ${terminationMs} ms, ${timing}`);
+    assert.ok(returned - started < 5_000, `cleanup exceeded the cancellation grace and scheduling margin: ${timing}`);
+    assert.equal(agent.requestCancel("duplicate after completion"), false);
+    assert.equal(agent.getTurnLifecycle(), undefined);
+    assert.equal(agent.getLastTurnResult(), result);
+    const saved = agent.getStateManager().loadTaskState(agent.getTaskId());
+    assert.equal(saved.lastTurn?.reason, "TIME_BUDGET_EXHAUSTED");
+    // Observe past the shell's own sleep even if dispatch used part of the budget.
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 5_500 - (Date.now() - ready.mtimeMs))));
     assert.equal(fs.existsSync(`${workspace}/deadline-side-effect.txt`), false, "the cancelled command must not write after the turn ended");
   } finally {
     agent.shutdown();
@@ -105,4 +141,59 @@ test("a normally completed turn clears its active deadline timer", { timeout: 20
     await gateway.close();
     fs.rmSync(workspace, { recursive: true, force: true });
   }
+});
+
+async function terminalFixture(t: TestContext) {
+  const gateway = await startGateway(() => ({ kind: "text", content: "unexpected" }));
+  const workspace = makeRepo();
+  const agent = new AutonomousAgent({
+    endpoint: gateway.url, model: "m", maxSteps: 2, temperature: 0, workspace, shell: "bash",
+    approvalMode: "auto", fullAccess: true,
+  });
+  t.after(async () => {
+    agent.shutdown();
+    await gateway.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+  return { agent, gateway };
+}
+
+test("a pre-cancelled turn admits no provider request and stays interrupted", { timeout: 20_000 }, async (t) => {
+  const { agent, gateway } = await terminalFixture(t);
+  const result = await agent.runTurn("Do not start.", undefined, { signal: AbortSignal.abort() });
+  assert.equal(gateway.requests.length, 0, "a cancelled turn reached the provider");
+  assert.equal(result.execution, "INTERRUPTED");
+  assert.equal(agent.requestCancel("late duplicate"), false);
+  assert.equal(agent.getLastTurnResult(), result);
+  const saved = agent.getStateManager().loadTaskState(agent.getTaskId());
+  assert.equal(saved.lastTurn?.execution, "INTERRUPTED");
+});
+
+test("terminal publication closes cancellation admission before notifying the UI", { timeout: 20_000 }, async (t) => {
+  const { agent } = await terminalFixture(t);
+  const acknowledgements: boolean[] = [];
+  t.mock.method(agent.getUi(), "turnSummary", () => {
+    acknowledgements.push(agent.requestCancel("after terminal publication"));
+  });
+  const result = await agent.runTurn("Finish normally.");
+  assert.equal(result.execution, "COMPLETED");
+  assert.deepEqual(acknowledgements, [false], "terminal result admitted a new cancellation");
+  assert.equal(agent.requestCancel("after return"), false);
+  assert.equal(agent.getTurnLifecycle(), undefined);
+  assert.equal(agent.getLastTurnResult(), result);
+  assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "COMPLETED");
+});
+
+test("a failed terminal notification cannot replace a durable interruption", { timeout: 20_000 }, async (t) => {
+  const { agent } = await terminalFixture(t);
+  const notifications: string[] = [];
+  t.mock.method(agent.getUi(), "turnSummary", (result: TurnResult) => {
+    notifications.push(result.execution);
+    throw new Error("terminal output unavailable");
+  });
+  await assert.rejects(agent.runTurn("Do not start.", undefined, { signal: AbortSignal.abort() }), /terminal output unavailable/);
+  assert.deepEqual(notifications, ["INTERRUPTED"], "notification failure republished the terminal result");
+  assert.equal(agent.getLastTurnResult()?.execution, "INTERRUPTED");
+  assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "INTERRUPTED");
+  assert.equal(agent.getTurnLifecycle(), undefined);
 });

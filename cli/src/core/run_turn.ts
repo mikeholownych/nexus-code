@@ -1641,6 +1641,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         result = this.buildTurnResult(resultInput);
       }
     }
+    turn.resultPublished = true;
     this.lastTurnResult = result;
     if (this.flightRecorder) {
       this.flightRecorder.recordSessionEnd(
@@ -1652,6 +1653,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     this.ui.turnSummary(result, this.completionSummary);
     return result;
   } catch (err: any) {
+    // A notification error must propagate without replacing the published
+    // result or checkpointing a second, contradictory terminal outcome.
+    if (turn.resultPublished) throw err;
     if (deadlineTimer) clearTimeout(deadlineTimer);
     tracker.finishTaskElapsedBudget(Date.now());
     turn.closing = true;
@@ -1710,6 +1714,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         result = this.buildTurnResult(resultInput);
       }
     }
+    turn.resultPublished = true;
     this.lastTurnResult = result;
     if (this.flightRecorder) {
       this.flightRecorder.recordSessionEnd(
