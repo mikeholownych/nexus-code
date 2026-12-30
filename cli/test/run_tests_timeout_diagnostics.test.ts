@@ -41,7 +41,7 @@ test("a helper-defined timeout belongs to its requested file and the next file r
   try {
     const blocked = path.join(root, "blocked.test.mjs");
     const first = path.join(root, "before.test.mjs");
-    fs.writeFileSync(first, 'import test from "node:test"; test("before", () => {});');
+    fs.writeFileSync(first, 'import test from "node:test"; test("before", () => { throw Error("before timeout witness"); });');
     const next = path.join(root, "next.test.mjs");
     const witness = path.join(root, "next-ran");
     fs.writeFileSync(path.join(root, "helper.mjs"), `
@@ -51,7 +51,7 @@ test("a helper-defined timeout belongs to its requested file and the next file r
       }
     `);
     fs.writeFileSync(blocked, 'import { register } from "./helper.mjs"; register();');
-    fs.writeFileSync(next, `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(witness)}, "ran");`);
+    fs.writeFileSync(next, `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(witness)}, "ran"); throw Error("after timeout witness");`);
     const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "5", NEXUS_KEEP_TEST_HOME: "0" };
     delete env.NODE_TEST_CONTEXT;
     const run = spawnSync(process.execPath, ["scripts/run_tests.mjs", first, blocked, next], {
@@ -61,7 +61,56 @@ test("a helper-defined timeout belongs to its requested file and the next file r
     assert.equal(run.status, 1, run.stderr);
     assert.match(run.stderr, /active test: blocked in helper/);
     assert.ok(run.stderr.includes("TEST FILE TIMEOUT after 5s: " + blocked), "watchdog lost the requested file");
+    assert.ok(run.stdout.includes("before timeout witness"), "lost failure before timeout");
+    assert.match(run.stdout, /after timeout witness/);
     assert.equal(fs.readFileSync(witness, "utf8"), "ran");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const drop of ["aggregate", "file"]) test(`a missing ${drop} result cannot turn a partial run into success`, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "driver-summary-"));
+  try {
+    const fixture = path.join(root, "lost.test.mjs");
+    const preload = path.join(root, "drop-summary.mjs");
+    fs.writeFileSync(fixture, `import test from "node:test"; test("failure witness", () => { ${drop === "aggregate" ? 'throw Error("observed failure");' : ''} });`);
+    fs.writeFileSync(preload, `
+      import { registerHooks } from "node:module";
+      registerHooks({
+        resolve(id, context, next) {
+          if (id === "node:test" && context.parentURL?.endsWith("/run_tests_driver.mjs"))
+            return { shortCircuit: true, url: new URL("./stream.mjs", import.meta.url).href };
+          return next(id, context);
+        },
+      });
+    `);
+    fs.writeFileSync(path.join(root, "stream.mjs"), `
+      import { run as start } from "node:test";
+      export const run = options => {
+        const stream = start(${drop === "file" ? "{ ...options, files: options.files.slice(1) }" : "options"});
+        if (${drop === "file"}) return stream;
+        const on = stream.on;
+        stream.on = function (type, listener) {
+          if (type !== "test:summary") return on.call(this, type, listener);
+          return on.call(this, type, event => { if (event.file) listener(event); });
+        };
+        return stream;
+      };
+    `);
+    const omitted = path.join(root, "omitted.test.mjs");
+    fs.writeFileSync(omitted, 'import test from "node:test"; test("omitted", () => {});');
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, ["--import", preload, "scripts/run_tests_driver.mjs", omitted, fixture], {
+      cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe", "pipe"], timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    assert.match(result.stdout, /failure witness/);
+    assert.equal(result.status, 1, `lost ${drop} result reported success`);
+    assert.match(result.stderr, /missing test result/);
+    assert.doesNotMatch(String(result.output[3]), /"done":true/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -13,6 +13,7 @@ const cwd = fs.realpathSync(process.cwd());
 // A test registered by a shared helper reports the helper as its source. Only
 // requested files own watchdogs, durations and parent restart positions.
 const requested = files.map(file => path.resolve(file));
+const remaining = new Set(requested);
 let nextFile = 0;
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
@@ -57,6 +58,7 @@ stream.on("test:dequeue", (e) => {
   const owner = requested.includes(reported) ? reported : requested[nextFile];
   if (owner && owner !== current) {
     reportDuration(current);
+    remaining.delete(owner);
     current = owner;
     startedAt = Date.now();
     watch(owner);
@@ -67,12 +69,17 @@ stream.on("test:stderr", (e) => lastLines(e.message));
 stream.on("test:pass", (e) => lastLines(`ok ${e.name}`));
 stream.on("test:fail", (e) => {
   lastLines(`not ok ${e.name}`);
-  if (!outerDriver || e.details?.error?.failureType === "subtestsFailed") return;
+  if (e.details?.error?.failureType === "subtestsFailed") return;
+  // The spec reporter buffers details until the final summary, which a later
+  // watchdog kill can prevent. Emit the reason while the segment is alive.
+  const reason = e.details?.error?.cause?.message ?? e.details?.error?.message;
+  if (reason) process.stdout.write(`test failure: ${JSON.stringify({ name: e.name, reason })}\n`);
+  if (!outerDriver) return;
   // One write per event keeps workers independent of spec summary ordering.
   const worker = Number(process.env.NEXUS_TEST_SHARD) || 1;
   process.stdout.write(`\n[nexus-test-failure-v1] ${JSON.stringify({ worker, name: e.name })}\n`);
 });
-let counts = { tests: 0, failed: 0 };
+let counts;
 stream.on("test:summary", (e) => {
   if (!e.file) counts = e.counts;
   else if (path.resolve(e.file) === current) nextFile = requested.indexOf(current) + 1;
@@ -82,6 +89,12 @@ output.pipe(process.stdout, { end: false });
 output.on("end", () => {
   clearTimeout(timer);
   reportDuration(current);
-  report({ done: true, tests: counts.tests, fail: counts.failed });
-  process.stdout.write("", () => process.exit(counts.failed ? 1 : 0));
+  if (!counts || remaining.size) {
+    process.exitCode = 1;
+    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : [...remaining].join(", ")}\n`);
+    return;
+  }
+  const fail = counts.failed + counts.cancelled;
+  report({ done: true, tests: counts.tests, fail });
+  process.stdout.write("", () => process.exit(fail ? 1 : 0));
 });
