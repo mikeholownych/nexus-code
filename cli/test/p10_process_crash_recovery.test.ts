@@ -286,6 +286,38 @@ test("a process crash during a delegated side effect preserves the parent's unkn
   }
 });
 
+function fixtureProcess(pid: number, signal = process.kill.bind(process)) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 1, "fixture recorded a safe PID");
+  let retired = false;
+  function send(kind: 0 | "SIGKILL") {
+    if (retired) return true;
+    try {
+      signal(pid, kind);
+      if (kind === 0) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+    retired = true;
+    return true;
+  }
+  return { exited: () => send(0), terminate: () => send("SIGKILL") };
+}
+
+test("crash cleanup never signals a retired PID", () => {
+  for (const gone of [true, false]) {
+    const signals: unknown[] = [];
+    const handle = fixtureProcess(12345, (_, kind) => {
+      signals.push(kind);
+      if (gone) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      return true;
+    });
+    assert.equal(handle.exited(), gone);
+    handle.terminate();
+    handle.terminate();
+    assert.deepEqual(signals, gone ? [0] : [0, "SIGKILL"], "retired PID signalled again");
+  }
+});
+
 function publishPid(file: string, value: string, write: (file: string, value: string) => void = fs.writeFileSync) {
   const pending = file + ".tmp";
   try {
@@ -347,7 +379,7 @@ test("a process crash during run_tests preserves its unknown outcome without rep
   const previousCwd = process.cwd();
   const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   let child: ReturnType<typeof spawn> | undefined;
-  let testPid: number | undefined;
+  let testPid: ReturnType<typeof fixtureProcess> | undefined;
   let resumed: AutonomousAgent | undefined;
 
   try {
@@ -386,16 +418,13 @@ test("a process crash during run_tests preserves its unknown outcome without rep
     await waitFor("the run_tests task id", () => fs.existsSync(taskIdFile));
     await waitFor("the first provider request", () => gateway.requests.length >= 1);
     await waitFor("the test side effect and running test pid", () => fs.existsSync(effects) && fs.existsSync(testPidFile));
-    testPid = Number(fs.readFileSync(testPidFile, "utf8").trim());
-    assert.ok(Number.isSafeInteger(testPid) && testPid > 1, "fixture recorded its test process pid");
+    testPid = fixtureProcess(Number(fs.readFileSync(testPidFile, "utf8").trim()));
     assert.equal(fs.readFileSync(effects, "utf8"), "ran\n");
 
     child.kill("SIGKILL");
     const killed = await childExit;
     assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
-    try { process.kill(testPid, "SIGKILL"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
+    testPid.terminate();
 
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = path.join(home, ".config");
@@ -414,11 +443,7 @@ test("a process crash during run_tests preserves its unknown outcome without rep
     assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (Number.isSafeInteger(testPid) && testPid! > 1) {
-      try { process.kill(testPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
+    testPid?.terminate();
     resumed?.shutdown();
     await gateway.close();
     process.chdir(previousCwd);
@@ -585,8 +610,8 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
   const previousHome = process.env.HOME;
   const previousXdg = process.env.XDG_CONFIG_HOME;
   let child: ReturnType<typeof spawn> | undefined;
-  let pluginPid: number | undefined;
-  let pluginDescendantPid: number | undefined;
+  let pluginPid: ReturnType<typeof fixtureProcess> | undefined;
+  let pluginDescendantPid: ReturnType<typeof fixtureProcess> | undefined;
   let resumed: AutonomousAgent | undefined;
 
   try {
@@ -633,31 +658,15 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
       assert.fail(`plugin did not start; child output: ${childOutput}`);
     }
     const pluginPids = JSON.parse(fs.readFileSync(pluginPidFile, "utf8")) as { worker: number; descendant: number };
-    pluginPid = pluginPids.worker;
-    pluginDescendantPid = pluginPids.descendant;
-    assert.ok(Number.isSafeInteger(pluginPid) && pluginPid > 1, "fixture recorded its plugin worker pid");
-    assert.ok(Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid > 1, "fixture recorded the plugin descendant pid");
+    pluginPid = fixtureProcess(pluginPids.worker);
+    pluginDescendantPid = fixtureProcess(pluginPids.descendant);
     assert.equal(fs.readFileSync(effects, "utf8"), "started\n");
 
     child.kill("SIGKILL");
     const killed = await childExit;
     assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
-    await waitFor("the plugin worker to exit after its IPC parent dies", () => {
-      try {
-        process.kill(pluginPid!, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ESRCH";
-      }
-    }, 1_000);
-    await waitFor("the plugin descendant to exit with its process group", () => {
-      try {
-        process.kill(pluginDescendantPid!, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ESRCH";
-      }
-    }, 1_000);
+    await waitFor("the plugin worker to exit after its IPC parent dies", pluginPid.exited, 1_000);
+    await waitFor("the plugin descendant to exit with its process group", pluginDescendantPid.exited, 1_000);
     assert.equal(fs.readFileSync(effects, "utf8"), "started\n", "the plugin did not continue external effects after Nexus died");
 
     process.env.HOME = home;
@@ -677,16 +686,8 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
     assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (Number.isSafeInteger(pluginPid) && pluginPid! > 1) {
-      try { process.kill(pluginPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
-    if (Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid! > 1) {
-      try { process.kill(pluginDescendantPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
+    pluginPid?.terminate();
+    pluginDescendantPid?.terminate();
     resumed?.shutdown();
     await gateway.close();
     process.chdir(previousCwd);
