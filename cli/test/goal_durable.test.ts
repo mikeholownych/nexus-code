@@ -24,30 +24,58 @@ import { captureGoalProgressBaseline, createGoalProgressState } from "../src/cor
 import { projectGoalProgress } from "../src/goal_projection.js";
 import type { HarnessConfig } from "../src/types.js";
 
-function fixture() {
+function fixture(onSetup?: (root: string) => void) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-proof-"));
   const main = path.join(root, "main"), linked = path.join(root, "linked"), home = path.join(root, "home");
-  fs.mkdirSync(main); fs.mkdirSync(home);
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git(main, "init", "-q"); git(main, "config", "user.name", "Fixture"); git(main, "config", "user.email", "fixture@example.invalid");
-  fs.writeFileSync(path.join(main, "file"), "base\n"); git(main, "add", "."); git(main, "commit", "-qm", "base");
-  git(main, "worktree", "add", "-q", "-b", "fixture-goal", linked);
-  const config: HarnessConfig = { workspace: linked, model: "fixture", endpoint: "http://127.0.0.1:1/v1", maxSteps: 4, temperature: 0, shell: "bash" };
-  const id = "goal-12345678-1234-1234-1234-123456789abc";
-  const ledger = createLedger("Fix fixture");
-  const admission = admitVerifiedGoal({ goalId: id, sessionId: "session-fixture", objective: "Fix fixture", workspace: linked,
-    ledger, verify: ["npm test"], bounds: { checkTimeoutMs: 60000 }, maxAllowedTokens: 100000 });
-  if (!admission.ok) throw new Error(JSON.stringify(admission.errors));
-  const record = createGoalRecord(admission.contract, { driverGeneration: 1 });
-  const previousStateDir = process.env.NEXUS_STATE_DIR;
-  process.env.NEXUS_STATE_DIR = root;
+  const isolated = {
+    HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_STATE_HOME: path.join(home, ".local/state"), XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_DATA_HOME: path.join(home, ".local/share"), NEXUS_STATE_DIR: root,
+    NEXUS_HOME: path.join(home, ".nexus"),
+  };
+  const previous = Object.entries(isolated).map(([key]) => [key, process.env[key]] as const);
   const cleanup = () => {
-    if (previousStateDir === undefined) delete process.env.NEXUS_STATE_DIR;
-    else process.env.NEXUS_STATE_DIR = previousStateDir;
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     fs.rmSync(root, { recursive: true, force: true });
   };
-  return { root, main, linked, home, git, config, id, ledger, record, cleanup };
+  try {
+    Object.assign(process.env, isolated);
+    onSetup?.(root);
+    fs.mkdirSync(main); fs.mkdirSync(home);
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    git(main, "init", "-q"); git(main, "config", "user.name", "Fixture"); git(main, "config", "user.email", "fixture@example.invalid");
+    fs.writeFileSync(path.join(main, "file"), "base\n"); git(main, "add", "."); git(main, "commit", "-qm", "base");
+    git(main, "worktree", "add", "-q", "-b", "fixture-goal", linked);
+    const config: HarnessConfig = { workspace: linked, model: "fixture", endpoint: "http://127.0.0.1:1/v1", maxSteps: 4, temperature: 0, shell: "bash" };
+    const id = "goal-12345678-1234-1234-1234-123456789abc";
+    const ledger = createLedger("Fix fixture");
+    const admission = admitVerifiedGoal({ goalId: id, sessionId: "session-fixture", objective: "Fix fixture", workspace: linked,
+      ledger, verify: ["npm test"], bounds: { checkTimeoutMs: 60000 }, maxAllowedTokens: 100000 });
+    if (!admission.ok) throw new Error(JSON.stringify(admission.errors));
+    const record = createGoalRecord(admission.contract, { driverGeneration: 1 });
+    return { root, main, linked, home, git, config, id, ledger, record, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
+
+test("GOAL3 failed setup restores every fixture path", () => {
+  const previous = { ...process.env };
+  let directory = "";
+  assert.throws(() => fixture(root => {
+    directory = root;
+    for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "NEXUS_STATE_DIR", "NEXUS_HOME"]) {
+      assert.ok(process.env[key] === root || process.env[key]?.startsWith(root + path.sep), key);
+    }
+    throw new Error("setup interrupted");
+  }), /setup interrupted/);
+  assert.ok(directory && !fs.existsSync(directory));
+  assert.deepEqual({ ...process.env }, previous);
+});
 
 test("GOAL3 fixture isolates default task and session stores", () => {
   const f = fixture();
