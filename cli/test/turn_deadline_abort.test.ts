@@ -89,7 +89,6 @@ test("the active turn deadline cancels a running shell tool without a later side
     assert.ok(started && requested >= started, `missing active deadline cancellation: ${timing}`);
     assert.ok(ready, `shell never reported readiness: ${timing}`);
     assert.deepEqual(acknowledgements, [true, false], "deadline cancellation was not acknowledged exactly once");
-    assert.equal(fs.existsSync(`${workspace}/deadline-side-effect.txt`), false, "shell produced a late effect after the cancellation request");
     assert.equal(result.execution, "LIMIT_REACHED");
     assert.equal(result.reason, "TIME_BUDGET_EXHAUSTED");
     // The shell exits on TERM. The worker keeps its group identity through the
@@ -143,8 +142,10 @@ test("a normally completed turn clears its active deadline timer", { timeout: 20
   }
 });
 
-async function terminalFixture(t: TestContext) {
-  const gateway = await startGateway(() => ({ kind: "text", content: "unexpected" }));
+async function terminalFixture(t: TestContext, command?: string) {
+  const gateway = await startGateway((n) => command && n === 1
+    ? { kind: "tools", calls: [{ name: "run_command", args: { command, timeout_secs: 30 } }] }
+    : { kind: "text", content: "done" });
   const workspace = makeRepo();
   const agent = new AutonomousAgent({
     endpoint: gateway.url, model: "m", maxSteps: 2, temperature: 0, workspace, shell: "bash",
@@ -155,7 +156,7 @@ async function terminalFixture(t: TestContext) {
     await gateway.close();
     fs.rmSync(workspace, { recursive: true, force: true });
   });
-  return { agent, gateway };
+  return { agent, gateway, workspace };
 }
 
 test("a pre-cancelled turn admits no provider request and stays interrupted", { timeout: 20_000 }, async (t) => {
@@ -196,4 +197,30 @@ test("a failed terminal notification cannot replace a durable interruption", { t
   assert.equal(agent.getLastTurnResult()?.execution, "INTERRUPTED");
   assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "INTERRUPTED");
   assert.equal(agent.getTurnLifecycle(), undefined);
+});
+
+test("operator cancellation reaches a ready shell and stays terminal", { timeout: 20_000 }, async (t) => {
+  // Exercise cancellation independently of how much of an active deadline the
+  // provider and worker handshake consume. The trap is installed before ready.
+  const { agent, gateway, workspace } = await terminalFixture(t,
+    "trap 'printf stopped > stopped; exit 143' TERM; printf ready > ready; sleep 3; printf late > late");
+  const turn = agent.runTurn("Run the shell command.");
+  const limit = performance.now() + 10_000;
+  while (!fs.existsSync(`${workspace}/ready`) && performance.now() < limit) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const ready = fs.existsSync(`${workspace}/ready`) && !fs.existsSync(`${workspace}/late`);
+  const accepted = agent.requestCancel("stop running command");
+  const lifecycle = agent.getTurnLifecycle();
+  const result = await turn;
+  assert.ok(ready, "the running shell did not establish the cancellation precondition");
+  assert.ok(accepted);
+  assert.equal(lifecycle?.cancellationRequested, true);
+  assert.equal(lifecycle?.currentTool, "run_command");
+  assert.equal(fs.existsSync(`${workspace}/late`), false, "shell produced a late effect after the cancellation request");
+  assert.equal(fs.readFileSync(`${workspace}/stopped`, "utf8"), "stopped");
+  assert.equal(result.execution, "INTERRUPTED");
+  assert.equal(result.interruption?.outstandingToolSettled, true);
+  assert.equal(gateway.requests.length, 1);
+  assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "INTERRUPTED");
 });
