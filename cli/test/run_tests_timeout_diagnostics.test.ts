@@ -108,7 +108,11 @@ for (const drop of ["aggregate", "file", "summary"]) test(`a missing ${drop} res
     });
     assert.ifError(result.error);
     assert.match(result.stdout, /failure witness/);
-    assert.equal(result.status, 1, `lost ${drop} result reported success`);
+    if (result.status === 0) {
+      assert.match(String(result.output[3]), /"done":true/);
+      assert.fail(`lost ${drop} result reported success`);
+    }
+    assert.equal(result.status, 1);
     assert.match(result.stderr, /missing test result/);
     assert.doesNotMatch(String(result.output[3]), /"done":true/);
   } finally {
@@ -120,14 +124,18 @@ test("the watchdog bounds a module before test registration", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "driver-discovery-"));
   try {
     const stalled = path.join(root, "discovery.test.mjs");
-    fs.writeFileSync(stalled, "await new Promise(resolve => setTimeout(resolve, 4000));");
+    fs.writeFileSync(stalled, 'await new Promise(resolve => setTimeout(resolve, 4000)); console.log("discovery finished");');
     const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "1" };
     delete env.NODE_TEST_CONTEXT;
     const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", stalled], {
       cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8", timeout: 15_000,
     });
     assert.ifError(result.error);
-    assert.ok(result.stderr.includes("TEST FILE TIMEOUT after 1s: " + stalled), "discovery escaped the watchdog");
+    if (result.status === 0) {
+      assert.match(result.stdout, /discovery finished/);
+      assert.fail("discovery escaped the watchdog");
+    }
+    assert.ok(result.stderr.includes("TEST FILE TIMEOUT after 1s: " + stalled));
     assert.equal(result.status, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
