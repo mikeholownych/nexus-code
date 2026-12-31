@@ -140,6 +140,10 @@ for (const drop of ["aggregate", "file", "summary"]) test(`a missing ${drop} res
     });
     assert.ifError(result.error);
     assert.match(result.stdout, /failure witness/);
+    if (drop === "summary" && result.status === 1) {
+      const records = String(result.output[3]).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      assert.ok(records.some(record => record.duration?.file.endsWith("lost.test.mjs")), "missing summary retained successor deadline");
+    }
     if (result.status === 0) {
       assert.match(String(result.output[3]), /"done":true/);
       assert.fail(`lost ${drop} result reported success`);
@@ -342,7 +346,7 @@ test("an early zero exit cannot lend its deadline to a successor", t => {
     { env, cwd, encoding: "utf8", timeout: 30000 });
   assert.ifError(result.error);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /missing test result/);
+  assert.match(result.stderr, /missing test result/, "truncation diagnostic lost");
   assert.match(result.stdout, /registered before exit/);
   assert.match(result.stdout, /successor ran/);
   const measured = JSON.parse(fs.readFileSync(durations, "utf8"));
@@ -389,4 +393,44 @@ test("a bare script can exit successfully without registering tests", t => {
     { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 30000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, "bare exit mistaken for truncated test");
+});
+
+test("a root cleanup exit cannot discard a test failure", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-cleanup-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "cleanup.mjs");
+  const witness = path.join(dir, "witness");
+  fs.writeFileSync(file, `import { test, after } from "node:test"; import fs from "node:fs";
+    test("bad", () => { fs.writeFileSync(${JSON.stringify(witness)}, "failed"); throw Error("boom"); });
+    after(() => { fs.appendFileSync(${JSON.stringify(witness)}, "-cleanup"); process.exit(0); });`);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", file],
+    { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(fs.readFileSync(witness, "utf8"), "failed-cleanup");
+  assert.equal(result.status, 1, "root cleanup hid failure");
+});
+
+test("the asynchronous loader reports a truncated suite", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-loader-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "exit.mjs");
+  const witness = path.join(dir, "witness");
+  const preload = path.join(dir, "legacy.mjs");
+  fs.writeFileSync(preload, `import modules from "node:module";
+    if (process.env.NODE_TEST_CONTEXT === "child-v8") {
+      modules.registerHooks = undefined;
+      modules.syncBuiltinESMExports();
+    }`);
+  fs.writeFileSync(file, `import test from "node:test"; import fs from "node:fs";
+    test("lost", () => { fs.writeFileSync(${JSON.stringify(witness)}, "entered"); process.exit(0); });`);
+  const env = { ...process.env, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", file],
+    { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(fs.readFileSync(witness, "utf8"), "entered");
+  assert.equal(result.status, 1, "asynchronous loader lost registration");
+  assert.match(result.stdout + result.stderr, /missing test result/);
 });

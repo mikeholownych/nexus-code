@@ -119,6 +119,9 @@ stream.on("test:complete", (e) => {
   if (e.nesting !== 0) return;
   outstanding--;
   if (e.name !== e.file || e.file !== current) return;
+  // A guard-detected zero exit is still an incomplete file. Preserve
+  // the parent diagnostic even when the guard delivered a failed wrapper.
+  if (!summarized && error?.exitCode === 86) missingSummary ??= current;
   if (summarized || crashed) complete(e.file);
   else if (dequeues > 1 && outstanding === 0 && e.details?.passed) {
     // Even process.exit(0) can truncate a registered suite. The outer
