@@ -37,9 +37,9 @@ test("the file watchdog reports which test was active when it timed out", () => 
     fs.writeFileSync(path.join(root, "timed.mjs"), `
       import { mock, run as start } from "node:test";
       import { setTimeout as realTimeout } from "node:timers";
+      mock.timers.enable({ apis: ["setTimeout"] });
       export function run(options) {
         const stream = start(options);
-        mock.timers.enable({ apis: ["setTimeout"] });
         realTimeout(() => process.exit(2), 10000).unref();
         stream.on("test:dequeue", event => {
           if (event.name === "blocked fixture test")
@@ -199,6 +199,29 @@ test("a suite cleanup failure cannot pass with zero failed test cases", () => {
     assert.match(result.stdout, /cleanup witness/);
     if (result.status === 0) assert.fail("suite cleanup failure reported success");
     assert.equal(result.status, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the first bare script and its successor both complete", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "watchdog-bare-"));
+  try {
+    const files = ["first", "last"].map((name) => {
+      const file = path.join(root, name + ".test.mjs");
+      fs.writeFileSync(file, `console.log("${name} bare witness");`);
+      return file;
+    });
+    const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "10" };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", ...files], {
+      cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8", timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    assert.match(result.stdout, /first bare witness/);
+    assert.match(result.stdout, /last bare witness/);
+    if (result.stderr.includes("missing test result: " + files[0])) assert.fail("first bare file lost its wrapper");
+    assert.equal(result.status, 0, result.stderr);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

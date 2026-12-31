@@ -24,7 +24,7 @@ const report = (message) => fs.writeSync(3, `${JSON.stringify(message)}\n`);
 // the job's failure records. Its test processes inherit this marker.
 const outerDriver = !process.env.NEXUS_TEST_DRIVER_ACTIVE;
 process.env.NEXUS_TEST_DRIVER_ACTIVE = "1";
-const stream = run({ files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"] });
+
 let timer;
 let tail = [];
 let activeTest;
@@ -66,9 +66,16 @@ const complete = (file) => {
     begin(next);
   }
 };
-stream.on("test:dequeue", (e) => {
-  dequeues++;
-  if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
+// Node 22 can dequeue the first file before run() returns. Attach the
+// listener in setup so even the first bare script owns its wrapper.
+const stream = run({
+  files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"],
+  setup(reporter) {
+    reporter.on("test:dequeue", (e) => {
+      dequeues++;
+      if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
+    });
+  },
 });
 for (const type of ["test:pass", "test:fail"]) {
   stream.on(type, (e) => {
