@@ -26,7 +26,8 @@ class ProbeIsolation(unittest.TestCase):
                 with self.subTest(target=target):
                     ready = root / (target + ".ready")
                     leaked = root / (target + ".leaked")
-                    child = ("import time,pathlib; pathlib.Path(" + repr(str(ready)) + ").touch(); "
+                    child = ("import time,pathlib; open('/dev/null','wb').close(); "
+                             "assert open('/dev/urandom','rb').read(1); pathlib.Path(" + repr(str(ready)) + ").touch(); "
                              "time.sleep(2); pathlib.Path(" + repr(str(leaked)) + ").touch()")
                     parent = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
                               + repr(child) + "],start_new_session=True); time.sleep(5)")
