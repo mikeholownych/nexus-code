@@ -45,7 +45,7 @@ test("dispatch validates workflow pins even when the selected ref predates the t
     git("commit", "-qm", "older ref", "--allow-empty");
     const files = ["cli/test/macos_ci.test.ts", "cli/test/release_workflow_parity.test.ts"];
     for (const file of [...files, "scripts/ci/macos_policy.test.mjs", "scripts/check_npm_publish_guard.mjs",
-      ".github/workflows/ci.yml", "scripts/mutation/ci_verdict.mjs", "cli/package.json"]) {
+      ".github/workflows/ci.yml", "scripts/mutation/ci_verdict.mjs", "cli/package.json", "package.json", "docs/releases/v9.9.9.md"]) {
       const target = path.join(repo, file);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, file.endsWith(".json") ? "{}" : "console.log(" + JSON.stringify("executed " + file) + ");");
@@ -59,6 +59,11 @@ test("dispatch validates workflow pins even when the selected ref predates the t
     assert.ok(step);
     const output = execFileSync("bash", ["-eo", "pipefail", "-c", step], options);
     for (const file of files) assert.ok(output.includes("executed " + file), file);
+    const policy = fs.readdirSync(repo).find(name => fs.existsSync(path.join(repo, name, "cli/package.json")));
+    assert.ok(policy);
+    for (const file of ["package.json", "docs/releases/v9.9.9.md"]) {
+      assert.ok(fs.existsSync(path.join(repo, policy, file)), "missing promotion input " + file);
+    }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
