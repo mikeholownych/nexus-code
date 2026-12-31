@@ -3,23 +3,23 @@
     "id": "CI-M01",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "return preflightResult === \"success\";",
-    "after": "return true;",
+    "before": "if (preflight !== \"success\") {",
+    "after": "if (false) {",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M01 linux preflight must succeed before a Mac is admitted",
+    "name": "CI-M01 failed preflight blocks aggregate qualification",
     "marker": "CI-M01",
-    "description": "Bypass Linux preflight"
+    "description": "failed preflight blocks aggregate qualification"
   },
   {
     "id": "CI-M02",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "if (workflowCancelled) return false;\n  return admitMacos(preflightResult);",
-    "after": "if (workflowCancelled) return false;\n  return true;",
+    "before": "if (input.preflightResult !== \"success\") return false;",
+    "after": "",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M02 a failed preflight cannot request a Mac runner",
+    "name": "CI-M02 failed preflight blocks a retry",
     "marker": "CI-M02",
-    "description": "Queue a Mac after failed preflight"
+    "description": "failed preflight blocks a retry"
   },
   {
     "id": "CI-M03",
@@ -80,23 +80,23 @@
     "id": "CI-M08",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "if (claims.has(key)) return { ok: false, reason: \"duplicate retry\" };",
-    "after": "if (false && claims.has(key)) return { ok: false, reason: \"duplicate retry\" };",
+    "before": "if (matching.length !== 1) return false;",
+    "after": "if (matching.length === 0) return false;",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M08 a second retry claim for the same run and attempt is rejected",
+    "name": "CI-M08 duplicate matching jobs block retry",
     "marker": "CI-M08",
-    "description": "Permit duplicate retry orchestration"
+    "description": "duplicate matching jobs block retry"
   },
   {
     "id": "CI-M09",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "if (workflowName !== EXPECTED_WORKFLOW) return false;",
-    "after": "if (false && workflowName !== EXPECTED_WORKFLOW) return false;",
+    "before": "job.run_id !== input.runId ||",
+    "after": "",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M09 evidence from an unexpected workflow identity is rejected",
+    "name": "CI-M09 a job from another workflow run cannot authorize retry",
     "marker": "CI-M09",
-    "description": "Accept an unexpected workflow identity"
+    "description": "a job from another workflow run cannot authorize retry"
   },
   {
     "id": "CI-M10",
@@ -124,12 +124,12 @@
     "id": "CI-M12",
     "critical": true,
     "file": "scripts/ci/macos_policy.mjs",
-    "before": "if (!/^[0-9a-f]{40}$/.test(headSha) || headSha !== candidateSha) return false;",
-    "after": "if (!/^[0-9a-f]{40}$/.test(headSha)) return false;",
+    "before": "job.head_sha !== input.head ||",
+    "after": "",
     "test": "scripts/ci/macos_policy.test.mjs",
-    "name": "CI-M12 evidence from an obsolete merge candidate is rejected",
+    "name": "CI-M12 a job from another head cannot authorize retry",
     "marker": "CI-M12",
-    "description": "Accept evidence from an obsolete merge candidate"
+    "description": "a job from another head cannot authorize retry"
   },
   {
     "id": "CI-M13",

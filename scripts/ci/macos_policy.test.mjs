@@ -30,14 +30,14 @@ function abandonedEvidence(overrides = {}) {
   };
 }
 
-test("CI-M01 linux preflight must succeed before a Mac is admitted", () => {
+test("model: linux preflight must succeed before a Mac is admitted", () => {
   assert.equal(policy.admitMacos("success"), true);
   assert.equal(policy.admitMacos("failure"), false, "CI-M01");
   assert.equal(policy.admitMacos("skipped"), false, "CI-M01");
   assert.equal(policy.admitMacos(""), false, "CI-M01");
 });
 
-test("CI-M02 a failed preflight cannot request a Mac runner", () => {
+test("model: a failed preflight cannot request a Mac runner", () => {
   assert.equal(policy.requestMacos({ preflightResult: "success", workflowCancelled: false }), true);
   assert.equal(policy.requestMacos({ preflightResult: "failure", workflowCancelled: false }), false, "CI-M02");
   assert.equal(policy.requestMacos({ preflightResult: "success", workflowCancelled: true }), false, "CI-M02");
@@ -151,13 +151,13 @@ test("CI-M07 a retry may follow only the matching previous macOS job", () => {
   }), true);
 });
 
-test("CI-M08 a second retry claim for the same run and attempt is rejected", () => {
+test("model: a second retry claim for the same run and attempt is rejected", () => {
   const claims = new Set();
   assert.equal(policy.claimRetry(claims, { runId: 11, jobName: "macos-arm64-retry-1", attempt: 1 }).ok, true);
   assert.equal(policy.claimRetry(claims, { runId: 11, jobName: "macos-arm64-retry-1", attempt: 1 }).ok, false, "CI-M08");
 });
 
-test("CI-M09 evidence from an unexpected workflow identity is rejected", () => {
+test("model: evidence from an unexpected workflow identity is rejected", () => {
   assert.equal(policy.acceptEvidence({
     workflowName: "CI",
     headSha: SHA,
@@ -208,7 +208,7 @@ test("CI-M11 exhausted acquisition attempts are not success", () => {
   ]), policy.STATES.BLOCKED_UPSTREAM_CAPACITY);
 });
 
-test("CI-M12 evidence from an obsolete merge candidate is rejected", () => {
+test("model: evidence from an obsolete merge candidate is rejected", () => {
   assert.equal(policy.acceptEvidence({
     workflowName: "CI",
     headSha: OTHER,
@@ -362,11 +362,7 @@ test("CI-M14 missing acquisition classification cannot authorize retry", () => {
 });
 
 test("CI-M15 only the exact unassigned attempt with a hosted annotation may retry", () => {
-  const input = { runId: 102, runAttempt: 3, head: SHA, previousJob: "macos-arm64", attempt: 1,
-    previousResult: "abandoned", preflightResult: "success", started: "" };
-  const job = { id: 12, name: input.previousJob, run_id: 102, run_attempt: 3, head_sha: SHA,
-    labels: ["macos-latest"], status: "completed", conclusion: "cancelled", runner_id: 0, runner_name: "", steps: [] };
-  const annotations = [{ annotation_level: "failure", message: policy.ACQUISITION_ANNOTATION }];
+  const { job, input, annotations } = retryFixture();
   const decide = (jobs, messages = annotations) => policy.retryFromJobs(input, jobs, id => {
     assert.equal(id, 12);
     return messages;
@@ -397,4 +393,44 @@ test("CI verdict requires one named test and the exact assertion", async () => {
   }
   assert.equal(classify(record(0), record(1, fail), baseline, { name, marker }), "BLOCKED");
   assert.equal(classify(baseline, record(1, fail), record(0), { name, marker }), "ERROR");
+});
+
+test("CI-M01 failed preflight blocks aggregate qualification", () => {
+  const passing = { preflight: "success", gates: "success", shards: "success", coverage: "success",
+    mutation: "success", first: "success", retry1: "skipped", retry2: "skipped" };
+  assert.equal(policy.aggregateQualification(passing).ok, true);
+  for (const preflight of ["failure", "skipped", ""]) {
+    assert.equal(policy.aggregateQualification({ ...passing, preflight }).ok, false, "CI-M01");
+  }
+});
+
+function retryFixture() {
+  const input = { runId: 102, runAttempt: 3, head: SHA, previousJob: "macos-arm64", attempt: 1,
+    previousResult: "abandoned", preflightResult: "success", started: "" };
+  const job = { id: 12, name: input.previousJob, run_id: 102, run_attempt: 3, head_sha: SHA,
+    labels: ["macos-latest"], status: "completed", conclusion: "cancelled", runner_id: 0, runner_name: "", steps: [] };
+  const annotations = [{ annotation_level: "failure", message: policy.ACQUISITION_ANNOTATION }];
+  const decide = (jobs, overrides = {}) => policy.retryFromJobs({ ...input, ...overrides }, jobs, () => annotations);
+  assert.equal(decide([job]), true);
+  return { job, decide, input, annotations };
+}
+
+test("CI-M02 failed preflight blocks a retry", () => {
+  const { job, decide } = retryFixture();
+  assert.equal(decide([job], { preflightResult: "failure" }), false, "CI-M02");
+});
+
+test("CI-M08 duplicate matching jobs block retry", () => {
+  const { job, decide } = retryFixture();
+  assert.equal(decide([job, { ...job, id: 13 }]), false, "CI-M08");
+});
+
+test("CI-M09 a job from another workflow run cannot authorize retry", () => {
+  const { job, decide } = retryFixture();
+  assert.equal(decide([{ ...job, run_id: 101 }]), false, "CI-M09");
+});
+
+test("CI-M12 a job from another head cannot authorize retry", () => {
+  const { job, decide } = retryFixture();
+  assert.equal(decide([{ ...job, head_sha: OTHER }]), false, "CI-M12");
 });

@@ -5,7 +5,7 @@ import { classify } from "./ci_verdict.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -34,7 +34,8 @@ function validateRegistry() {
   for (const row of rows) {
     if (!row.critical || ids.has(row.id) || !required.includes(row.id)) throw new Error("Invalid CI mutation identity");
     ids.add(row.id);
-    if (!row.file || !row.before || typeof row.after !== "string" || row.marker !== row.id || !row.name) {
+    if (row.file !== "scripts/ci/macos_policy.mjs" || row.test !== "scripts/ci/macos_policy.test.mjs" ||
+        !row.before || typeof row.after !== "string" || row.marker !== row.id || !row.name) {
       throw new Error("Invalid CI mutation");
     }
   }
@@ -62,6 +63,31 @@ function runNamedTest(policyPath, testName) {
   }
 }
 
+// Bind the report to the checked-out commit, including the code that
+// produces and classifies test events. Reject drift before and after the run.
+const git = (...args) => execFileSync("git", args, { cwd: root });
+const head = () => git("rev-parse", "HEAD").toString().trim();
+const commit = head();
+const inputs = {};
+for (const file of [
+  "scripts/ci/macos_policy.mjs", "scripts/ci/macos_policy.test.mjs",
+  "scripts/mutation/ci_run.mjs", "scripts/mutation/ci_verdict.mjs",
+  "scripts/mutation/reporter.mjs", "scripts/mutation/ci_registry.json",
+  "scripts/mutation/ci_registry.sha256",
+]) {
+  inputs[file] = sha(git("show", commit + ":" + file));
+}
+function verifyInputs() {
+  if (head() !== commit) throw new Error("CI mutation checkout changed");
+  for (const [file, digest] of Object.entries(inputs)) {
+    const entry = path.join(root, file);
+    if (!fs.lstatSync(entry).isFile() || sha(fs.readFileSync(entry)) !== digest) {
+      throw new Error("Uncommitted CI mutation input: " + file);
+    }
+  }
+}
+
+verifyInputs();
 const { rows, digest } = validateRegistry();
 const source = path.join(root, "scripts/ci/macos_policy.mjs");
 const original = fs.readFileSync(source, "utf8");
@@ -85,6 +111,7 @@ for (const row of rows) {
 }
 
 const passed = results.every((row) => row.classification === "KILLED");
-const report = { digest, passed, results };
+verifyInputs();
+const report = { commit, node: process.version, inputs, digest, passed, results };
 process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 process.exit(passed ? 0 : 1);
