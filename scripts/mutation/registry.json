@@ -1342,5 +1342,31 @@
     "name": "NXE-C70",
     "marker": "NXE-C70",
     "description": "Inspect a late snapshot after closing its session"
+  },
+  {
+    "id": "C71",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "if (!rootDynamic.has(ref)) throw new Error(\"Unsupported dynamic reference target\");",
+    "after": "void ref;",
+    "test": "cli/test/ec1_schema_dialect.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C71",
+    "marker": "NXE-C71",
+    "description": "Allow an unsupported dynamic target"
+  },
+  {
+    "id": "C72",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "const registered = typeof root.$id === \"string\" ? { ...root, $id: base } : root;",
+    "after": "const registered = root;",
+    "test": "cli/test/ec1_schema_dialect.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C72",
+    "marker": "NXE-C72",
+    "description": "Resolve a relative root identity inconsistently"
   }
 ]
