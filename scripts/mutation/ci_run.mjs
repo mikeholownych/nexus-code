@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
-const required = Array.from({ length: 19 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
+const required = Array.from({ length: 20 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 
 function applyMutation(text, before, after) {

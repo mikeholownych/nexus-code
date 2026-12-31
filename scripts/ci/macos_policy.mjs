@@ -222,7 +222,7 @@ export function retryFromJobs(input, jobs, annotationsFor) {
   if (!Number.isSafeInteger(job.id) || job.id <= 0 || job.run_id !== input.runId ||
       job.run_attempt !== input.runAttempt || job.head_sha !== input.head ||
       job.status !== "completed" || job.conclusion !== "cancelled" ||
-      job.runner_id !== 0 || job.runner_name !== "" ||
+      ![0, null].includes(job.runner_id) || !["", null].includes(job.runner_name) ||
       !Array.isArray(job.steps) || job.steps.length !== 0) return false;
   const messages = annotationsFor(job.id)
     .filter(row => row.annotation_level === "failure" && row.message === ACQUISITION_ANNOTATION)
