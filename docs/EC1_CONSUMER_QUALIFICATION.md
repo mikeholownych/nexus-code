@@ -21,7 +21,9 @@ locally. A jointly accepted contract digest is unavailable.
 
 ## Invariant and mutation traceability
 
-Each C identifier names an exact test in
+C63–C65 run in `cli/test/ec1_v2_inventory.test.ts`. C68 checks extra files in
+`cli/test/ec1_contract_proposal.test.ts`. C69 checks late diagnostics in
+`cli/test/ec1_async_scenario.test.ts`. Other C identifiers name tests in
 `cli/test/ec1_mutation_invariants.test.ts` or
 `cli/test/ec1_boundary_mutation_invariants.test.ts`. The mutation registry
 binds the identifier to the production test target, source edit and assertion
@@ -139,7 +141,13 @@ All tests use a throwaway HOME and XDG directories. Run focused tests with
 Node 22 and 24. The mutation runner requires Linux bubblewrap and a clean
 committed source snapshot. It must not be run with isolation disabled.
 
-```sh
+```bash
+(
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
+export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
 cd cli
 node scripts/run_tests.mjs test/ec1_*.test.ts test/remote_execution_{store,authority,client,runner,binding,discovery}.test.ts test/remote_candidate_plan.test.ts
 cd ..
@@ -147,6 +155,7 @@ npm --prefix cli run build
 npm audit --prefix cli --audit-level=low
 node --test scripts/mutation/{harness,dependencies,workflow,retrospective}.test.mjs
 node scripts/mutation/run.mjs
+)
 ```
 
 CI runs the independent Python vector check with the hash-pinned requirement

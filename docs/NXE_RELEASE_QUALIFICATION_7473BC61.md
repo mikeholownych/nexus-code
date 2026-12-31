@@ -43,6 +43,13 @@ Each command used a throwaway HOME and XDG directories. No live inference or
 worker was contacted.
 
 ```sh
+(
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
+export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
+export CARGO_TARGET_DIR="$scratch/target"
 npm --prefix cli run build
 make lint
 make security-scan
@@ -51,9 +58,8 @@ make sbom
 node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
 node scripts/mutation/run.mjs
 cd cli
-( TEST_HOME=$(mktemp -d); trap 'rm -rf "$TEST_HOME"' EXIT
-  export HOME="$TEST_HOME" XDG_CONFIG_HOME="$TEST_HOME/config" XDG_CACHE_HOME="$TEST_HOME/cache"
-  node --import tsx --test --test-name-pattern='V132-02: mid-stream SIGKILL' test/v132_02_acceptance_closure.test.ts )
+node --import tsx --test --test-name-pattern='V132-02: mid-stream SIGKILL' test/v132_02_acceptance_closure.test.ts
+)
 ```
 
 All commands above exited 0. The audit reported zero vulnerabilities and the
@@ -69,14 +75,22 @@ with no failures, cancellations or skips. The command used
 listed below. The reproduction command uses the isolated serial test runner.
 Test-runner event counts can differ by Node version.
 
-```sh
+```bash
 (cd cli && node scripts/run_tests.mjs \
   test/remote_execution_{client,store,authority,binding,discovery,runner}.test.ts \
   test/remote_candidate_plan.test.ts test/nxe_mutation_{invariants,retrospective}.test.ts \
-  test/{authority,approval_policy,candidate_git_paths,delegation_preflight,quality_gate,quality_reviewer_runtime,goal_durable,operation_reconcile_effect,operation_semantic_conflict,git_mutation_guard,ec1_consumer_conformance}.test.ts)
+  test/{authority,approval_policy,candidate_git_paths,delegation_preflight,quality_gate,quality_reviewer_runtime,goal_durable,operation_reconcile_effect,operation_semantic_conflict,git_mutation_guard}.test.ts)
 ```
 
-The conformance test file changed during the broader run. Its final version
-was separately tested on both Node versions. The consumer slice's exact-head
+The historical totals include a changing consumer fixture that is absent from
+the release head. The release-only command above excludes that fixture. To
+run it separately in a checkout of consumer revision
+`99cf4a2518ef9df223c704a93db0edebbd7ea0bb` with locked dependencies, use
+
+```sh
+(cd cli && node scripts/run_tests.mjs test/ec1_consumer_conformance.test.ts)
+```
+
+The conformance fixture was separately tested on both Node versions. The consumer slice's exact-head
 CI remains a separate requirement. Installed qualification, live interoperability
 and production readiness are not established.
