@@ -15,6 +15,9 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("watchdog-zero", "../scripts/run_tests_driver.mjs", "outstanding === 0", "outstanding < 0",
+     "run_tests_timeout_diagnostics.test.ts", "an early zero exit cannot lend its deadline to a successor",
+     "successor lost its own deadline"),
     ("watchdog-crash", "../scripts/run_tests_driver.mjs", "summarized || crashed", "summarized",
      "run_tests_timeout_diagnostics.test.ts", "a registered file crash releases its watchdog slot",
      "dead file still owns watchdog"),

@@ -324,3 +324,27 @@ test("a registered file crash releases its watchdog slot", t => {
   assert.equal(fs.readFileSync(visits, "utf8"), "B");
   assert.doesNotMatch(result.stderr, /missing test result|TEST FILE TIMEOUT/, "dead file still owns watchdog");
 });
+
+test("an early zero exit cannot lend its deadline to a successor", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-zero-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  const durations = path.join(dir, "durations.json");
+  fs.writeFileSync(a, `import test from "node:test";
+    test("registered before exit", () => {});
+    setTimeout(() => process.exit(0), 300);`);
+  fs.writeFileSync(b, 'console.log("successor ran");');
+  const env = { ...process.env, NEXUS_TEST_DURATIONS_OUT: durations };
+  delete env.NODE_TEST_CONTEXT;
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, b],
+    { env, cwd, encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing test result/);
+  assert.match(result.stdout, /registered before exit/);
+  assert.match(result.stdout, /successor ran/);
+  const measured = JSON.parse(fs.readFileSync(durations, "utf8"));
+  assert.ok(Object.hasOwn(measured, path.relative(cwd, fs.realpathSync(b))), "successor lost its own deadline");
+});
