@@ -684,7 +684,7 @@
     "id": "C21",
     "critical": true,
     "file": "cli/test/helpers/ec1_observed_scenario.ts",
-    "before": "const ensureActive = () => { if (controller.signal.aborted) throw new Timeout(); };",
+    "before": "const ensureActive = () => { if (controller.signal.aborted) throw expired; };",
     "after": "const ensureActive = () => {};",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
     "cwd": "cli",
@@ -1268,7 +1268,7 @@
   {
     "id": "C66",
     "critical": true,
-    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "file": "cli/test/helpers/ec1_observed_scenario.ts",
     "before": "types.isNativeError(error)",
     "after": "true",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
@@ -1290,5 +1290,31 @@
     "name": "NXE-C67",
     "marker": "NXE-C67",
     "description": "Accept another invalid field masked by the protocol version mismatch"
+  },
+  {
+    "id": "C68",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_contract_proposal.ts",
+    "before": "files.size !== manifest.files.length",
+    "after": "false",
+    "test": "cli/test/ec1_contract_proposal.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C68",
+    "marker": "NXE-C68",
+    "description": "Accept extra unlisted files in an otherwise valid inventory"
+  },
+  {
+    "id": "C69",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_observed_scenario.ts",
+    "before": "if (error !== expired) reportLateFailure(stage(), error);",
+    "after": "void error;",
+    "test": "cli/test/ec1_async_scenario.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C69",
+    "marker": "NXE-C69",
+    "description": "Drop adapter failures after timeout"
   }
 ]
