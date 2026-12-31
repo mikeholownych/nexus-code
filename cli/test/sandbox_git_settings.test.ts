@@ -807,7 +807,7 @@ test("sandbox lifecycle diagnostics are bounded and exclude arbitrary text", () 
 });
 
 test("sandbox process roles expose only known executable categories", () => {
-  assert.equal(sandboxProcessRole("/usr/bin/sandbox-exec"), 1);
+  assert.equal(sandboxProcessRole("/fixture/bin/sandbox-exec"), 1);
   assert.equal(sandboxProcessRole("/fixture/bin/sh"), 2);
   assert.equal(sandboxProcessRole("/fixture/bin/harness-core"), 3);
   assert.equal(sandboxProcessRole("/fixture/bin/sleep"), 4);
