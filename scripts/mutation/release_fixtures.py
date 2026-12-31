@@ -13,6 +13,9 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("promotion-notes", "../../docs/releases", None, None,
+     "release_workflow_parity.test.ts", "release notes survive version-only promotion",
+     "missing release notes for version-only promotion"),
     ("inventory-denied", "../../eval/isolate.mjs",
      'throw new Error("trusted compiler inventory could not complete");',
      'if (inventoryFailureReason === "find_stderr") return { paths: [], problem: null }; throw new Error("trusted compiler inventory could not complete");',
@@ -128,17 +131,25 @@ def run(root, file, name):
 def exercise(root, row):
     key, target, anchor, replacement, suite, name, marker = row
     file = root / "cli/test" / target
+    if key == "promotion-notes":
+        version = json.loads((root / "package.json").read_text())["version"]
+        if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:-rc[.][0-9]+)?", version):
+            raise ValueError("invalid release version")
+        file = file / ("v" + version.split("-")[0] + ".md")
     original = file.read_bytes()
-    mutated = change(original.decode(), anchor, replacement).encode()
+    mutated = None if key == "promotion-notes" else change(original.decode(), anchor, replacement).encode()
     def check():
         return run(root, suite or target, name)
     baseline = check()
     if baseline != (0, [dict(type="pass", name=name, skip=False)]):
         return dict(id=key, classification="BLOCKED", baseline=baseline)
     try:
-        file.write_bytes(mutated)
+        if mutated is None:
+            file.unlink()
+        else:
+            file.write_bytes(mutated)
         result = check()
-        if file.read_bytes() != mutated:
+        if (file.read_bytes() if file.exists() else None) != mutated:
             raise RuntimeError("mutation drift")
     finally:
         file.write_bytes(original)
@@ -146,7 +157,7 @@ def exercise(root, row):
     if file.read_bytes() != original:
         raise RuntimeError("failed restoration")
     return dict(id=key, classification=classify(baseline, result, restored, name, marker),
-                source=hashlib.sha256(original).hexdigest(), mutant=hashlib.sha256(mutated).hexdigest(),
+                source=hashlib.sha256(original).hexdigest(), mutant="absent" if mutated is None else hashlib.sha256(mutated).hexdigest(),
                 baseline=baseline, result=result, restored=restored)
 
 
@@ -158,7 +169,7 @@ def main(commit):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         subprocess.run(["tar", "-xf", "-", "-C", tmp], check=True,
-                       input=git("archive", commit, "cli", "scripts/mutation/reporter.mjs", "package.json",
+                       input=git("archive", commit, "cli", "docs/releases", "scripts/check_npm_publish_guard.mjs", "scripts/mutation/reporter.mjs", "package.json",
                                  "scripts/mutation/inventory.test.mjs", "eval/isolate.mjs",
                                  "eval/resources.mjs", "eval/toolchain-versions.json", "eval/scan-compiler-exposure.mjs"))
         shutil.copytree("cli/node_modules", root / "cli/node_modules", symlinks=True)
