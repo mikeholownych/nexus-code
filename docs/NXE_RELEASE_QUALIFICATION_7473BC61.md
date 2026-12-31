@@ -47,6 +47,11 @@ worker was contacted.
 set -eu
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+toolchain=$(rustup show active-toolchain)
+export RUSTUP_TOOLCHAIN=${toolchain%% *}
+test -n "$RUSTUP_TOOLCHAIN"
 export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
 export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
 export CARGO_TARGET_DIR="$scratch/target"
