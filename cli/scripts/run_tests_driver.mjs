@@ -108,7 +108,11 @@ stream.on("test:summary", (e) => {
 // The child can still be in its exit handlers after its summary. Only
 // the subsequent wrapper completion releases the serial file slot.
 stream.on("test:complete", (e) => {
-  if (summarized && e.nesting === 0 && e.name === e.file) complete(e.file);
+  // A crashed worker may have emitted tests but no summary. Only its
+  // process wrapper has exit metadata. Bare files advance on pass/fail.
+  const error = e.details?.error;
+  const crashed = dequeues > 1 && (Number.isInteger(error?.exitCode) || !!error?.signal);
+  if ((summarized || crashed) && e.nesting === 0 && e.name === e.file) complete(e.file);
 });
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });
