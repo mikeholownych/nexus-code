@@ -8,6 +8,7 @@ import { ExecutionSpine } from "../src/core/spine.js";
 import { HookRegistry } from "../src/core/hooks.js";
 import { createContextAdmission, createEvidenceEmission, forIntegrator, IntegratorClient } from "../src/core/context_admission.js";
 import { EVENT_QUEUE_LIMIT } from "../src/core/integrator_transport.js";
+import { completeJsonLines } from "./helpers/expected_errors.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "events-"));
 const previous = process.env.HOME;
@@ -21,6 +22,19 @@ after(() => {
   if (previous === undefined) delete process.env.HOME;
   else process.env.HOME = previous;
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+function parsePeerRows(text: string) {
+  return completeJsonLines(text, line => line.startsWith("{"));
+}
+
+test("peer log readers wait for complete newline-terminated records", () => {
+  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":'), [{ type: "hello" }]);
+  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}'), [{ type: "hello" }], "Peer log consumed a valid but unterminated record");
+  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}\n'),
+    [{ type: "hello" }, { type: "event" }]);
+  assert.throws(() => parsePeerRows('{"type":}\n'), SyntaxError);
+  assert.deepEqual(parsePeerRows('diagnostic\n{"type":"event"}\n'), [{ type: "event" }]);
 });
 
 function setup(t: import("node:test").TestContext, mode: string, options: { events?: boolean; required?: boolean; deadline?: number } = {}) {
@@ -39,9 +53,7 @@ function setup(t: import("node:test").TestContext, mode: string, options: { even
   const run = (extra: Record<string, unknown> = {}, args: Record<string, unknown> = { path: "a" }, invocationId = "one") =>
     spine.execute({ invocationId, toolName: "read_file", args }, { workspaceRoot: workspace, ...extra });
   // The peer may be mid-write: a line that is not complete JSON yet is simply not there yet.
-  const rows = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").flatMap(line => {
-    return line.startsWith("{") ? [JSON.parse(line)] : [];
-  }) : []);
+  const rows = () => (fs.existsSync(log) ? parsePeerRows(fs.readFileSync(log, "utf8")) : []);
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(r => setTimeout(r, 50)); };
   return { run, rows, until, integrator, spine, notices };
 }
