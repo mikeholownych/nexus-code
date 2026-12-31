@@ -118,7 +118,14 @@ def main(pin, filename):
         changed = change(good.decode(), "if (missingNpm.length > 0)", "if (false)").encode()
         def probe(data):
             path.write_bytes(data)
-            result = execute(["node", str(checker), str(path)])
+            with tempfile.TemporaryDirectory() as home:
+                env = dict(PATH=os.environ["PATH"], HOME=home, TMPDIR=home, XDG_CONFIG_HOME=home + "/config",
+                           XDG_CACHE_HOME=home + "/cache", XDG_DATA_HOME=home + "/data", XDG_STATE_HOME=home + "/state",
+                           CARGO_NET_OFFLINE="true", npm_config_offline="true")
+                for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
+                    if key in os.environ:
+                        env[key] = os.environ[key]
+                result = execute(["node", str(checker), str(path)], cwd=root, env=env)
             require(path.read_bytes() == data, "notice drift")
             return result
         def validate():
