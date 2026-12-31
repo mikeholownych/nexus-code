@@ -97,16 +97,34 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         writeln!(input, "{}", cancel(3)).unwrap();
         lines.extend(output.lines().take(3));
     }
-    drop(input);
-    wait_for("the worker to exit", || {
-        cleanup.worker.try_wait().unwrap().is_some()
-    });
-    assert!(cleanup.worker.wait().unwrap().success());
     let pid: libc::pid_t = fs::read_to_string(dir.join("ready"))
         .unwrap()
         .parse()
         .unwrap();
     assert!(pid > 1);
+    // The TERM handler leaves a child running longer than this deadline.
+    // Killing only its shell would otherwise satisfy the PID assertion.
+    let group_gone = || {
+        await_reap(Duration::from_secs(1), || {
+            if unsafe { libc::killpg(pid, 0) } == 0 {
+                return false;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            true
+        })
+    };
+    // EOF also sweeps registered services. Observe cancellation before that
+    // second cleanup path can hide a surviving descendant, but assert after
+    // worker shutdown so a failing test still releases its service.
+    let gone_before_eof = (!disconnect).then(group_gone);
+    drop(input);
+    wait_for("the worker to exit", || {
+        cleanup.worker.try_wait().unwrap().is_some()
+    });
+    assert!(cleanup.worker.wait().unwrap().success());
     // Signal zero only checks existence. Never signal a PID read from disk.
     // On EOF the worker can exit after SIGKILL but before the kernel's
     // reaper collects the dead shell. A live fixture runs for twelve seconds.
@@ -126,18 +144,7 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         true
     });
     assert!(reaped, "startup service PID still present after shutdown");
-    // The TERM handler leaves a child running longer than this deadline.
-    // Killing only its shell would otherwise satisfy the PID assertion.
-    let group_gone = await_reap(Duration::from_secs(1), || {
-        if unsafe { libc::killpg(pid, 0) } == 0 {
-            return false;
-        }
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-        true
-    });
+    let group_gone = gone_before_eof.unwrap_or_else(group_gone);
     assert!(
         group_gone,
         "startup service group still present after shutdown"
