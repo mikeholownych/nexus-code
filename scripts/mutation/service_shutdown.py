@@ -1,4 +1,4 @@
-"""Offline duplicate-cancel control. Use --reap for EOF visibility or --group for descendant cleanup. Run from a trusted checkout with a full HEAD SHA."""
+"""Offline duplicate-cancel control. Use --admission for startup refusal, --reap for EOF visibility or --group for descendant cleanup. Run from a trusted checkout with a full HEAD SHA."""
 import hashlib
 import json
 import os
@@ -21,11 +21,13 @@ REAP_TEST = "startup_reap_requires_pid_disappearance"
 REAP_MARKER = "still-visible service was sampled only once"
 
 
+ADMISSION_TEST = "startup_retries_only_rejected_cancel"
+ADMISSION_MARKER = "startup cancellation was not retried exactly once"
 GROUP_MARKER = "startup service group still present after shutdown"
 
 
-def probe(root, reap=False, group=False):
-    test = REAP_TEST if reap else TEST
+def probe(root, reap=False, group=False, admission=False):
+    test = ADMISSION_TEST if admission else REAP_TEST if reap else TEST
     with tempfile.TemporaryDirectory() as home:
         # Select the installed toolchain before changing HOME. Expose only
         # the compiler, offline registry and private target to the test.
@@ -53,12 +55,13 @@ def probe(root, reap=False, group=False):
         if (result.returncode == 0 and lines.count(f"test {test} ... ok") == 1
                 and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines)):
             return "PASS"
-        if (reap or group) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
-                and lines.count(GROUP_MARKER if group else REAP_MARKER) == 1
+        failure = ADMISSION_MARKER if admission else GROUP_MARKER if group else REAP_MARKER
+        if (reap or group or admission) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
+                and lines.count(failure) == 1
                 and sum("panicked at " in line for line in lines) == 1
                 and any(line.startswith("test result: FAILED. 0 passed; 1 failed; 0 ignored;") for line in lines)):
-            return GROUP_MARKER if group else REAP_MARKER
-        if not (group or reap) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
+            return failure
+        if not (group or reap or admission) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
                 and lines.count("startup service reaped before reply checks") == 1
                 and lines.count("assertion `left == right` failed: " + MARKER) == 1
                 and lines.count("  left: Bool(false)") == 1 and lines.count(" right: true") == 1
@@ -69,7 +72,7 @@ def probe(root, reap=False, group=False):
 
 
 def qualify(pin, mode=None):
-    if mode not in (None, "--reap", "--group"):
+    if mode not in (None, "--reap", "--group", "--admission"):
         raise ValueError("unknown control")
     reap = mode == "--reap"
     anchor = b"if start.elapsed() >= limit {" if reap else ANCHOR
@@ -80,6 +83,11 @@ def qualify(pin, mode=None):
         anchor = b"if alive(pgid) {\n                unsafe { libc::killpg(pgid, libc::SIGKILL) };"
         defect = anchor.replace(b"killpg(", b"kill(")
         marker = GROUP_MARKER
+    admission = mode == "--admission"
+    if admission:
+        anchor = b'                        writeln!(input, "{cancel}").unwrap();'
+        defect = b'                        // Lost the refused cancellation.'
+        marker = ADMISSION_MARKER
     script = Path(__file__).read_bytes()
     if (git("rev-parse", "HEAD").decode().strip() != pin
             or git("show", pin + ":scripts/mutation/service_shutdown.py") != script):
@@ -87,27 +95,27 @@ def qualify(pin, mode=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         subprocess.run(["tar", "-xf", "-", "-C", tmp], input=git("archive", pin, "core"), check=True)
-        source = root / ("core/tests/service_shutdown.rs" if reap else "core/src/runner.rs")
+        source = root / ("core/tests/service_shutdown.rs" if reap or admission else "core/src/runner.rs")
         original = source.read_bytes()
         if original.count(anchor) != 1:
             raise ValueError("ambiguous mutation")
         mutant = original.replace(anchor, defect)
-        baseline = probe(root, reap, group)
+        baseline = probe(root, reap, group, admission)
         if baseline != "PASS":
             raise RuntimeError("unhealthy baseline")
         try:
             source.write_bytes(mutant)
-            result = probe(root, reap, group)
+            result = probe(root, reap, group, admission)
             if source.read_bytes() != mutant:
                 raise RuntimeError("mutation drift")
         finally:
             source.write_bytes(original)
-            restored = probe(root, reap, group)
+            restored = probe(root, reap, group, admission)
             if restored != baseline or source.read_bytes() != original:
                 raise RuntimeError("restoration failed")
         def digest(data):
             return hashlib.sha256(data).hexdigest()
-        return dict(commit=pin, test=REAP_TEST if reap else TEST, registry=digest(script), source=digest(original),
+        return dict(commit=pin, test=ADMISSION_TEST if admission else REAP_TEST if reap else TEST, registry=digest(script), source=digest(original),
                     mutant=digest(mutant), baseline=baseline, result=result, restored=restored,
                     classification="KILLED" if result == marker else "SURVIVED")
 
@@ -116,7 +124,7 @@ if __name__ == "__main__":
     try:
         report = qualify(*sys.argv[1:])
     except Exception:
-        print(json.dumps(dict(classification="ERROR", test=REAP_TEST if "--reap" in sys.argv else TEST)))
+        print(json.dumps(dict(classification="ERROR", test=ADMISSION_TEST if "--admission" in sys.argv else REAP_TEST if "--reap" in sys.argv else TEST)))
         raise
     print(json.dumps(report))
     sys.exit(report["classification"] != "KILLED")
