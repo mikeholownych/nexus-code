@@ -1,0 +1,14 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+const [dir, prefix] = process.argv.slice(2);
+if (!dir || !prefix) throw new Error("Usage: archive-remote.mjs runtime-directory output-prefix");
+const manifest = await fs.readFile(path.join(dir, "manifest.json"));
+const data = JSON.parse(manifest);
+if (data.platform !== "linux" || !["x64", "arm64"].includes(data.arch)) throw new Error("Linux target required");
+const names = ["manifest.json", "manifest.sig", ...data.files.map(f => f.path)];
+if (names.some(n => !/^[a-zA-Z0-9_@./-]+$/.test(n) || n.split("/").some(s => !s || s === "." || s === ".."))) throw new Error("Invalid paths");
+const result = spawnSync("tar", ["-cf", prefix + ".tar", "-C", dir, "-T", "-"], { input: names.join("\n") + "\n", stdio: ["pipe", "inherit", "inherit"] });
+if (result.status !== 0) throw new Error("Archive creation failed");
+await fs.writeFile(prefix + ".json", manifest);
+await fs.copyFile(path.join(dir, "manifest.sig"), prefix + ".sig");

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "desktop": "1.4.2",
+  "electron": "45.8.2",
+  "node": "24.11.1",
+  "protocol": 1,
+  "sdk": 3,
+  "platforms": {
+    "win32": { "minimum": "Windows 11", "architectures": ["x64", "arm64"] },
+    "darwin": { "minimum": "macOS 13", "architectures": ["x64", "arm64"] },
+    "linux": { "minimum": "glibc 2.35", "architectures": ["x64", "arm64"] }
+  },
+  "remote": { "platform": "linux", "architectures": ["x64", "arm64"], "requires": ["python3", "openssl"] },
+  "artifacts": { "darwin": "Nexus-Desktop-${version}-${arch}.dmg", "win32": "Nexus-Desktop-${version}-${arch}.exe", "linux": "Nexus-Desktop-${version}-${arch}.AppImage" },
+  "trust": { "rendererNode": false, "contextIsolation": true, "rendererSandbox": true, "runtimeSignature": "ed25519", "workspaceTrust": "explicit", "sshTrust": "pinned-host-key", "agentDefault": "blocked" },
+  "limits": { "frame": 1048576, "chunk": 49152, "stream": 262144, "session": 8388608, "heartbeatMs": 5000, "leaseMs": 30000, "graceMs": 5000 },
+  "fixtures": { "rpc": "rpc-v1.json", "runtime": "generated ephemeral Ed25519 test key", "provider": "no live inference" }
+}
