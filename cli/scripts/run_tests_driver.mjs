@@ -13,7 +13,7 @@ const cwd = fs.realpathSync(process.cwd());
 // A test registered by a shared helper reports the helper as its source. Only
 // requested files own watchdogs, durations and parent restart positions.
 const requested = files.map(file => path.resolve(file));
-const remaining = new Set(requested);
+let position = 0;
 
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
@@ -33,7 +33,7 @@ const watch = (file) => {
   clearTimeout(timer);
   tail = [];
   const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs, hasExplicitTimeout);
-  timer = setTimeout(() => report({ timeout: file, timeoutSecs, activeTest, tail }), timeoutSecs * 1000);
+  timer = setTimeout(() => report({ timeout: file, position, timeoutSecs, activeTest, tail }), timeoutSecs * 1000);
 };
 // Arm before discovery. A module can block before registering its first test.
 let current;
@@ -58,9 +58,8 @@ const begin = (file) => {
 };
 if (requested.length) begin(requested[0]);
 const complete = (file) => {
-  if (!file || !remaining.delete(path.resolve(file))) return;
-  if (current !== path.resolve(file)) return;
-  const next = requested[requested.indexOf(current) + 1];
+  if (!file || requested[position] !== path.resolve(file)) return;
+  const next = requested[++position];
   if (next) {
     reportDuration(current);
     begin(next);
@@ -69,7 +68,7 @@ const complete = (file) => {
 // Node 22 can dequeue the first file before run() returns. Attach the
 // listener in setup so even the first bare script owns its wrapper.
 const stream = run({
-  files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"],
+  files: requested, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"],
   setup(reporter) {
     reporter.on("test:dequeue", (e) => {
       dequeues++;
@@ -109,9 +108,9 @@ output.pipe(process.stdout, { end: false });
 output.on("end", () => {
   clearTimeout(timer);
   reportDuration(current);
-  if (!counts || remaining.size) {
+  if (!counts || position !== requested.length) {
     process.exitCode = 1;
-    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : [...remaining].join(", ")}\n`);
+    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : requested.slice(position).join(", ")}\n`);
     return;
   }
   // Suite definition and cleanup errors can emit test:fail without a

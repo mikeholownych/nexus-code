@@ -662,8 +662,17 @@ export function summarizeTurn(t: TurnResult): { heading: string; line: string } 
   }
 }
 
-/** Result for a turn that ended by an exception outside the model/tool protocol (never a success). */
+/** A terminal result already exists. Its notification failed after publication. */
+export class TurnNotificationError extends Error {
+  constructor(readonly result: TurnResult, cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Turn notification failed", { cause });
+    this.name = "TurnNotificationError";
+  }
+}
+
+/** Headless and sidecar fallback. Only a failure after publication carries the committed result. */
 export function failedTurnFromError(err: unknown, maxSteps: number | undefined, unverifiedChangesPending = false, stepsUsed = 0): TurnResult {
+  if (err instanceof TurnNotificationError) return err.result;
   const message = err instanceof Error ? err.message : String(err);
   return deepFreezeTurn(assertTurnResultInvariants({
     execution: "FAILED",

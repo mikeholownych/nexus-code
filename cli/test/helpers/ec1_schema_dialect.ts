@@ -9,7 +9,7 @@ const addFormats = createRequire(import.meta.url)("ajv-formats") as FormatsPlugi
 // Walk schema positions only. Literal JSON in const, enum, default and examples
 // is data, even when it contains keys that resemble schema keywords.
 function checkDialect(schema: unknown, base: string, resolve: (base: string, ref: string) => string,
-  references: Set<string>, dynamicAnchors: Set<string>, resources: Map<string, unknown>,
+  references: Set<string> & { dynamic: Set<string> }, dynamicAnchors: Set<string>, resources: Map<string, unknown>,
   visited: WeakSet<object>, bases: WeakMap<object, string>): void {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return;
   if (visited.has(schema)) return;
@@ -31,7 +31,11 @@ function checkDialect(schema: unknown, base: string, resolve: (base: string, ref
     if (key === "$dynamicAnchor") dynamicAnchors.add(id);
   }
   for (const key of ["$ref", "$dynamicRef"]) {
-    if (typeof node[key] === "string") references.add(resolve(base, node[key]));
+    if (typeof node[key] === "string") {
+      const target = resolve(base, node[key]);
+      references.add(target);
+      if (key === "$dynamicRef") references.dynamic.add(target);
+    }
   }
   for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"]) {
     const map = node[key];
@@ -59,7 +63,8 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
   // Ajv resolves anchors, but strict mode requires declaring this annotation.
   ajv.addKeyword({ keyword: "$anchor", schemaType: "string" });
   addFormats(ajv, { mode: "full" });
-  const references = new Set<string>();
+  const references = Object.assign(new Set<string>(), { dynamic: new Set<string>() });
+  const rootDynamic = new Set<string>();
   const dynamicAnchors = new Set<string>();
   const resources = new Map<string, unknown>();
   const visited = new WeakSet<object>();
@@ -83,14 +88,17 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
       resources.set(name, schema);
     }
     checkDialect(schema, name, resolve, references, dynamicAnchors, resources, visited, bases);
-    ajv.addSchema(schema as AnySchema, name);
+
     if (schema !== null && typeof schema === "object" && !Array.isArray(schema)) {
       const root = schema as Record<string, unknown>;
       const base = typeof root.$id === "string" ? resolve(name, root.$id) : name;
+      const registered = typeof root.$id === "string" ? { ...root, $id: base } : root;
+      ajv.addSchema(registered, name);
+      if (typeof root.$dynamicAnchor === "string") rootDynamic.add(resolve(base, "#" + root.$dynamicAnchor));
       const anchors = new Set([root.$anchor, root.$dynamicAnchor]);
       // Root anchors are not independently registered by Ajv's schema traversal.
-      for (const anchor of anchors) if (typeof anchor === "string") ajv.addSchema(schema as AnySchema, resolve(base, "#" + anchor));
-    }
+      for (const anchor of anchors) if (typeof anchor === "string") ajv.addSchema(registered, resolve(base, "#" + anchor));
+    } else ajv.addSchema(schema as AnySchema, name);
   }
   // A reference can make an otherwise literal value a schema. Inspect the
   // resolved target as a schema too, including references into const/default.
@@ -127,6 +135,10 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
     if (!target) throw new Error("Unresolved schema reference");
     // Referenced schemas were walked from their original resource identities.
     // Ajv may return the final target of a chain with a different base.
+  }
+  // Ajv falls back to the root validator for static or nested dynamic targets.
+  for (const ref of references.dynamic) {
+    if (!rootDynamic.has(ref)) throw new Error("Unsupported dynamic reference target");
   }
   const result = new Map<string, ValidateFunction>();
   for (const name of schemas.keys()) {

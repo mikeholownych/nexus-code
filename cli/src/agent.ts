@@ -63,7 +63,7 @@ import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy, mcpGroupName, mcpGroupsTriggeredBy, mcpToolsNeedGroups, toolGroupOf } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
 import { credentialOriginOf, InferenceError, TokenCountError } from "./client.js";
-import { TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
+import { TurnNotificationError, TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
 import { HybridSearchEngine } from "./embeddings.js";
 import { comparableEndpoint, persistableEndpoint } from "./core/endpoint_identity.js";
 import { SynthesizerEngine } from "./synthesizer.js";
@@ -7268,6 +7268,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
       return result;
+    } catch (error) {
+      if (error instanceof TurnNotificationError) result = error.result;
+      throw error;
     } finally {
       if (result) {
         if (!cancelledBeforeAdmission) this.settlePendingTurn();

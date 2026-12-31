@@ -124,3 +124,34 @@ test("EC1 resolves referenced literal schemas against the enclosing resource", (
   assert.equal(validate("ok"), true);
   assert.equal(validate(1), false);
 });
+
+test("NXE-C71", () => {
+  for (const anchor of ["$anchor", "$dynamicAnchor"]) {
+    const schema = {
+      type: "object", $defs: { text: { [anchor]: "text", type: "string" } },
+      properties: { value: { $dynamicRef: "#text" }, other: { $ref: "#text" } },
+    };
+    try {
+      compileConsumerSchemas(new Map([["object.json", schema]]));
+    } catch (error) {
+      if (error instanceof Error && error.message === "Unsupported dynamic reference target") continue;
+      throw error;
+    }
+    assert.fail("NXE-C71");
+  }
+});
+
+test("NXE-C72", () => {
+  const name = "schemas/a.json";
+  const schema = { $id: "schema/a.json", $defs: { text: { type: "string" } }, $ref: "#/$defs/text" };
+  let validate;
+  try {
+    validate = compileConsumerSchemas(new Map([[name, schema]])).get(name)!;
+  } catch (error) {
+    if (!(error instanceof Error && error.message === "Unresolved schema reference")) throw error;
+    assert.fail("NXE-C72");
+  }
+  assert.equal(validate("ok"), true);
+  assert.equal(validate({}), false);
+  assert.equal(schema.$id, "schema/a.json");
+});

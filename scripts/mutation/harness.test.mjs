@@ -119,11 +119,14 @@ test("a failed snapshot cleanup publishes no report", () => {
     put("scripts/mutation/reporter.mjs", "");
     put("scripts/mutation/dependencies.mjs", fs.readFileSync(new URL("./dependencies.mjs", import.meta.url)));
     put("scripts/mutation/engine.mjs", 'export const runMutation = async (_, row) => ({ id: row.id, classification: "KILLED" });\n');
-    for (const name of ["src/a.ts", "test/helpers/a.ts", "test/nxe_mutation_invariants.test.ts",
-      "test/ec1_mutation_invariants.test.ts", "test/ec1_boundary_mutation_invariants.test.ts",
-      "test/ec1_proposal_d598_audit.ts", "test/ec1_v2_inventory.test.ts",
-      "test/ec1_async_scenario.test.ts", "test/ec1_contract_proposal.test.ts",
-      "package.json", "package-lock.json", "tsconfig.json"]) put("cli/" + name, "\n");
+    for (const row of JSON.parse(registry)) {
+      if (row.status === "future") continue;
+      for (const file of [row.file, row.test]) {
+        assert.match(file, /^cli\/(?:src|test)\/(?:[\w-]+\/)*[\w.-]+\.ts$/);
+        put(file, "\n");
+      }
+    }
+    for (const name of ["package.json", "package-lock.json", "tsconfig.json"]) put("cli/" + name, "\n");
     const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root });
     git("init", "-q"); git("add", "."); git("commit", "-qm", "fixture");
     fs.mkdirSync(path.join(root, "cli/node_modules"));
@@ -141,5 +144,11 @@ test("a failed snapshot cleanup publishes no report", () => {
     assert.equal(failed.status, 1);
     assert.equal(failed.stdout, "");
     assert.match(failed.stderr, /cleanup refused/);
+    git("rm", "-q", "cli/test/ec1_schema_dialect.test.ts");
+    git("commit", "-qm", "missing schema regression");
+    const missing = run();
+    assert.equal(missing.status, 1);
+    assert.equal(missing.stdout, "");
+    assert.match(missing.stderr, /Missing pinned mutation input for C71/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

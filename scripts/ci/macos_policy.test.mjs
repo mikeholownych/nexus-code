@@ -455,3 +455,17 @@ for (const [id, key] of [["CI-M16", "gates"], ["CI-M17", "shards"], ["CI-M18", "
     }
   });
 }
+
+test("CI-M20 unassigned nullable runner fields still require acquisition proof", () => {
+  const { job, input, annotations } = retryFixture();
+  for (const runner_id of [0, null]) {
+    for (const runner_name of ["", null]) {
+      const jobs = [{ ...job, runner_id, runner_name }];
+      assert.equal(policy.retryFromJobs(input, jobs, () => annotations), true, "CI-M20");
+      assert.equal(policy.retryFromJobs(input, jobs, () => []), false);
+    }
+  }
+  for (const change of [{ runner_id: undefined }, { runner_name: undefined }, { runner_name: "runner" }]) {
+    assert.equal(policy.retryFromJobs(input, [{ ...job, ...change }], () => annotations), false);
+  }
+});

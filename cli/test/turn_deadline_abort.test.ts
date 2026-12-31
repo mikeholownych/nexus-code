@@ -224,3 +224,50 @@ test("operator cancellation reaches a ready shell and stays terminal", { timeout
   assert.equal(gateway.requests.length, 1);
   assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "INTERRUPTED");
 });
+
+test("notification errors preserve the published task and session", async (t) => {
+  const { ApplicationCore } = await import("../src/core/app.js");
+  const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+  t.after(() => gateway.close());
+  for (const aborted of [false, true]) {
+    const workspace = makeRepo();
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+      temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto" });
+    const agent = app.getAgent();
+    t.after(() => agent.shutdown());
+    t.mock.method(agent.getUi(), "turnSummary", () => { throw new Error("terminal output unavailable"); });
+    const output = await app.runTask("Finish now", { quiet: true, signal: aborted ? AbortSignal.abort() : undefined });
+    const expected = aborted ? "INTERRUPTED" : "COMPLETED";
+    assert.equal(agent.getLastTurnResult()?.execution, expected);
+    assert.equal(output.turn?.execution, expected, "lost published task");
+    assert.equal(app.getTaskState().lastTurn?.execution, expected);
+    assert.equal(app.getSessionManager().loadSession(agent.getTaskId())?.lastTurn?.execution, expected);
+    assert.equal(agent.getSettledTurns(), aborted ? 0 : 1, "lost published settlement");
+  }
+});
+
+test("sidecar reports a notification failure separately from the terminal result", async (t) => {
+  const { ApplicationCore } = await import("../src/core/app.js");
+  const { SidecarServer } = await import("../src/sidecar.js");
+  const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+  t.after(() => gateway.close());
+  const workspace = makeRepo();
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+    temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto" });
+  t.after(() => app.shutdown());
+  const events: { type: string; text?: string; turn?: { execution: string } }[] = [];
+  const server = new SidecarServer({ app, mode: "auto", write: line => events.push(JSON.parse(line)),
+    historyFile: workspace + "/history" });
+  server.start();
+  const fault = t.mock.method(app.getAgent().getUi(), "turnSummary", () => { throw Error("private notification error"); });
+  await server.handleLine(JSON.stringify({ v: 1, type: "prompt.submit", id: "turn", text: "finish" }));
+  await server.idle();
+  assert.equal(fault.mock.callCount(), 1);
+  assert.deepEqual(events.filter(e => e.type === "turn.result").map(e => e.turn?.execution), ["COMPLETED"]);
+  assert.equal(app.getTaskState().lastTurn?.execution, "COMPLETED");
+  assert.doesNotMatch(JSON.stringify(events), /private notification error/);
+  assert.equal(events.filter(e => e.type === "notice" && e.text === "Turn notification failed.").length, 1,
+    "lost notification failure notice");
+});

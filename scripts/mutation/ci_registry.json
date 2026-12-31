@@ -207,5 +207,16 @@
     "name": "CI-M19 aggregate rejects missing or unsuccessful mutation",
     "marker": "CI-M19",
     "description": "aggregate rejects missing or unsuccessful mutation"
+  },
+  {
+    "id": "CI-M20",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "![0, null].includes(job.runner_id) || ![\"\", null].includes(job.runner_name)",
+    "after": "job.runner_id !== 0 || job.runner_name !== \"\"",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M20 unassigned nullable runner fields still require acquisition proof",
+    "marker": "CI-M20",
+    "description": "unassigned nullable runner fields still require acquisition proof"
   }
 ]

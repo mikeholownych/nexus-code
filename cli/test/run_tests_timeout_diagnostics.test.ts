@@ -226,3 +226,41 @@ test("the first bare script and its successor both complete", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the watchdog counts repeated files and relative bare scripts", (t) => {
+  const cli = path.resolve(import.meta.dirname, "..");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-repeat-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  fs.writeFileSync(a, 'import test from "node:test"; test("A", () => {});');
+  fs.writeFileSync(b, 'console.log("bare B");');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, a, path.relative(cli, b)],
+    { env, cwd: cli, encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.match(result.stdout, /bare B/);
+  assert.equal(result.status, 0, "lost repeated or relative result");
+});
+
+test("a repeated timeout resumes after its own occurrence", (t) => {
+  const cli = path.resolve(import.meta.dirname, "..");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-cursor-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const log = path.join(dir, "visits");
+  const b = path.join(dir, "b.mjs");
+  fs.writeFileSync(a, `import fs from "node:fs"; const log = ${JSON.stringify(log)};
+    fs.appendFileSync(log, "A");
+    if (fs.readFileSync(log, "utf8") === "AA") setInterval(() => {}, 1000);`);
+  fs.writeFileSync(b, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(log)}, "B");`);
+  const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "5" };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, a, b],
+    { env, cwd: cli, encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /TEST FILE TIMEOUT/);
+  assert.equal(fs.readFileSync(log, "utf8"), "AAB", "replayed timed out occurrence");
+});

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,26 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("sidecar-notice", "../src/sidecar.ts", "notificationFailed = err instanceof TurnNotificationError;",
+     "notificationFailed = false;", "turn_deadline_abort.test.ts",
+     "sidecar reports a notification failure separately from the terminal result", "lost notification failure notice"),
+    ("watchdog-relative", "../scripts/run_tests_driver.mjs", "files: requested, concurrency:", "files, concurrency:",
+     "run_tests_timeout_diagnostics.test.ts", "the watchdog counts repeated files and relative bare scripts",
+     "lost repeated or relative result"),
+    ("watchdog-repeat", "../scripts/run_tests_driver.mjs", "const next = requested[++position];",
+     "position = requested.indexOf(current) + 1; const next = requested[position];",
+     "run_tests_timeout_diagnostics.test.ts", "the watchdog counts repeated files and relative bare scripts",
+     "lost repeated or relative result"),
+    ("watchdog-resume", "../scripts/run_tests.mjs", "const at = result.position;",
+     "const at = remaining.findIndex(f => path.resolve(cli, f) === result.timedOut);",
+     "run_tests_timeout_diagnostics.test.ts", "a repeated timeout resumes after its own occurrence",
+     "replayed timed out occurrence"),
+    ("turn-published", "../src/core/turn.ts", "if (err instanceof TurnNotificationError) return err.result;",
+     "", "turn_deadline_abort.test.ts", "notification errors preserve the published task and session",
+     "lost published task"),
+    ("turn-settled", "../src/agent.ts", "if (error instanceof TurnNotificationError) result = error.result;",
+     "", "turn_deadline_abort.test.ts", "notification errors preserve the published task and session",
+     "lost published settlement"),
     ("promotion-notes", "../../docs/releases", None, None,
      "release_workflow_parity.test.ts", "release notes survive version-only promotion",
      "missing release notes for version-only promotion"),
@@ -29,7 +50,7 @@ ROWS = [
     ("suite-cleanup", "../scripts/run_tests_driver.mjs", " || Number(sawFailure);", ";",
      "run_tests_timeout_diagnostics.test.ts", "a suite cleanup failure cannot pass with zero failed test cases",
      "suite cleanup failure reported success"),
-    ("watchdog-file", "../scripts/run_tests_driver.mjs", "!counts || remaining.size", "!counts",
+    ("watchdog-file", "../scripts/run_tests_driver.mjs", "!counts || position !== requested.length", "!counts",
      "run_tests_timeout_diagnostics.test.ts", "a missing file result cannot turn a partial run into success",
      "lost file result reported success"),
     ("watchdog-summary", "../scripts/run_tests_driver.mjs", 'lastLines(`ok ${e.name}`)', '(complete(e.file), lastLines(`ok ${e.name}`))',
@@ -114,15 +135,35 @@ def classify(before, mutant, restored, name, marker):
     return "ERROR"
 
 
+def inventory(command, cwd, env, timeout=90):
+    with subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            out, err = child.communicate(timeout=timeout)
+        except BaseException:
+            # The unreaped session leader reserves the group identity until wait.
+            if child.returncode is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+            raise
+        return subprocess.CompletedProcess(command, child.returncode, out, err)
+
+
 def run(root, file, name):
     with tempfile.TemporaryDirectory() as home:
         env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
                    XDG_STATE_HOME=home + "/state", XDG_CACHE_HOME=home + "/cache",
                    XDG_DATA_HOME=home + "/data", NEXUS_STATE_DIR=home + "/nexus")
-        result = subprocess.run(["node", "--import", "tsx", "--test",
-            "--test-reporter=../scripts/mutation/reporter.mjs", "--test-name-pattern",
-            "^" + re.escape(name) + "$", "test/" + file], cwd=root / "cli", env=env,
-            text=True, capture_output=True, timeout=90)
+        command = ["node", "--import", "tsx", "--test", "--test-reporter=../scripts/mutation/reporter.mjs",
+                   "--test-name-pattern", "^" + re.escape(name) + "$", "test/" + file]
+        if file == "../../scripts/mutation/inventory.test.mjs":
+            # User namespaces map root-owned find to the overflow UID. This scanner
+            # launches only non-detached children, so own their session instead.
+            result = inventory(command, root / "cli", env)
+        else:
+            result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
+                "--proc", "/proc", "--dev", "/dev", "--chdir", str(root / "cli"), "--", *command],
+                cwd=root / "cli", env=env, text=True, capture_output=True, timeout=90)
         if result.stderr:
             raise RuntimeError("unexpected test stderr")
         return result.returncode, json.loads(result.stdout)["events"]

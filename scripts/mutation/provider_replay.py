@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -22,7 +23,19 @@ def probe(root):
         env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
                    XDG_CACHE_HOME=home + "/cache", XDG_STATE_HOME=home + "/state",
                    NEXUS_STATE_DIR=home + "/state/nexus", TMPDIR=home)
-        result = subprocess.run(["node", "--import", "tsx", "--test", "--test-reporter=tap",
+        node = shutil.which("node")
+        if not node:
+            raise RuntimeError("missing Node runtime")
+        result = subprocess.run(["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+            "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/home",
+            "--ro-bind", node, "/runtime/node", "--ro-bind", str(root), "/workspace",
+            "--ro-bind", str(Path("cli/node_modules").resolve()), "/workspace/cli/node_modules",
+            "--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "PATH", "/runtime:/usr/bin:/bin",
+            "--setenv", "XDG_CONFIG_HOME", "/tmp/home/config", "--setenv", "XDG_CACHE_HOME", "/tmp/home/cache",
+            "--setenv", "XDG_STATE_HOME", "/tmp/home/state", "--chdir", "/workspace/cli",
+            "/runtime/node", "--import", "tsx", "--test", "--test-reporter=tap",
                                  "--test-name-pattern=^" + TEST + "$", "test/gateway_fixture.test.ts"],
                                 cwd=root / "cli", env=env, capture_output=True, text=True, timeout=90)
         lines = result.stdout.splitlines()
@@ -48,7 +61,7 @@ def qualify(pin):
         root = Path(tmp)
         subprocess.run(["tar", "-xf", "-", "-C", tmp], input=git("archive", pin, "cli"), check=True)
         source = root / "cli/test/helpers/provider_fixture.ts"
-        (root / "cli/node_modules").symlink_to(Path.cwd() / "cli/node_modules")
+        (root / "cli/node_modules").mkdir()
         original = source.read_bytes()
         if original.count(ANCHOR) != 1:
             raise ValueError("ambiguous mutation")
