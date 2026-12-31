@@ -26,11 +26,38 @@ class ProbeIsolation(unittest.TestCase):
             time.sleep(2)
             self.assertFalse((Path(directory) / "leak").exists())
 
+    def test_snapshot_and_network_are_isolated(self):
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cli").mkdir()
+            (root / "core").mkdir()
+            for target, probe in [
+                ("node", lambda: release_fixtures.run(root, "unused", "unused")),
+                ("cargo", lambda: service_shutdown.probe(root)),
+            ]:
+                with self.subTest(target=target):
+                    def inspect(command, **kwargs):
+                        if command[0] == "rustup":
+                            return real_run(command, **kwargs)
+                        script = ("import os,errno,sys;"
+                                  "assert os.readlink('/proc/self/ns/net') != sys.argv[1];"
+                                  "assert not os.access('.', os.W_OK);"
+                                  "assert os.access('/tmp', os.W_OK)")
+                        args = command[:command.index(target)] + ["/usr/bin/python3", "-c", script,
+                                                                  os.readlink("/proc/self/ns/net")]
+                        result = real_run(args, **kwargs)
+                        self.assertEqual(result.returncode, 0, "probe isolation failed " + result.stderr)
+                        raise StopIteration
+                    with patch.object(subprocess, "run", inspect), self.assertRaises(StopIteration):
+                        probe()
+
     def test_timeout_removes_new_session_descendants(self):
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "cli").mkdir()
+            (root / "core").mkdir()
             for target, probe in [
                 ("node", lambda: release_fixtures.run(root, "unused", "unused")),
                 ("cargo", lambda: service_shutdown.probe(root)),
@@ -45,8 +72,13 @@ class ProbeIsolation(unittest.TestCase):
                               + repr(child) + "],start_new_session=True); time.sleep(5)")
 
                     def stall(command, **kwargs):
+                        if command[0] == "rustup":
+                            return real_run(command, **kwargs)
                         kwargs["timeout"] = 1
-                        return real_run(command[:command.index(target)] + [sys.executable, "-c", parent], **kwargs)
+                        # Add one witness mount to distinguish a dead descendant
+                        # from a live child whose filesystem has disappeared.
+                        args = command[:command.index("--")] + ["--bind", directory, directory, "--"]
+                        return real_run(args + ["/usr/bin/python3", "-c", parent], **kwargs)
 
                     with patch.object(subprocess, "run", stall), self.assertRaises(subprocess.TimeoutExpired):
                         probe()
