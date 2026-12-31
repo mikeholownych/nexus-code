@@ -6,6 +6,21 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
+// Use the asynchronous loader available throughout Node 22. Redirect
+// only the driver import so the fixture can still import the real runner.
+function writeDriverHook(file: string, replacement: string): void {
+  fs.writeFileSync(file, `
+    import { register } from "node:module";
+    import { isMainThread } from "node:worker_threads";
+    if (isMainThread && process.argv[1]?.endsWith("/run_tests_driver.mjs")) register(import.meta.url);
+    export async function resolve(id, context, next) {
+      if (id === "node:test" && context.parentURL?.endsWith("/run_tests_driver.mjs"))
+        return { shortCircuit: true, url: new URL(${JSON.stringify(replacement)}, import.meta.url).href };
+      return next(id, context);
+    }
+  `);
+}
+
 test("the file watchdog reports which test was active when it timed out", () => {
   const cli = path.resolve(import.meta.dirname, "..");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-timeout-diagnostic-"));
@@ -22,18 +37,7 @@ test("the file watchdog reports which test was active when it timed out", () => 
     // active test. Advance only the driver's clock once the real test starts.
     // The discovery and helper cases below exercise real elapsed deadlines.
     const clock = path.join(root, "clock.mjs");
-    fs.writeFileSync(clock, `
-      import { registerHooks } from "node:module";
-      if (process.argv[1]?.endsWith("/run_tests_driver.mjs")) {
-        registerHooks({
-          resolve(id, context, next) {
-            if (id === "node:test" && context.parentURL?.endsWith("/run_tests_driver.mjs"))
-              return { shortCircuit: true, url: new URL("./timed.mjs", import.meta.url).href };
-            return next(id, context);
-          },
-        });
-      }
-    `);
+    writeDriverHook(clock, "./timed.mjs");
     fs.writeFileSync(path.join(root, "timed.mjs"), `
       import { mock, run as start } from "node:test";
       import { setTimeout as realTimeout } from "node:timers";
@@ -107,16 +111,7 @@ for (const drop of ["aggregate", "file", "summary"]) test(`a missing ${drop} res
     const fixture = path.join(root, "lost.test.mjs");
     const preload = path.join(root, "drop-summary.mjs");
     fs.writeFileSync(fixture, `import test from "node:test"; test("failure witness", () => { ${drop === "aggregate" ? 'throw Error("observed failure");' : ''} });`);
-    fs.writeFileSync(preload, `
-      import { registerHooks } from "node:module";
-      registerHooks({
-        resolve(id, context, next) {
-          if (id === "node:test" && context.parentURL?.endsWith("/run_tests_driver.mjs"))
-            return { shortCircuit: true, url: new URL("./stream.mjs", import.meta.url).href };
-          return next(id, context);
-        },
-      });
-    `);
+    writeDriverHook(preload, "./stream.mjs");
     fs.writeFileSync(path.join(root, "stream.mjs"), `
       import { run as start } from "node:test";
       export const run = options => {
@@ -412,10 +407,11 @@ test("a root cleanup exit cannot discard a test failure", t => {
   assert.equal(result.status, 1, "root cleanup hid failure");
 });
 
-test("the asynchronous loader reports a truncated suite", t => {
+for (const format of ["mjs", "cjs"]) test(
+  format === "mjs" ? "the asynchronous loader reports a truncated suite" : "the loader fallback detects truncated CommonJS tests", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-loader-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "exit.mjs");
+  const file = path.join(dir, "exit." + format);
   const witness = path.join(dir, "witness");
   const preload = path.join(dir, "legacy.mjs");
   fs.writeFileSync(preload, `import modules from "node:module";
@@ -423,7 +419,9 @@ test("the asynchronous loader reports a truncated suite", t => {
       modules.registerHooks = undefined;
       modules.syncBuiltinESMExports();
     }`);
-  fs.writeFileSync(file, `import test from "node:test"; import fs from "node:fs";
+  const imports = format === "mjs" ? 'import test from "node:test"; import fs from "node:fs";'
+    : 'const test = require("node:test"); const fs = require("node:fs");';
+  fs.writeFileSync(file, `${imports}
     test("lost", () => { fs.writeFileSync(${JSON.stringify(witness)}, "entered"); process.exit(0); });`);
   const env = { ...process.env, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
   delete env.NODE_TEST_CONTEXT;

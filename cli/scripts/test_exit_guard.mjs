@@ -1,5 +1,6 @@
 // A forced zero exit can discard every queued node:test event. Watch for
 // test imports in the child, while allowing bare scripts to exit normally.
+import { tracingChannel } from "node:diagnostics_channel";
 import * as modules from "node:module";
 import { writeSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
@@ -24,6 +25,10 @@ if (isMainThread && process.env.NODE_TEST_CONTEXT === "child-v8" && !process.sen
     // A message might still be queued at process.exit(), so share one bit.
     signal = new Int32Array(new SharedArrayBuffer(4));
     modules.register(import.meta.url, { data: signal });
+    // The asynchronous loader does not see CommonJS require() calls.
+    tracingChannel("module.require").start.subscribe(({ id }) => {
+      if (id === "node:test") registered = true;
+    });
   }
   process.once("beforeExit", () => { drained = true; });
   process.on("exit", code => {
