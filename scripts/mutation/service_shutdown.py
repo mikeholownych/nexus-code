@@ -27,17 +27,28 @@ GROUP_MARKER = "startup service group still present after shutdown"
 def probe(root, reap=False, group=False):
     test = REAP_TEST if reap else TEST
     with tempfile.TemporaryDirectory() as home:
-        env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
-                   XDG_CACHE_HOME=home + "/cache", XDG_STATE_HOME=home + "/state",
-                   NEXUS_STATE_DIR=home + "/state/nexus", TMPDIR=home, CARGO_TERM_COLOR="never",
-                   CARGO_TARGET_DIR=str(root / "target"))
-        for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"):
-            if key in os.environ:
-                env[key] = os.environ[key]
-        result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
-                                 "--proc", "/proc", "--dev", "/dev", "--chdir", str(root), "--", "cargo", "test", "--offline", "--locked", "--manifest-path",
-                                 "core/Cargo.toml", "--test", "service_shutdown", "--", "--exact", test],
-                                cwd=root, env=env, capture_output=True, text=True, timeout=900)
+        # Select the installed toolchain before changing HOME. Expose only
+        # the compiler, offline registry and private target to the test.
+        cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+        rust = Path(subprocess.check_output(["rustup", "which", "cargo"], text=True).strip()).parent.parent
+        env = dict(PATH="/rust/bin:/usr/bin:/bin", HOME="/tmp/home", CARGO_HOME="/tmp/cargo",
+                   CARGO_TARGET_DIR="/target", CARGO_TERM_COLOR="never", TMPDIR="/tmp",
+                   XDG_CONFIG_HOME="/tmp/home/config", XDG_CACHE_HOME="/tmp/home/cache",
+                   XDG_STATE_HOME="/tmp/home/state", NEXUS_STATE_DIR="/tmp/home/state/nexus")
+        if "CARGO_BUILD_JOBS" in os.environ:
+            env["CARGO_BUILD_JOBS"] = os.environ["CARGO_BUILD_JOBS"]
+        target = root / "target"
+        target.mkdir(exist_ok=True)
+        result = subprocess.run(["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--ro-bind", "/etc/alternatives", "/etc/alternatives",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--dir", "/tmp/home", "--dir", "/tmp/cargo", "--ro-bind", str(cargo / "registry"), "/tmp/cargo/registry",
+            "--ro-bind", str(rust), "/rust", "--ro-bind", str(root / "core"), "/workspace/core",
+            "--bind", str(target), "/target", "--chdir", "/workspace/core", "--",
+            "cargo", "test", "--offline", "--locked", "--manifest-path", "Cargo.toml",
+            "--test", "service_shutdown", "--", "--exact", test],
+            cwd=home, env=env, capture_output=True, text=True, timeout=900)
         lines = result.stdout.splitlines()
         if (result.returncode == 0 and lines.count(f"test {test} ... ok") == 1
                 and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines)):

@@ -7539,6 +7539,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       } else {
         turnResult = await this.runTurn(taskPrompt, onConfirm, options);
       }
+    } catch (error) {
+      if (error instanceof TurnNotificationError) {
+        // A phase result cannot stand in for the unfinished TDD workflow.
+        if (this.config.tdd) throw new Error("TDD phase notification failed: " + error.message, { cause: error });
+        turnResult = error.result;
+      }
+      throw error;
     } finally {
       this.worktreeRunTurnAuthorized = false;
       if (this.activeWorktree?.kind === "named") {

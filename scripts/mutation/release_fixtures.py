@@ -14,6 +14,15 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("watchdog-exit", "../scripts/run_tests_driver.mjs", "=== current) summarized = true;",
+     "=== current) complete(e.file);", "run_tests_timeout_diagnostics.test.ts",
+     "the watchdog retains a passing file through exit cleanup", "exit cleanup time charged to successor"),
+    ("worktree-notification", "../src/agent.ts", "turnResult = error.result;", "",
+     "turn_deadline_abort.test.ts", "notification failure discards a clean worktree at settlement",
+     "published worktree was retained"),
+    ("tdd-notification", "../src/agent.ts", "if (this.config.tdd) throw new Error(", "if (false) throw new Error(",
+     "turn_deadline_abort.test.ts", "notification failure respects the tdd task boundary",
+     "unfinished TDD phase promoted"),
     ("sidecar-notice", "../src/sidecar.ts", "notificationFailed = err instanceof TurnNotificationError;",
      "notificationFailed = false;", "turn_deadline_abort.test.ts",
      "sidecar reports a notification failure separately from the terminal result", "lost notification failure notice"),
@@ -149,21 +158,46 @@ def inventory(command, cwd, env, timeout=90):
         return subprocess.CompletedProcess(command, child.returncode, out, err)
 
 
+# Use the release builder already cached for package rehearsal. Its real
+# root-owned find survives UID translation, unlike a rootless user namespace.
+IMAGE = "rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb"
+
+
 def run(root, file, name):
+    node = shutil.which("node")
+    if not node or not os.getuid():
+        raise RuntimeError("non-root Node runtime required")
+    command = ["node", "--import", "tsx", "--test", "--test-reporter=../scripts/mutation/reporter.mjs",
+               "--test-name-pattern", "^" + re.escape(name) + "$", "test/" + file]
     with tempfile.TemporaryDirectory() as home:
-        env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
-                   XDG_STATE_HOME=home + "/state", XDG_CACHE_HOME=home + "/cache",
-                   XDG_DATA_HOME=home + "/data", NEXUS_STATE_DIR=home + "/nexus")
-        command = ["node", "--import", "tsx", "--test", "--test-reporter=../scripts/mutation/reporter.mjs",
-                   "--test-name-pattern", "^" + re.escape(name) + "$", "test/" + file]
+        env = dict(PATH=os.environ["PATH"], HOME=home)
         if file == "../../scripts/mutation/inventory.test.mjs":
-            # User namespaces map root-owned find to the overflow UID. This scanner
-            # launches only non-detached children, so own their session instead.
-            result = inventory(command, root / "cli", env)
+            # No daemon socket or host credentials in the container. Bound the
+            # container independently of the client and reap it on timeout.
+            args = ["docker", "create", "--pull=never", "--network=none", "--read-only", "--init",
+                    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp", "--workdir", "/workspace/cli",
+                    "--mount", f"type=bind,src={root},dst=/workspace,readonly",
+                    "--mount", f"type=bind,src={node},dst=/runtime/node,readonly",
+                    IMAGE, "timeout", "-k", "1", "85", "/runtime/node", *command[1:]]
+            cid = subprocess.check_output(args, text=True, env=env, timeout=30).strip()
+            if not re.fullmatch("[a-f0-9]{64}", cid):
+                raise RuntimeError("invalid container identity")
+            try:
+                result = inventory(["docker", "start", "-a", cid], root, env)
+            finally:
+                subprocess.run(["docker", "rm", "-f", cid], check=True, env=env, capture_output=True, timeout=30)
         else:
-            result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
-                "--proc", "/proc", "--dev", "/dev", "--chdir", str(root / "cli"), "--", *command],
-                cwd=root / "cli", env=env, text=True, capture_output=True, timeout=90)
+            result = subprocess.run(["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--ro-bind", node, "/runtime/node",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/home",
+                "--ro-bind", str(root), "/workspace", "--chdir", "/workspace/cli",
+                "--clearenv", "--setenv", "PATH", "/runtime:/usr/bin:/bin", "--setenv", "HOME", "/tmp/home",
+                "--setenv", "XDG_CONFIG_HOME", "/tmp/home/config", "--setenv", "XDG_STATE_HOME", "/tmp/home/state",
+                "--setenv", "XDG_CACHE_HOME", "/tmp/home/cache", "--setenv", "XDG_DATA_HOME", "/tmp/home/data",
+                "--setenv", "NEXUS_STATE_DIR", "/tmp/home/nexus", "--", *command],
+                env=env, text=True, capture_output=True, timeout=90)
         if result.stderr:
             raise RuntimeError("unexpected test stderr")
         return result.returncode, json.loads(result.stdout)["events"]

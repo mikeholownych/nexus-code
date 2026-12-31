@@ -237,7 +237,7 @@ test("notification errors preserve the published task and session", async (t) =>
     const agent = app.getAgent();
     t.after(() => agent.shutdown());
     t.mock.method(agent.getUi(), "turnSummary", () => { throw new Error("terminal output unavailable"); });
-    const output = await app.runTask("Finish now", { quiet: true, signal: aborted ? AbortSignal.abort() : undefined });
+    const output = await app.runTask("Finish now", { signal: aborted ? AbortSignal.abort() : undefined });
     const expected = aborted ? "INTERRUPTED" : "COMPLETED";
     assert.equal(agent.getLastTurnResult()?.execution, expected);
     assert.equal(output.turn?.execution, expected, "lost published task");
@@ -270,4 +270,82 @@ test("sidecar reports a notification failure separately from the terminal result
   assert.doesNotMatch(JSON.stringify(events), /private notification error/);
   assert.equal(events.filter(e => e.type === "notice" && e.text === "Turn notification failed.").length, 1,
     "lost notification failure notice");
+});
+
+for (const mode of ["worktree", "tdd"] as const) {
+  test(`notification failure respects the ${mode} task boundary`, async t => {
+    const { ApplicationCore } = await import("../src/core/app.js");
+    const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+    const workspace = makeRepo();
+    const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+      temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto", [mode]: true });
+    const agent = app.getAgent();
+    t.after(async () => {
+      app.shutdown();
+      await gateway.close();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    });
+    if (mode === "tdd") {
+      // Isolate workflow admission from the verifier. Even a successful GREEN
+      // result must not authorize success if the regression phase never ran.
+      const { assertTurnResultInvariants } = await import("../src/core/turn.js");
+      const build = (agent as any).buildTurnResult.bind(agent);
+      t.mock.method(agent as any, "buildTurnResult", (...args: unknown[]) => assertTurnResultInvariants({
+        ...build(...args), execution: "COMPLETED", outcome: "VERIFIED", reason: undefined,
+        unverifiedChangesPending: false, verification: { command: "fixture", status: "PASSED", exitSuccess: true },
+      }));
+    }
+    const verify = t.mock.method(agent.getSynthesizer(), "verifyRefactorPhase", async () => ({ success: true }));
+    const summaries: string[] = [];
+    t.mock.method(agent.getUi(), "turnSummary", (result: TurnResult) => {
+      summaries.push(result.execution);
+      if (summaries.length === (mode === "tdd" ? 2 : 1)) throw Error("notice failed");
+    });
+    const result = await app.runTask("Finish now", {});
+    assert.equal(verify.mock.callCount(), 0);
+    assert.match(result.error ?? "", /notice failed/);
+    if (mode === "worktree") {
+      assert.deepEqual(summaries, ["COMPLETED"]);
+      assert.equal(result.turn?.execution, "COMPLETED");
+      assert.equal(!!agent.getActiveWorktree(), false, "published worktree was retained");
+    } else {
+      assert.deepEqual(summaries, ["COMPLETED", "COMPLETED"]);
+      assert.equal(result.turn?.execution, "FAILED", "unfinished TDD phase promoted");
+      assert.equal(result.success, false);
+      assert.notEqual(result.exitCode, 0);
+      assert.equal(app.getTaskState().lastTurn?.execution, "FAILED");
+    }
+  });
+}
+
+test("notification failure discards a clean worktree at settlement", async t => {
+  // The end-to-end worktree case above covers sandbox admission. Exercise the
+  // finalizer independently in namespaces where root-owned tools appear unmapped.
+  const { ApplicationCore } = await import("../src/core/app.js");
+  const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+  const workspace = makeRepo();
+  const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+    temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto" });
+  const agent = app.getAgent();
+  t.after(async () => {
+    app.shutdown();
+    await gateway.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+  let checkout: string | undefined;
+  t.mock.method(agent.getUi(), "turnSummary", () => {
+    const wt = (agent as any).worktreeManager.createWorktree(agent.getTaskId());
+    checkout = wt.worktreePath;
+    assert.ok(checkout && fs.existsSync(checkout));
+    agent.getConfig().worktree = true;
+    (agent as any).activeWorktree = { ...wt, kind: "task" };
+    (agent as any).originalWorkspace = workspace;
+    throw Error("notice failed");
+  });
+  const result = await app.runTask("Finish now", {});
+  assert.match(result.error ?? "", /notice failed/);
+  assert.equal(result.turn?.execution, "COMPLETED");
+  assert.ok(checkout);
+  assert.equal(fs.existsSync(checkout), false, "published worktree was retained");
+  assert.equal(!!agent.getActiveWorktree(), false);
 });

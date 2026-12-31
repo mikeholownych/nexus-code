@@ -264,3 +264,29 @@ test("a repeated timeout resumes after its own occurrence", (t) => {
   assert.match(result.stderr, /TEST FILE TIMEOUT/);
   assert.equal(fs.readFileSync(log, "utf8"), "AAB", "replayed timed out occurrence");
 });
+
+test("the watchdog retains a passing file through exit cleanup", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-exit-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  const exiting = path.join(dir, "exiting");
+  fs.writeFileSync(a, `import test from "node:test"; import fs from "node:fs";
+    test("passes before exit", () => {});
+    process.on("exit", () => {
+      fs.writeFileSync(${JSON.stringify(exiting)}, "started");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);
+    });`);
+  fs.writeFileSync(b, 'console.log("ran after cleanup timeout");');
+  const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "8" };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, b],
+    { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 45000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(fs.readFileSync(exiting, "utf8"), "started");
+  assert.match(result.stdout, /passes before exit/);
+  assert.match(result.stderr, /TEST FILE TIMEOUT/);
+  assert.equal(result.stderr.includes("8s: " + a), true, "exit cleanup time charged to successor");
+  assert.match(result.stdout, /ran after cleanup timeout/);
+});
