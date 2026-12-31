@@ -3,6 +3,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
 test("the file watchdog reports which test was active when it timed out", () => {
@@ -17,7 +18,38 @@ test("the file watchdog reports which test was active when it timed out", () => 
   `);
 
   try {
-    const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "1", NEXUS_KEEP_TEST_HOME: "0" };
+    // Cold module loading can consume the entire second before there is an
+    // active test. Advance only the driver's clock once the real test starts.
+    // The discovery and helper cases below exercise real elapsed deadlines.
+    const clock = path.join(root, "clock.mjs");
+    fs.writeFileSync(clock, `
+      import { registerHooks } from "node:module";
+      if (process.argv[1]?.endsWith("/run_tests_driver.mjs")) {
+        registerHooks({
+          resolve(id, context, next) {
+            if (id === "node:test" && context.parentURL?.endsWith("/run_tests_driver.mjs"))
+              return { shortCircuit: true, url: new URL("./timed.mjs", import.meta.url).href };
+            return next(id, context);
+          },
+        });
+      }
+    `);
+    fs.writeFileSync(path.join(root, "timed.mjs"), `
+      import { mock, run as start } from "node:test";
+      import { setTimeout as realTimeout } from "node:timers";
+      export function run(options) {
+        const stream = start(options);
+        mock.timers.enable({ apis: ["setTimeout"] });
+        realTimeout(() => process.exit(2), 10000).unref();
+        stream.on("test:dequeue", event => {
+          if (event.name === "blocked fixture test")
+            setImmediate(() => mock.timers.tick(1000));
+        });
+        return stream;
+      }
+    `);
+    const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "1", NEXUS_KEEP_TEST_HOME: "0",
+      NODE_OPTIONS: `--import=${pathToFileURL(clock).href}` };
     delete env.NODE_TEST_CONTEXT;
     const result = spawnSync(process.execPath, [path.join(cli, "scripts", "run_tests.mjs"), fixture], {
       cwd: cli,
@@ -113,6 +145,10 @@ for (const drop of ["aggregate", "file", "summary"]) test(`a missing ${drop} res
       assert.fail(`lost ${drop} result reported success`);
     }
     assert.equal(result.status, 1);
+    if (drop === "aggregate" && String(result.output[3]).includes('"done":true')) {
+      assert.match(String(result.output[3]), /"done":true,"tests":0,"fail":1/);
+      assert.fail("fabricated aggregate completion");
+    }
     assert.match(result.stderr, /missing test result/);
     assert.doesNotMatch(String(result.output[3]), /"done":true/);
   } finally {
@@ -136,6 +172,32 @@ test("the watchdog bounds a module before test registration", () => {
       assert.fail("discovery escaped the watchdog");
     }
     assert.ok(result.stderr.includes("TEST FILE TIMEOUT after 1s: " + stalled));
+    assert.equal(result.status, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a suite cleanup failure cannot pass with zero failed test cases", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "driver-suite-"));
+  try {
+    const file = path.join(root, "cleanup.test.mjs");
+    fs.writeFileSync(file, `
+      import { describe, it, after } from "node:test";
+      describe("cleanup suite", () => {
+        it("passed before cleanup", () => {});
+        after(() => { throw Error("cleanup witness"); });
+      });
+    `);
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", file], {
+      cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8", timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    assert.match(result.stdout, /passed before cleanup/);
+    assert.match(result.stdout, /cleanup witness/);
+    if (result.status === 0) assert.fail("suite cleanup failure reported success");
     assert.equal(result.status, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

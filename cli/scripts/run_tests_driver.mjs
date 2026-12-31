@@ -73,7 +73,9 @@ for (const type of ["test:pass", "test:fail"]) {
 stream.on("test:stdout", (e) => lastLines(e.message));
 stream.on("test:stderr", (e) => lastLines(e.message));
 stream.on("test:pass", (e) => lastLines(`ok ${e.name}`));
+let sawFailure = false;
 stream.on("test:fail", (e) => {
+  if (!e.todo && !e.skip) sawFailure = true;
   lastLines(`not ok ${e.name}`);
   if (e.details?.error?.failureType === "subtestsFailed") return;
   // The spec reporter buffers details until the final summary, which a later
@@ -100,7 +102,9 @@ output.on("end", () => {
     process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : [...remaining].join(", ")}\n`);
     return;
   }
-  const fail = counts.failed + counts.cancelled;
+  // Suite definition and cleanup errors can emit test:fail without a
+  // failed leaf test. Keep those failures visible to the parent as well.
+  const fail = counts.failed + counts.cancelled || Number(sawFailure);
   report({ done: true, tests: counts.tests, fail });
   process.stdout.write("", () => process.exit(fail ? 1 : 0));
 });
