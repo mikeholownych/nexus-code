@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runObservedScenario } from "./helpers/ec1_observed_scenario.js";
@@ -81,4 +82,57 @@ test("EC1 observes late close failures without publishing a second result", asyn
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closes, 1);
   assert.deepEqual(result, { status: "BLOCKED", reason: "adapter_timeout_cleanup_unconfirmed" });
+});
+
+test("NXE-C69", async () => {
+  const sink = channel("nexus.ec1.late_failure");
+  const events: unknown[] = [];
+  const collect = (event: unknown) => { events.push(event); };
+  sink.subscribe(collect);
+  try {
+    for (const stage of ["open", "late_close", "response", "close"]) {
+      const pending = Promise.withResolvers<never>();
+      const opening = Promise.withResolvers<void>();
+      const result = await runObservedScenario(scenario, async () => {
+        if (stage === "open") return pending.promise;
+        if (stage === "late_close") await opening.promise;
+        return {
+          invoke: () => stage === "response" ? pending.promise : 1,
+          snapshot: () => ({ state: scenario.finalState, effects: scenario.effects }),
+          close: () => stage === "response" ? undefined : pending.promise,
+        };
+      }, 30);
+      assert.equal(result.status, "BLOCKED");
+      const original = structuredClone(result);
+      opening.resolve();
+      pending.reject(Error("private adapter detail"));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(result, original);
+    }
+    assert.deepEqual(events, ["open_rejected", "late_close_rejected", "response_rejected", "close_rejected"], "NXE-C69");
+  } finally {
+    sink.unsubscribe(collect);
+  }
+});
+
+test("NXE-C70", async () => {
+  const pending = Promise.withResolvers<{ state: unknown; effects: unknown }>();
+  const events: unknown[] = [];
+  const collect = (event: unknown) => { events.push(event); };
+  const sink = channel("nexus.ec1.late_failure");
+  sink.subscribe(collect);
+  try {
+    const result = await runObservedScenario(scenario, () => ({
+      invoke: () => 1,
+      snapshot: () => pending.promise,
+      close: () => undefined,
+    }), 30);
+    assert.deepEqual(result, { status: "BLOCKED", reason: "adapter_timeout_cleanup_unconfirmed" });
+    let reads = 0;
+    pending.resolve({ get state() { reads++; return null; }, effects: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual({ reads, events }, { reads: 0, events: [] }, "NXE-C70");
+  } finally {
+    sink.unsubscribe(collect);
+  }
 });

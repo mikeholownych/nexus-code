@@ -1,4 +1,14 @@
-import { isDeepStrictEqual } from "node:util";
+import { channel } from "node:diagnostics_channel";
+import { isDeepStrictEqual, types } from "node:util";
+
+// Observers receive fixed codes only. Never publish adapter values or rejection details.
+const lateFailure = channel("nexus.ec1.late_failure");
+type Stage = "open" | "close" | "late_close" | "response";
+export function reportLateFailure(stage: Stage, error: unknown): void {
+  // Brand checks do not invoke untrusted getters or inspect the rejection message.
+  const suffix = types.isNativeError(error) ? "rejected" : "rejected_non_error";
+  lateFailure.publish(`${stage}_${suffix}`);
+}
 
 type Awaitable<T> = T | Promise<T>;
 export type ObservedSession = {
@@ -21,12 +31,21 @@ type Result = { status: "PASSED" | "FAILED" | "BLOCKED"; reason?: string; cleanu
 
 class Mismatch extends Error {}
 class Timeout extends Error {}
+const expired = new Timeout();
 
-async function bounded<T>(work: Promise<T>, ms: number, controller?: AbortController): Promise<T> {
+async function bounded<T>(work: Promise<T>, ms: number, stage: () => Stage, controller?: AbortController): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { controller?.abort(); reject(new Timeout()); }, ms);
+      timer = setTimeout(() => {
+        reject(expired);
+        // The race has settled. Observe late adapter failures without
+        // publishing payloads or changing the terminal outcome.
+        void work.catch(error => {
+          if (error !== expired) reportLateFailure(stage(), error);
+        });
+        controller?.abort();
+      }, ms);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -40,21 +59,23 @@ export async function runObservedScenario(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000)
     return { status: "BLOCKED", reason: "invalid_timeout" };
   const controller = new AbortController();
-  const ensureActive = () => { if (controller.signal.aborted) throw new Timeout(); };
+  const ensureActive = () => { if (controller.signal.aborted) throw expired; };
   let session: ObservedSession | undefined;
   let result: Result;
+  let openingStage: Stage = "open";
   const opening = Promise.resolve().then(async () => {
     const opened = await open(scenario.id, structuredClone(scenario.initialState),
       structuredClone(scenario.fault), controller.signal);
-    // A late opening is still closed. Its rejection is observed by bounded's race.
+    // Keep ownership of cleanup even after the opening deadline.
     if (controller.signal.aborted) {
+      openingStage = "late_close";
       await opened.close();
-      throw new Timeout();
+      throw expired;
     }
     return opened;
   });
   try {
-    session = await bounded(opening, timeoutMs, controller);
+    session = await bounded(opening, timeoutMs, () => openingStage, controller);
     const observe = async () => {
       for (const step of scenario.steps) {
         ensureActive();
@@ -64,10 +85,11 @@ export async function runObservedScenario(
       }
       ensureActive();
       const actual = await session!.snapshot();
+      ensureActive();
       if (!isDeepStrictEqual(actual.state, scenario.finalState) ||
           !isDeepStrictEqual(actual.effects, scenario.effects)) throw new Mismatch();
     };
-    await bounded(observe(), timeoutMs, controller);
+    await bounded(observe(), timeoutMs, () => "response", controller);
     result = { status: "PASSED" };
   } catch (error) {
     result = error instanceof Mismatch ? { status: "FAILED", reason: "observation_mismatch" }
@@ -75,7 +97,7 @@ export async function runObservedScenario(
   }
   controller.abort();
   if (session) {
-    try { await bounded(Promise.resolve().then(() => session!.close()), timeoutMs); }
+    try { await bounded(Promise.resolve().then(() => session!.close()), timeoutMs, () => "close"); }
     catch (error) {
       const cleanupReason = error instanceof Timeout ? "cleanup_timeout" : "cleanup_failed";
       result = result.status === "FAILED" ? { ...result, cleanupReason } : { status: "BLOCKED", reason: cleanupReason };

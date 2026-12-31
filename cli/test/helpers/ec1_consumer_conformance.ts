@@ -1,8 +1,7 @@
-import { channel } from "node:diagnostics_channel";
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual, types } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { compileConsumerSchemas } from "./ec1_schema_dialect.js";
-import { runObservedScenario, type ObservedScenario, type OpenObservedSession } from "./ec1_observed_scenario.js";
+import { reportLateFailure, runObservedScenario, type ObservedScenario, type OpenObservedSession } from "./ec1_observed_scenario.js";
 
 // Local test inventory identifiers. These are not EC-1 messages or error codes.
 export const REQUIRED_SCENARIOS = [
@@ -35,13 +34,6 @@ type Adapters = {
 class Unsupported extends Error {}
 class AsyncCleanupUnsupported extends Unsupported {}
 class AsyncResponseUnsupported extends Unsupported {}
-// Observers receive fixed codes only. Never publish adapter values or rejection details.
-const lateFailure = channel("nexus.ec1.late_failure");
-function reportLateFailure(stage: "open" | "close" | "late_close" | "response", error: unknown): void {
-  // Brand checks do not invoke untrusted getters or inspect the rejection message.
-  const suffix = types.isNativeError(error) ? "rejected" : "rejected_non_error";
-  lateFailure.publish(`${stage}_${suffix}`);
-}
 function requireSynchronous(value: unknown, onLateValue?: (value: unknown) => unknown): void {
   if (value !== null && (typeof value === "object" || typeof value === "function") &&
       typeof (value as { then?: unknown }).then === "function") {

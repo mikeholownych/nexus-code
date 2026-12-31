@@ -21,8 +21,13 @@ test("EC1 proposal binds source, complete inventory and canonical digest", () =>
   assert.equal(verifyContractProposal({ ...f.manifest, digest: "sha256:" + "0".repeat(64) }, f.files, f.source, f.pin), false);
   f.files.set("schemas/ec1/test.json", Buffer.from("[]"));
   assert.equal(verifyContractProposal(f.manifest, f.files, f.source, f.pin), false);
+});
+
+test("NXE-C68", () => {
+  const f = fixture();
+  assert.equal(verifyContractProposal(f.manifest, f.files, f.source, f.pin), true);
   f.files.set("extra.json", Buffer.from("{}"));
-  assert.equal(verifyContractProposal(f.manifest, f.files, f.source, f.pin), false);
+  assert.equal(verifyContractProposal(f.manifest, f.files, f.source, f.pin), false, "NXE-C68");
 });
 
 test("EC1 proposal rejects a recomputed file hash under the unchanged contract digest", () => {

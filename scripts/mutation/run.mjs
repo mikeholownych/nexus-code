@@ -15,7 +15,7 @@ const required = [
   ...Array.from({ length: 9 }, (_, i) => "A" + String(i + 1).padStart(2, "0")),
   ...Array.from({ length: 6 }, (_, i) => "R" + String(i + 1).padStart(2, "0")),
   "A11", "A12", "E01", "E02", "E04",
-  ...Array.from({ length: 67 }, (_, i) => "C" + String(i + 1).padStart(2, "0")),
+  ...Array.from({ length: 70 }, (_, i) => "C" + String(i + 1).padStart(2, "0")),
 ];
 const future = ["A10", "E03", "E05"];
 function git(...args) { return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).trim(); }
@@ -53,11 +53,11 @@ try {
   if (args.length && !diagnostic) throw Error("Only --diagnostic ID is supported");
   const { rows, digest } = validateRegistry();
   const commit = git("rev-parse", "HEAD");
-  if (git("status", "--porcelain", "--untracked-files=no", "--", "scripts/mutation", "cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"))
+  if (git("status", "--porcelain", "--untracked-files=no", "--", "scripts/mutation", "cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/test/ec1_async_scenario.test.ts", "cli/test/ec1_contract_proposal.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"))
     throw Error("Commit tracked changes before qualification");
   if (diagnostic && !required.includes(diagnostic)) throw Error("Unknown diagnostic ID");
   temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-mutation-source-"));
-  const inputs = ["cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"];
+  const inputs = ["cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/test/ec1_async_scenario.test.ts", "cli/test/ec1_contract_proposal.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"];
   const listing = execFileSync("git", ["ls-tree", "-r", "-z", commit, "--", ...inputs], { cwd: root, encoding: "utf8" });
   const files = listing.split("\0").filter(Boolean).map(line => {
     const match = /^100(?:644|755) blob [a-f0-9]+\t(.+)$/.exec(line);

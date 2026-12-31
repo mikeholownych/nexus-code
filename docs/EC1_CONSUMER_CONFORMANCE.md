@@ -55,8 +55,15 @@ no network fetch or extraction path. Reproduce with a directory containing
 the listed source files.
 
 ```sh
+(
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
+export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
 cd cli
-node --import tsx test/ec1_proposal_audit.ts <proposal-source-directory>
+node --import tsx test/ec1_proposal_audit.ts "${PROPOSAL_DIR:?Set an absolute proposal directory}"
+)
 ```
 
 Ajv 8.21.0 and ajv-formats 3.0.1 are pinned test dependencies. The validator

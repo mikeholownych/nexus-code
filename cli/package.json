@@ -69,8 +69,8 @@
     "access": "public"
   },
   "overrides": {
-    "glob": "^14.0.9",
-    "minimatch": "^11.0.12"
+    "glob": "15.0.20",
+    "minimatch": "^11.0.31"
   },
   "files": [
     "bin/",
