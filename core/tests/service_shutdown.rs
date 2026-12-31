@@ -73,7 +73,7 @@ fn cancel_starting_service(disconnect: bool) {
     // Install the trap and publish readiness using only shell builtins. TERM
     // can end a sleep, so keep the leader alive through the escalation grace.
     let script = r#"
-trap 'printf T >>terms' TERM
+trap 'printf T >>terms; sleep 4' TERM
 printf '%s' "$$" >ready
 for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
 "#;
@@ -126,6 +126,22 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         true
     });
     assert!(reaped, "startup service PID still present after shutdown");
+    // The TERM handler leaves a child running longer than this deadline.
+    // Killing only its shell would otherwise satisfy the PID assertion.
+    let group_gone = await_reap(Duration::from_secs(1), || {
+        if unsafe { libc::killpg(pid, 0) } == 0 {
+            return false;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        true
+    });
+    assert!(
+        group_gone,
+        "startup service group still present after shutdown"
+    );
     println!("startup service reaped before reply checks");
     if !disconnect {
         let mut replies = Vec::new();

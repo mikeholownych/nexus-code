@@ -1,4 +1,4 @@
-"""Offline duplicate-cancel control. Add --reap for the EOF visibility control. Run from a trusted checkout with a full HEAD SHA."""
+"""Offline duplicate-cancel control. Use --reap for EOF visibility or --group for descendant cleanup. Run from a trusted checkout with a full HEAD SHA."""
 import hashlib
 import json
 import os
@@ -21,7 +21,10 @@ REAP_TEST = "startup_reap_requires_pid_disappearance"
 REAP_MARKER = "still-visible service was sampled only once"
 
 
-def probe(root, reap=False):
+GROUP_MARKER = "startup service group still present after shutdown"
+
+
+def probe(root, reap=False, group=False):
     test = REAP_TEST if reap else TEST
     with tempfile.TemporaryDirectory() as home:
         env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
@@ -31,19 +34,20 @@ def probe(root, reap=False):
         for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"):
             if key in os.environ:
                 env[key] = os.environ[key]
-        result = subprocess.run(["cargo", "test", "--offline", "--locked", "--manifest-path",
+        result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
+                                 "--proc", "/proc", "--chdir", str(root), "--", "cargo", "test", "--offline", "--locked", "--manifest-path",
                                  "core/Cargo.toml", "--test", "service_shutdown", "--", "--exact", test],
                                 cwd=root, env=env, capture_output=True, text=True, timeout=900)
         lines = result.stdout.splitlines()
         if (result.returncode == 0 and lines.count(f"test {test} ... ok") == 1
                 and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines)):
             return "PASS"
-        if reap and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
-                and lines.count(REAP_MARKER) == 1
+        if (reap or group) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
+                and lines.count(GROUP_MARKER if group else REAP_MARKER) == 1
                 and sum("panicked at " in line for line in lines) == 1
                 and any(line.startswith("test result: FAILED. 0 passed; 1 failed; 0 ignored;") for line in lines)):
-            return REAP_MARKER
-        if not reap and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
+            return GROUP_MARKER if group else REAP_MARKER
+        if not (group or reap) and (result.returncode == 101 and lines.count(f"test {test} ... FAILED") == 1
                 and lines.count("startup service reaped before reply checks") == 1
                 and lines.count("assertion `left == right` failed: " + MARKER) == 1
                 and lines.count("  left: Bool(false)") == 1 and lines.count(" right: true") == 1
@@ -54,12 +58,17 @@ def probe(root, reap=False):
 
 
 def qualify(pin, mode=None):
-    if mode not in (None, "--reap"):
+    if mode not in (None, "--reap", "--group"):
         raise ValueError("unknown control")
     reap = mode == "--reap"
     anchor = b"if start.elapsed() >= limit {" if reap else ANCHOR
     defect = b"if start.elapsed() >= limit || true {" if reap else DEFECT
     marker = REAP_MARKER if reap else MARKER
+    group = mode == "--group"
+    if group:
+        anchor = b"if alive(pgid) {\n                unsafe { libc::killpg(pgid, libc::SIGKILL) };"
+        defect = anchor.replace(b"killpg(", b"kill(")
+        marker = GROUP_MARKER
     script = Path(__file__).read_bytes()
     if (git("rev-parse", "HEAD").decode().strip() != pin
             or git("show", pin + ":scripts/mutation/service_shutdown.py") != script):
@@ -72,17 +81,17 @@ def qualify(pin, mode=None):
         if original.count(anchor) != 1:
             raise ValueError("ambiguous mutation")
         mutant = original.replace(anchor, defect)
-        baseline = probe(root, reap)
+        baseline = probe(root, reap, group)
         if baseline != "PASS":
             raise RuntimeError("unhealthy baseline")
         try:
             source.write_bytes(mutant)
-            result = probe(root, reap)
+            result = probe(root, reap, group)
             if source.read_bytes() != mutant:
                 raise RuntimeError("mutation drift")
         finally:
             source.write_bytes(original)
-            restored = probe(root, reap)
+            restored = probe(root, reap, group)
             if restored != baseline or source.read_bytes() != original:
                 raise RuntimeError("restoration failed")
         def digest(data):
