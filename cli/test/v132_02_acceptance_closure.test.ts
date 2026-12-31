@@ -19,6 +19,35 @@ import { driveOperation, OperationStore } from "../src/core/operation_runner.js"
 
 const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+function publishPartialMarker(file: string, chunk: string, write: (file: string, content: string) => void): void {
+  const temporary = file + ".tmp";
+  try {
+    write(temporary, chunk);
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+test("V132-02: a partially written streaming marker is never visible", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-marker-publication-"));
+  const marker = path.join(root, "partial.marker");
+  try {
+    publishPartialMarker(marker, "complete", (file, content) => {
+      fs.writeFileSync(file, content.slice(0, 2));
+      assert.equal(fs.existsSync(marker), false, "observers must not see incomplete marker contents");
+      fs.appendFileSync(file, content.slice(2));
+    });
+    assert.equal(fs.readFileSync(marker, "utf8"), "complete");
+    const failed = marker + ".failed";
+    assert.throws(() => publishPartialMarker(failed, "incomplete", (file, content) => {
+      fs.writeFileSync(file, content);
+      throw new Error("interrupted write");
+    }), /interrupted write/);
+    assert.deepEqual(fs.readdirSync(root), ["partial.marker"]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (const b of buf) {
@@ -383,6 +412,7 @@ test("V132-02: mid-stream SIGKILL across all 4 native streaming adapters recover
         import { LocalLlmClient } from "./src/client.js";
         import { setOperatorProviders } from "./src/providers.js";
         import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+        ${publishPartialMarker.toString()}
         setOperatorProviders([{
           id: process.env.TEST_PROVIDER_ID,
           label: process.env.TEST_PROVIDER_ID,
@@ -399,7 +429,7 @@ test("V132-02: mid-stream SIGKILL across all 4 native streaming adapters recover
           executor: { run: async () => {
             await new LocalLlmClient({ model: "m", endpoint: process.env.TEST_GATEWAY, apiKey: "test-key", provider: process.env.TEST_PROVIDER_ID })
               .chatCompletionStream([{ role: "user", content: "hello" }], [], (chunk) => {
-                fs.writeFileSync(process.env.TEST_PARTIAL_MARKER, chunk);
+                publishPartialMarker(process.env.TEST_PARTIAL_MARKER, chunk, fs.writeFileSync);
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
               });
             return { kind: "completed", summary: "unreachable", outcome: "NOT_REQUIRED" };
