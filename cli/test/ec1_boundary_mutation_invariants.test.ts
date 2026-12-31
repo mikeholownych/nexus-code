@@ -402,3 +402,20 @@ test("NXE-C66", async () => {
     "async_cleanup_unsupported");
   assert.deepEqual(events, ["close_rejected_non_error"], "NXE-C66");
 });
+
+test("NXE-C67", async () => {
+  const { checkProposalSchema } = await import("./ec1_proposal_d598_audit.js");
+  const validators = compileConsumerSchemas(new Map(["header.json", "request.json"].map(name => [name, {
+    type: "object", required: ["protocol_version", "message_id"],
+    properties: { protocol_version: { const: "1" }, message_id: { type: "string" } },
+  }])));
+  for (const name of ["header.json", "request.json"]) {
+    const validate = validators.get(name)!;
+    const negative = { protocol_version: "2", message_id: "ok" };
+    assert.equal(checkProposalSchema(validate, { ...negative, protocol_version: "1" }, false), true);
+    assert.equal(checkProposalSchema(validate, negative, true), true);
+    assert.equal(negative.protocol_version, "2");
+    assert.equal(checkProposalSchema(validate, { protocol_version: "1", message_id: 42 }, true), false);
+    assert.equal(checkProposalSchema(validate, { ...negative, message_id: 42 }, true), false, "NXE-C67");
+  }
+});

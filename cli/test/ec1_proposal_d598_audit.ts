@@ -1,3 +1,4 @@
+import type { ValidateFunction } from "ajv";
 // Read only immutable Git objects. Never execute code from the proposal.
 // Usage: node --import tsx test/ec1_proposal_d598_audit.ts <public Git clone> [d598|49df]
 import { execFileSync, spawnSync } from "node:child_process";
@@ -16,6 +17,17 @@ export function checkProposalFixtureBindings(review: string, category: string, s
   return (operation !== "write_artifact" || validArtifactContent(request)) &&
     (operation !== "submit_job" || validPreviousSubmission(category, state, request)) &&
     validLeaseFixture(category, state, request);
+}
+
+export function checkProposalSchema(validate: ValidateFunction, value: Record<string, unknown>,
+  incompatible: boolean): boolean {
+  const valid = Boolean(validate(value));
+  if (!expectedSchemaResult(valid, validate.errors, incompatible)) return false;
+  if (!incompatible) return true;
+  // Ajv stops at the first fault. Repair only the version on a copy so any
+  // independent fault still fails, and digest checks see the original bytes.
+  const supported = validate.errors?.[0]?.params.allowedValue;
+  return typeof supported === "string" && validate({ ...value, protocol_version: supported });
 }
 
 function auditProposal() {
@@ -75,11 +87,10 @@ function auditProposal() {
       if (!matchingOperation(step.operation, request)) throw Error("Operation and message type disagree");
       const header = Object.fromEntries(Object.entries(request).filter(([k]) => Object.hasOwn(envelope.properties, k)));
       const candidate = request.candidate_manifest as Record<string, unknown> | undefined;
-      const valid = Boolean(validate(request));
-      const schemaExpected = expectedSchemaResult(valid, validate.errors, f.category === "incompatibility");
+      const incompatible = f.category === "incompatibility";
+      const schemaExpected = checkProposalSchema(validate, request, incompatible);
       const validateHeader = validators.get("protocol-envelope.schema.json")!;
-      const headerValid = Boolean(validateHeader(header));
-      const envelopeExpected = expectedSchemaResult(headerValid, validateHeader.errors, f.category === "incompatibility");
+      const envelopeExpected = checkProposalSchema(validateHeader, header, incompatible);
       results.push({ fixture: p.split("/").at(-1)!, operation: step.operation,
         schema: schemaExpected, envelope: envelopeExpected,
         digest: request.request_digest === hash(without(request, ["request_digest", "invocation_id", "correlation_id"])),
