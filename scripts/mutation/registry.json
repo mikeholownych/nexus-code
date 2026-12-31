@@ -1290,5 +1290,18 @@
     "name": "NXE-C66",
     "marker": "NXE-C66",
     "description": "Misclassify non-Error adapter rejections as Error instances"
+  },
+  {
+    "id": "C67",
+    "critical": true,
+    "file": "cli/test/ec1_proposal_d598_audit.ts",
+    "before": "validate({ ...value, protocol_version: supported })",
+    "after": "true",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C67",
+    "marker": "NXE-C67",
+    "description": "Accept another invalid field masked by the protocol version mismatch"
   }
 ]
