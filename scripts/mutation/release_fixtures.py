@@ -18,7 +18,7 @@ ROWS = [
      "=== current) complete(e.file);", "run_tests_timeout_diagnostics.test.ts",
      "the watchdog retains a passing file through exit cleanup", "exit cleanup time charged to successor"),
     ("worktree-notification", "../src/agent.ts", "turnResult = error.result;", "",
-     "turn_deadline_abort.test.ts", "notification failure respects the worktree task boundary",
+     "turn_deadline_abort.test.ts", "notification failure discards a clean worktree at settlement",
      "published worktree was retained"),
     ("tdd-notification", "../src/agent.ts", "if (this.config.tdd) throw new Error(", "if (false) throw new Error(",
      "turn_deadline_abort.test.ts", "notification failure respects the tdd task boundary",

@@ -317,3 +317,35 @@ for (const mode of ["worktree", "tdd"] as const) {
     }
   });
 }
+
+test("notification failure discards a clean worktree at settlement", async t => {
+  // The end-to-end worktree case above covers sandbox admission. Exercise the
+  // finalizer independently in namespaces where root-owned tools appear unmapped.
+  const { ApplicationCore } = await import("../src/core/app.js");
+  const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+  const workspace = makeRepo();
+  const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+    temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto" });
+  const agent = app.getAgent();
+  t.after(async () => {
+    app.shutdown();
+    await gateway.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+  let checkout: string | undefined;
+  t.mock.method(agent.getUi(), "turnSummary", () => {
+    const wt = (agent as any).worktreeManager.createWorktree(agent.getTaskId());
+    checkout = wt.worktreePath;
+    assert.ok(checkout && fs.existsSync(checkout));
+    agent.getConfig().worktree = true;
+    (agent as any).activeWorktree = { ...wt, kind: "task" };
+    (agent as any).originalWorkspace = workspace;
+    throw Error("notice failed");
+  });
+  const result = await app.runTask("Finish now", {});
+  assert.match(result.error ?? "", /notice failed/);
+  assert.equal(result.turn?.execution, "COMPLETED");
+  assert.ok(checkout);
+  assert.equal(fs.existsSync(checkout), false, "published worktree was retained");
+  assert.equal(!!agent.getActiveWorktree(), false);
+});
