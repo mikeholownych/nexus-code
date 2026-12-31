@@ -49,8 +49,10 @@ const reportDuration = (file) => {
 // A registered test can use its own filename as its name. Only a bare
 // script finishes with the file wrapper as its sole dequeue.
 let dequeues;
+let summarized;
 const begin = (file) => {
   dequeues = 0;
+  summarized = false;
   current = file;
   activeTest = undefined;
   startedAt = Date.now();
@@ -101,7 +103,12 @@ stream.on("test:fail", (e) => {
 let counts;
 stream.on("test:summary", (e) => {
   if (!e.file) counts = e.counts;
-  else complete(e.file);
+  else if (path.resolve(e.file) === current) summarized = true;
+});
+// The child can still be in its exit handlers after its summary. Only
+// the subsequent wrapper completion releases the serial file slot.
+stream.on("test:complete", (e) => {
+  if (summarized && e.nesting === 0 && e.name === e.file) complete(e.file);
 });
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });
