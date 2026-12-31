@@ -53,17 +53,21 @@ try {
   if (args.length && !diagnostic) throw Error("Only --diagnostic ID is supported");
   const { rows, digest } = validateRegistry();
   const commit = git("rev-parse", "HEAD");
-  if (git("status", "--porcelain", "--untracked-files=no", "--", "scripts/mutation", "cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/test/ec1_async_scenario.test.ts", "cli/test/ec1_contract_proposal.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"))
+  const inputs = ["cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/test/ec1_async_scenario.test.ts", "cli/test/ec1_schema_dialect.test.ts", "cli/test/ec1_contract_proposal.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"];
+  if (git("status", "--porcelain", "--untracked-files=no", "--", "scripts/mutation", ...inputs))
     throw Error("Commit tracked changes before qualification");
   if (diagnostic && !required.includes(diagnostic)) throw Error("Unknown diagnostic ID");
   temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-mutation-source-"));
-  const inputs = ["cli/src", "cli/test/helpers", "cli/test/nxe_mutation_invariants.test.ts", "cli/test/ec1_mutation_invariants.test.ts", "cli/test/ec1_boundary_mutation_invariants.test.ts", "cli/test/ec1_proposal_d598_audit.ts", "cli/test/ec1_v2_inventory.test.ts", "cli/test/ec1_async_scenario.test.ts", "cli/test/ec1_contract_proposal.test.ts", "cli/package.json", "cli/package-lock.json", "cli/tsconfig.json"];
   const listing = execFileSync("git", ["ls-tree", "-r", "-z", commit, "--", ...inputs], { cwd: root, encoding: "utf8" });
   const files = listing.split("\0").filter(Boolean).map(line => {
     const match = /^100(?:644|755) blob [a-f0-9]+\t(.+)$/.exec(line);
     if (!match) throw Error("Non-regular snapshot entry");
     return match[1];
   });
+  for (const row of rows) {
+    if (row.status !== "future" && (!files.includes(row.test) || !files.includes(row.file)))
+      throw Error("Missing pinned mutation input for " + row.id);
+  }
   const archive = execFileSync("git", ["archive", "--format=tar", commit, "--", ...inputs],
     { cwd: root, maxBuffer: 128 * 1024 * 1024 });
   execFileSync("tar", ["-xf", "-", "-C", temp], { input: archive });

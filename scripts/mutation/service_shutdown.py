@@ -35,7 +35,7 @@ def probe(root, reap=False, group=False):
             if key in os.environ:
                 env[key] = os.environ[key]
         result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
-                                 "--proc", "/proc", "--chdir", str(root), "--", "cargo", "test", "--offline", "--locked", "--manifest-path",
+                                 "--proc", "/proc", "--dev", "/dev", "--chdir", str(root), "--", "cargo", "test", "--offline", "--locked", "--manifest-path",
                                  "core/Cargo.toml", "--test", "service_shutdown", "--", "--exact", test],
                                 cwd=root, env=env, capture_output=True, text=True, timeout=900)
         lines = result.stdout.splitlines()

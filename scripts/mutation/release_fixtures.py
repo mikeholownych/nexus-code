@@ -137,7 +137,7 @@ def run(root, file, name):
                    XDG_STATE_HOME=home + "/state", XDG_CACHE_HOME=home + "/cache",
                    XDG_DATA_HOME=home + "/data", NEXUS_STATE_DIR=home + "/nexus")
         result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
-            "--proc", "/proc", "--chdir", str(root / "cli"), "--", "node", "--import", "tsx", "--test",
+            "--proc", "/proc", "--dev", "/dev", "--chdir", str(root / "cli"), "--", "node", "--import", "tsx", "--test",
             "--test-reporter=../scripts/mutation/reporter.mjs", "--test-name-pattern",
             "^" + re.escape(name) + "$", "test/" + file], cwd=root / "cli", env=env,
             text=True, capture_output=True, timeout=90)
