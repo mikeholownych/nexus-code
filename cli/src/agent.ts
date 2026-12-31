@@ -548,6 +548,8 @@ export class AutonomousAgent {
     step: number;
     currentTool?: string;
     cancelRequestedAt?: string;
+    /** A terminal result is visible, even if its synchronous observers have not returned. */
+    resultPublished?: boolean;
     /** Tool that was executing when the stop request arrived (cannot be force-stopped). */
     toolInFlightAtCancel?: string;
     onConfirm?: ConfirmHandler;
@@ -6908,11 +6910,11 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * dispatch is admitted for the active turn. A command already running is ended by the runner (its whole process
    * group, through the bridge's turn signal) and awaited until it settles; background processes earlier commands of
    * this session left running are ended too (REQ-AGT-109).
-   * Returns false when no turn is active or cancellation was already requested.
+   * Returns false when idle, after terminal publication, or when cancellation was already requested.
    */
   public requestCancel(reason: string = "operator"): boolean {
     const turn = this.activeTurn;
-    if (!turn || turn.cancelRequestedAt) return false;
+    if (!turn || turn.cancelRequestedAt || turn.resultPublished) return false;
     turn.cancelRequestedAt = new Date().toISOString();
     this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("stop", "session", { reason, phase: turn.phase, step: turn.step }));
     if (turn.phase === "tool") turn.toolInFlightAtCancel = turn.currentTool;
