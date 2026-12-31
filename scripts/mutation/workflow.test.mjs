@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 const read = name => fs.readFileSync(new URL("../../.github/workflows/" + name, import.meta.url), "utf8");
 function job(text, name) {
@@ -17,8 +20,9 @@ test("critical mutation qualification is required by the aggregate", () => {
   assert.match(mutation, throwawayHome);
   assert.doesNotMatch(mutation, /continue-on-error|^    if:/m);
   assert.match(aggregate, /^    needs: .*critical-mutation/m);
+  assert.match(mutation, /run: node scripts\/mutation\/ci_run\.mjs/);
   assert.match(aggregate, /MUTATION_RESULT: \$\{\{ needs\.critical-mutation\.result \}\}/);
-  assert.match(aggregate, /test "\$MUTATION_RESULT" = success/);
+  assert.match(aggregate, /run: node scripts\/ci\/macos_policy\.mjs enforce-aggregate/);
   assert.doesNotMatch(aggregate, /continue-on-error/);
 });
 test("scheduled qualification runs the complete gate on both supported Node versions", () => {
@@ -26,6 +30,36 @@ test("scheduled qualification runs the complete gate on both supported Node vers
   assert.match(scheduled, /schedule:/);
   assert.match(scheduled, /node: \[22, 24\]/);
   assert.match(scheduled, /run: node scripts\/mutation\/run\.mjs/);
+  assert.match(scheduled, /run: node scripts\/mutation\/ci_run\.mjs/);
   assert.match(scheduled, throwawayHome);
   assert.doesNotMatch(scheduled, /continue-on-error|--diagnostic/);
+});
+
+test("dispatch validates workflow pins even when the selected ref predates the tests", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-"));
+  const options = { cwd: repo, encoding: "utf8", env: { HOME: repo, PATH: process.env.PATH, TMPDIR: repo,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } };
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", ...args], options);
+  try {
+    git("init", "-q");
+    git("commit", "-qm", "older ref", "--allow-empty");
+    const files = ["cli/test/macos_ci.test.ts", "cli/test/release_workflow_parity.test.ts"];
+    for (const file of [...files, "scripts/ci/macos_policy.test.mjs", "scripts/check_npm_publish_guard.mjs",
+      ".github/workflows/ci.yml", "scripts/mutation/ci_verdict.mjs", "cli/package.json"]) {
+      const target = path.join(repo, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.endsWith(".json") ? "{}" : "console.log(" + JSON.stringify("executed " + file) + ");");
+    }
+    git("add", ".");
+    git("commit", "-qm", "workflow revision");
+    options.env.GITHUB_SHA = git("rev-parse", "HEAD").trim();
+    git("checkout", "-q", "--detach", "HEAD^");
+    assert.equal(fs.existsSync(path.join(repo, "cli")), false);
+    const step = job(read("ci.yml"), "linux-preflight").split("Validate the macOS and release workflow pins\n        run: |\n")[1];
+    assert.ok(step);
+    const output = execFileSync("bash", ["-eo", "pipefail", "-c", step], options);
+    for (const file of files) assert.ok(output.includes("executed " + file), file);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
