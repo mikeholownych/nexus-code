@@ -63,7 +63,7 @@ fn cancel_starting_service(disconnect: bool) {
     // can end a sleep, so keep the leader alive through the escalation grace.
     let script = r#"
 trap 'printf T >>terms' TERM
-: >ready
+printf '%s' "$$" >ready
 for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
 "#;
     let request = json!({"id": 1, "method": "run_command", "params": {
@@ -71,16 +71,41 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         "background": true, "service_name": "starting"
     }});
     writeln!(input, "{request}").unwrap();
-    wait_for("the service to start", || dir.join("ready").exists());
+    wait_for("the service to start", || {
+        fs::metadata(dir.join("ready")).is_ok_and(|m| m.len() > 0)
+    });
     let cancel = |id| json!({"id":id,"method":"cancel","params":{"request_id":1}});
     writeln!(input, "{}", cancel(2)).unwrap();
     wait_for("the first TERM", || {
         fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0)
     });
+    // Let the worker finish escalation and reap the service before any reply
+    // assertion can unwind the fixture and kill the worker.
+    let mut lines = Vec::new();
     if !disconnect {
         writeln!(input, "{}", cancel(3)).unwrap();
+        lines.extend(output.lines().take(3));
+    }
+    drop(input);
+    wait_for("the worker to exit", || {
+        cleanup.worker.try_wait().unwrap().is_some()
+    });
+    assert!(cleanup.worker.wait().unwrap().success());
+    let pid: libc::pid_t = fs::read_to_string(dir.join("ready"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // Signal zero only checks existence. Never signal a PID read from disk.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    println!("startup service reaped before reply checks");
+    if !disconnect {
         let mut replies = Vec::new();
-        for line in output.lines().take(3) {
+        for line in lines {
             let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if reply["id"] == 3 {
                 assert_eq!(
@@ -99,11 +124,6 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         replies.sort_unstable();
         assert_eq!(replies, [1, 2, 3]);
     }
-    drop(input);
-    wait_for("the worker to exit", || {
-        cleanup.worker.try_wait().unwrap().is_some()
-    });
-    assert!(cleanup.worker.wait().unwrap().success());
     assert_eq!(fs::read(dir.join("terms")).unwrap(), b"T");
 }
 

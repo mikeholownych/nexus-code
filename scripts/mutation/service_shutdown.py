@@ -34,6 +34,7 @@ def probe(root):
                 and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines)):
             return "PASS"
         if (result.returncode == 101 and lines.count(f"test {TEST} ... FAILED") == 1
+                and lines.count("startup service reaped before reply checks") == 1
                 and lines.count("assertion `left == right` failed: " + MARKER) == 1
                 and lines.count("  left: Bool(false)") == 1 and lines.count(" right: true") == 1
                 and sum("panicked at " in line for line in lines) == 1
