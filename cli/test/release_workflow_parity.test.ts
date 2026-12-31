@@ -372,3 +372,13 @@ test("the publish guard still sees a publish step after an indented comment, beh
     assert.match(checkPublishGuard(fixture).join("\n"), /actions.*--ignore-scripts/, "composite actions are scanned");
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
 });
+
+test("release notes survive version-only promotion", () => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const stable = version.replace(/-rc\.\d+$/, "");
+  for (const tag of new Set([version, stable])) {
+    const notes = path.join(root, "docs", "releases", `v${tag}.md`);
+    assert.ok(fs.lstatSync(notes, { throwIfNoEntry: false })?.isFile(), "missing release notes for version-only promotion");
+    assert.ok(fs.readFileSync(notes, "utf8").trim().length > 0, "release notes are empty");
+  }
+});
