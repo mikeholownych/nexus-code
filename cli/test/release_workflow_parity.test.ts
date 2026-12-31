@@ -65,7 +65,7 @@ test("every job that runs the CLI suite prepares the same evaluator environment 
     );
     assert.equal(job.includes(WHOLE_SUITE), kind === "whole", `${jobName} runs the ${kind === "whole" ? "whole suite in one step" : "suite by shard"}`);
     const suite = suiteStep(job, jobName);
-    if (kind === "whole") assert.equal(suite.timeoutMinutes, 45, `${jobName} bounds the whole suite to 45 minutes`);
+    if (kind === "whole") assert.equal(suite.timeoutMinutes, 90, `${jobName} bounds the whole suite to 90 minutes`);
     else assert.ok(suite.timeoutMinutes <= 45, `${jobName} bounds a shard no more loosely than the whole suite`);
     const positions = REQUIRED_EVALUATOR_SETUP.map((step) => {
       const position = job.indexOf(step);
@@ -180,20 +180,17 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, critical-mutation, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[linux-preflight, test-gates, test-shard, diff-coverage, critical-mutation, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
+  assert.match(aggregate, /PREFLIGHT_RESULT: \$\{\{ needs\.linux-preflight\.result \}\}/);
   assert.match(aggregate, /GATES_RESULT: \$\{\{ needs\.test-gates\.result \}\}/);
   assert.match(aggregate, /SHARDS_RESULT: \$\{\{ needs\.test-shard\.result \}\}/);
   assert.match(aggregate, /MUTATION_RESULT: \$\{\{ needs\.critical-mutation\.result \}\}/);
-  assert.match(aggregate, /^ {10}test "\$MUTATION_RESULT" = success$/m);
   assert.match(aggregate, /COVERAGE_RESULT: \$\{\{ needs\.diff-coverage\.result \}\}/);
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
-  assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
-  assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
-  assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
-  assert.match(aggregate, /^ {12}success\/skipped\/skipped \| abandoned\/success\/skipped \| abandoned\/abandoned\/success\) ;;$/m);
+  assert.match(aggregate, /run: node scripts\/ci\/macos_policy\.mjs enforce-aggregate/);
   const coverage = jobSection(ci, "diff-coverage");
   assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
   assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
@@ -206,7 +203,7 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const ci = read("ci.yml");
   assert.match(ci, /^concurrency:\n {2}group: ci-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('run-\{0\}', github\.run_id\) \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   const names = [...ci.slice(ci.indexOf("\njobs:")).matchAll(/^ {2}([a-zA-Z0-9_-]+):$/gm)].map((match) => match[1]);
-  assert.deepEqual(names, ["test-gates", "test-shard", "macos-arm64", "macos-arm64-retry-1", "macos-arm64-retry-2", "critical-mutation", "test-matrix", "linux-x86_64", "diff-coverage"]);
+  assert.deepEqual(names, ["linux-preflight", "test-gates", "test-shard", "macos-arm64", "macos-arm64-proof-1", "macos-arm64-retry-1", "macos-arm64-proof-2", "macos-arm64-retry-2", "critical-mutation", "test-matrix", "linux-x86_64", "diff-coverage"]);
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
   const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*(?:\n {10}ref: [^\n]+)?\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
@@ -374,4 +371,14 @@ test("the publish guard still sees a publish step after an indented comment, beh
     fs.writeFileSync(path.join(fixture, ".github", "actions", "pub", "action.yml"), "runs:\n  using: composite\n  steps:\n    - run: npm publish --ignore-scripts\n      shell: bash\n");
     assert.match(checkPublishGuard(fixture).join("\n"), /actions.*--ignore-scripts/, "composite actions are scanned");
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("release notes survive version-only promotion", () => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const stable = version.replace(/-rc\.\d+$/, "");
+  for (const tag of new Set([version, stable])) {
+    const notes = path.join(root, "docs", "releases", `v${tag}.md`);
+    assert.ok(fs.lstatSync(notes, { throwIfNoEntry: false })?.isFile(), "missing release notes for version-only promotion");
+    assert.ok(fs.readFileSync(notes, "utf8").trim().length > 0, "release notes are empty");
+  }
 });
