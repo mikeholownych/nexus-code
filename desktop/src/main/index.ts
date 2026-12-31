@@ -1,0 +1,159 @@
+import { app, BrowserWindow, dialog, ipcMain, session as electronSession, type IpcMainInvokeEvent } from "electron";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { Session } from "./session.js";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import { importAlias } from "../ssh/aliases.js";
+import { ProfileStore, profileSchema, scanHostKey, fingerprint } from "../ssh/profiles.js";
+import { DesktopError } from "../contracts/protocol.js";
+
+const smoke = process.env.NEXUS_DESKTOP_SMOKE === "1" && process.argv.includes("--nexus-desktop-smoke");
+if (smoke && process.env.NEXUS_DESKTOP_SMOKE_ROOT && path.isAbsolute(process.env.NEXUS_DESKTOP_SMOKE_ROOT))
+  app.setPath("userData", process.env.NEXUS_DESKTOP_SMOKE_ROOT);
+
+const windows = new Map<number, { window: BrowserWindow; session: Session; profile?: string }>();
+const page = path.join(__dirname, "renderer.html");
+const profileId = z.string().uuid();
+let profiles: ProfileStore;
+function sshTool(name: "ssh" | "ssh-keyscan"): string {
+  // Never search a workspace-controlled PATH for security-sensitive executables.
+  if (process.platform === "win32") return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "OpenSSH", name + ".exe");
+  return "/usr/bin/" + name;
+}
+function createWindow(): void {
+  const window = new BrowserWindow({
+    width: 1200, height: 800, minWidth: 700, minHeight: 480,
+    webPreferences: { preload: path.join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
+  });
+  const id = window.webContents.id;
+  const owned = new Session(() => { if (!window.isDestroyed()) window.webContents.send("workspace.disconnected"); });
+  windows.set(id, { window, session: owned });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", e => e.preventDefault());
+  window.webContents.on("will-attach-webview", e => e.preventDefault());
+  window.on("closed", () => { windows.delete(id); void owned.close(); });
+  void window.loadFile(page);
+  if (smoke) {
+    window.webContents.once("did-finish-load", () => {
+      void window.webContents.executeJavaScript("document.querySelector('main') !== null").then(async ready => {
+        if (!ready) throw new Error("Renderer did not load");
+        const probe = new Session();
+        const os = await import("node:os");
+        const fs = await import("node:fs/promises");
+        const temp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus smoke "));
+        try { await probe.local(temp); } finally { await probe.close(); await fs.rm(temp, { recursive: true, force: true }); }
+        console.log("NEXUS_DESKTOP_SMOKE_OK"); app.quit();
+      }).catch(() => { app.exit(1); });
+    });
+  }
+}
+function owner(event: IpcMainInvokeEvent) {
+  const entry = windows.get(event.sender.id);
+  let file = "";
+  try { file = fileURLToPath(event.senderFrame?.url ?? ""); } catch { /* invalid URL */ }
+  if (!entry || event.senderFrame !== event.sender.mainFrame || file !== page) throw new Error("Unauthorized sender");
+  return entry;
+}
+function handle(name: string, fn: (entry: ReturnType<typeof owner>, arg: unknown) => Promise<unknown> | unknown): void {
+  ipcMain.handle(name, async (event, arg: unknown) => {
+    try { return { ok: true, value: await fn(owner(event), arg) }; }
+    catch (e) { return { ok: false, error: e instanceof DesktopError ? e.reason : "unavailable" }; }
+  });
+}
+async function disconnectProfiles(id: string): Promise<void> {
+  const all = await profiles.list();
+  const affected = new Set([id, ...all.filter(p => p.jumpId === id).map(p => p.id)]);
+  for (const w of windows.values()) if (w.profile && affected.has(w.profile)) {
+    await w.session.close(); w.profile = undefined; w.window.webContents.send("workspace.disconnected");
+  }
+}
+async function confirm(window: BrowserWindow, message: string, detail: string): Promise<boolean> {
+  const answer = await dialog.showMessageBox(window, { type: "warning", message, detail, buttons: ["Cancel", "Continue"], defaultId: 0, cancelId: 0 });
+  return answer.response === 1;
+}
+app.whenReady().then(() => {
+  profiles = new ProfileStore(path.join(app.getPath("userData"), "profiles-v1.json"));
+  electronSession.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  electronSession.defaultSession.setPermissionCheckHandler(() => false);
+  electronSession.defaultSession.on("will-download", e => e.preventDefault());
+  handle("window.new", () => { createWindow(); });
+  handle("workspace.local", async entry => {
+    const selected = await dialog.showOpenDialog(entry.window, { properties: ["openDirectory"] });
+    if (selected.canceled || !selected.filePaths[0]) throw new DesktopError("cancelled", "Cancelled");
+    const root = selected.filePaths[0];
+    if (!await confirm(entry.window, "Trust this workspace?", root)) throw new DesktopError("denied", "Trust declined");
+    return entry.session.local(root);
+  });
+  handle("workspace.rollback", async entry => {
+    if (!entry.profile) throw new DesktopError("denied", "No remote workspace");
+    if (!await confirm(entry.window, "Roll back the remote runtime?", "The current connection will close. The previous signed generation must pass a new handshake."))
+      throw new DesktopError("cancelled", "Cancelled");
+    return entry.session.rollback();
+  });
+  handle("workspace.checkRuntime", entry => entry.session.checkRuntime());
+  handle("workspace.read", (entry, arg) => entry.session.read(z.array(z.string().max(255)).min(1).max(128).parse(arg)));
+  handle("workspace.close", async entry => { await entry.session.close(); entry.profile = undefined; });
+  handle("profiles.list", () => profiles.list());
+  handle("profiles.importAlias", async (entry, arg) => {
+    const alias = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}$/).parse(arg);
+    const result = await dialog.showOpenDialog(entry.window, { properties: ["openFile"], title: "Select an SSH configuration to import" });
+    if (result.canceled || !result.filePaths[0]) throw new DesktopError("cancelled", "Cancelled");
+    const file = result.filePaths[0];
+    if ((await fs.stat(file)).size > 131072) throw new DesktopError("invalid", "Configuration too large");
+    return importAlias(await fs.readFile(file, "utf8"), alias, os.homedir());
+  });
+  handle("profiles.put", async (_entry, arg) => {
+    const p = profileSchema.parse(arg), old = (await profiles.list()).find(v => v.id === p.id);
+    // Renderer cannot introduce or replace a trusted key.
+    if (p.key !== old?.key) throw new DesktopError("denied", "Use host verification");
+    const changedTarget = old && (old.host !== p.host || old.port !== p.port || old.user !== p.user);
+    if (old && JSON.stringify(old) !== JSON.stringify(p)) await disconnectProfiles(p.id);
+    await profiles.put(changedTarget ? { ...p, key: undefined } : p);
+  });
+  handle("profiles.remove", async (_entry, arg) => {
+    const id = profileId.parse(arg);
+    await disconnectProfiles(id);
+    await profiles.remove(id);
+  });
+  handle("profiles.duplicate", (_entry, arg) => profiles.duplicate(profileId.parse(arg)));
+  handle("profiles.resetKey", async (entry, arg) => {
+    const id = profileId.parse(arg), p = (await profiles.list()).find(v => v.id === id);
+    if (!p) throw new DesktopError("invalid", "Unknown profile");
+    if (!await confirm(entry.window, "Remove trusted SSH key?", "Verify the replacement fingerprint through a trusted source before reconnecting."))
+      throw new DesktopError("cancelled", "Cancelled");
+    await disconnectProfiles(id); await profiles.put({ ...p, key: undefined });
+  });
+  handle("profiles.verify", async (entry, arg) => {
+    const id = profileId.parse(arg), p = (await profiles.list()).find(v => v.id === id);
+    if (!p) throw new DesktopError("invalid", "Unknown profile");
+    const keys = await scanHostKey(p, sshTool("ssh-keyscan"));
+    const key = p.key ? keys.find(k => k.key === p.key) : keys.find(k => k.key.startsWith("ssh-ed25519 ")) ?? keys[0];
+    if (!key) throw new DesktopError("denied", "Host key changed or unavailable");
+    if (!p.key) {
+      if (!await confirm(entry.window, "Verify SSH host fingerprint", `${p.user}@${p.host}:${p.port}\n${fingerprint(key.key)}\nCompare with a trusted source before continuing.`))
+        throw new DesktopError("denied", "Host key declined");
+      await profiles.put({ ...p, key: key.key });
+    }
+    return key.fingerprint;
+  });
+  handle("profiles.connect", async (entry, arg) => {
+    const all = await profiles.list(), p = all.find(v => v.id === profileId.parse(arg));
+    if (!p?.key) throw new DesktopError("denied", "Verify the host first");
+    if (!await confirm(entry.window, "Trust this remote workspace?", `${p.user}@${p.host}:${p.port}\n${p.directory}\n${fingerprint(p.key)}`))
+      throw new DesktopError("denied", "Trust declined");
+    entry.profile = p.id;
+    try { return await entry.session.remote(p, all.find(v => v.id === p.jumpId), sshTool("ssh"), path.join(app.getPath("userData"), "ssh-sessions")); }
+    catch (e) { entry.profile = undefined; throw e; }
+  });
+  createWindow();
+  app.on("activate", () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
+});
+app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
+let quitting = false;
+app.on("before-quit", event => {
+  if (quitting) return;
+  event.preventDefault(); quitting = true;
+  void Promise.all([...windows.values()].map(v => v.session.close())).finally(() => app.quit());
+});

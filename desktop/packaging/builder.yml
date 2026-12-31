@@ -1,0 +1,30 @@
+appId: org.nexuscode.desktop
+productName: Nexus Desktop
+artifactName: Nexus-Desktop-${version}-${arch}.${ext}
+directories:
+  output: out
+files:
+  - dist/**
+  - package.json
+  - "!**/*.map"
+extraResources:
+  - from: packaging/staged/local
+    to: runtime/local
+  - from: packaging/staged/remote
+    to: runtime/remote
+  - from: packaging/staged/trust.pem
+    to: runtime/trust.pem
+mac:
+  target: dmg
+  hardenedRuntime: true
+  signIgnore:
+    - ".*[/\\\\]runtime[/\\\\]local[/\\\\].*"
+  entitlements: packaging/entitlements-electron.plist
+  entitlementsInherit: packaging/entitlements-electron.plist
+  minimumSystemVersion: "13.0"
+  notarize: false
+win:
+  target: nsis
+linux:
+  target: AppImage
+  category: Development
