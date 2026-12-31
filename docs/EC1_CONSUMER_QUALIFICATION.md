@@ -148,10 +148,10 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export HOME="$scratch" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state"
 export XDG_CACHE_HOME="$scratch/cache" XDG_DATA_HOME="$scratch/data"
+npm --prefix cli run build
 cd cli
 node scripts/run_tests.mjs test/ec1_*.test.ts test/remote_execution_{store,authority,client,runner,binding,discovery}.test.ts test/remote_candidate_plan.test.ts
 cd ..
-npm --prefix cli run build
 npm audit --prefix cli --audit-level=low
 node --test scripts/mutation/{harness,dependencies,workflow,retrospective}.test.mjs
 node scripts/mutation/run.mjs
