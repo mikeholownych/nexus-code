@@ -57,7 +57,6 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
   const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   let child: ReturnType<typeof spawn> | undefined;
   let resumed: AutonomousAgent | undefined;
-  let commandPid: number | undefined;
 
   try {
     const childScript = `
@@ -98,7 +97,7 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
       fs.existsSync(commandPidFile) && /^\d+\n$/.test(fs.readFileSync(commandPidFile, "utf8")) &&
       fs.existsSync(counter) && fs.readFileSync(counter, "utf8").endsWith(pendingLabel + "\n"),
     );
-    commandPid = Number(fs.readFileSync(commandPidFile, "utf8").trim());
+    const commandPid = Number(fs.readFileSync(commandPidFile, "utf8").trim());
     assert.ok(Number.isSafeInteger(commandPid) && commandPid > 1, "fixture recorded its own command pid");
     assert.equal(fs.readFileSync(counter, "utf8"), includeCompletedSibling ? "completed\npending\n" : "ran\n");
 
@@ -108,7 +107,7 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
     if (process.platform !== "win32") {
       await waitFor("the engine to end the owned command process group after its client dies", () => {
         try {
-          process.kill(-commandPid!, 0);
+          process.kill(-commandPid, 0);
           return false;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
@@ -132,12 +131,8 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
     return { effects, toolResults };
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    const recordedPid = commandPid ?? (fs.existsSync(commandPidFile) ? Number(fs.readFileSync(commandPidFile, "utf8").trim()) : undefined);
-    if (Number.isSafeInteger(recordedPid) && recordedPid! > 1) {
-      try { process.kill(recordedPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
+    // The shell already expires after 60 seconds. Its PID file can be
+    // incomplete on failure or stale after exit. Only the child handle is ours.
     resumed?.shutdown();
     await gateway.close();
     process.chdir(previousCwd);
@@ -152,6 +147,40 @@ test("a real process crash after a tool side effect does not silently replay the
   const { effects, toolResults } = await recoverAfterProcessCrash(false);
   assert.equal(effects, "ran\n", "the side effect was not repeated after recovery");
   assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
+});
+
+async function awaitDelegatedJournal(admitted: () => boolean, blocked: () => boolean,
+  clock = { now: () => performance.now(), pause: () => delay(20) }) {
+  // Only the first confirmed operation-start write counts as progress. The
+  // existing 60 s test deadline still covers startup, crash and recovery.
+  let progressAt = clock.now();
+  let recorded = false;
+  while (clock.now() - progressAt < 20_000) {
+    const reached = blocked();
+    if (!recorded && admitted()) {
+      recorded = true;
+      progressAt = clock.now();
+    }
+    if (reached) {
+      assert.ok(recorded, "journal reached before durable admission");
+      return;
+    }
+    await clock.pause();
+  }
+  assert.fail("delegated end-journal probe timed out");
+}
+
+test("delegated crash watchdog advances once on durable admission", async () => {
+  let elapsed = 0;
+  const clock = { now: () => elapsed, pause: async () => { elapsed += 11_000; } };
+  const admitted = () => elapsed >= 11_000;
+  await awaitDelegatedJournal(admitted, () => elapsed >= 22_000, clock);
+  assert.equal(elapsed, 22_000);
+  elapsed = 0;
+  await assert.rejects(awaitDelegatedJournal(admitted, () => elapsed >= 33_000, clock),
+    /delegated end-journal probe timed out/);
+  await assert.rejects(awaitDelegatedJournal(() => false, () => true, clock),
+    /journal reached before durable admission/);
 });
 
 test("a process crash during a delegated side effect preserves the parent's unknown outcome without replay", { timeout: 60_000 }, async () => {
@@ -190,19 +219,25 @@ test("a process crash during a delegated side effect preserves the parent's unkn
     const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 6, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true, worktree: true }, 0, undefined, { durable: true });
     agent.ui = new Proxy({}, { get: () => () => {} });
     const state = agent.getStateManager();
+    ${publishFixtureRecord.toString()}
     const originalStart = state.recordOperationStart.bind(state);
     state.recordOperationStart = (taskId, operation) => {
-      if (operation.toolName === "spawn_subagent") fs.writeFileSync(process.env.TEST_EFFECT_WORKSPACE_FILE, agent.config.workspace);
-      return originalStart(taskId, operation);
+      const saved = originalStart(taskId, operation);
+      const pending = saved.currentOperation;
+      if (pending?.toolName === "spawn_subagent" && pending.status === "in_flight" &&
+          pending.invocationId === operation.invocationId && pending.seq === operation.seq) {
+        publishFixtureRecord(process.env.TEST_EFFECT_WORKSPACE_FILE, agent.config.workspace);
+      }
+      return saved;
     };
     const originalEnd = state.recordOperationEnd.bind(state);
     state.recordOperationEnd = (...args) => {
       const pending = state.loadTaskState(args[0])?.currentOperation;
       if (pending?.toolName !== "spawn_subagent") return originalEnd(...args);
-      fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, JSON.stringify({ args, pending }));
+      publishFixtureRecord(process.env.TEST_END_JOURNAL_REACHED, JSON.stringify({ args, pending }));
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     };
-    fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+    publishFixtureRecord(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
     await agent.runTurn("Delegate the marker write and report the outcome.");
     process.exit(0);
   `;
@@ -232,12 +267,10 @@ test("a process crash during a delegated side effect preserves the parent's unkn
 
   try {
     await waitFor("the delegated durable task id", () => fs.existsSync(taskIdFile));
-    try {
-      await waitFor("the delegated side effect and blocked end journal", () => fs.existsSync(endJournalReached));
-    } catch {
-      assert.fail(`delegated end-journal probe timed out; child output: ${childOutput}`);
-    }
-    assert.ok(fs.existsSync(effectWorkspaceFile), `the delegated command was not admitted; operation end: ${fs.readFileSync(endJournalReached, "utf8")}; child output: ${childOutput}; request count: ${gateway.requests.length}`);
+    await awaitDelegatedJournal(() => fs.existsSync(effectWorkspaceFile), () => {
+      assert.ok(child.exitCode === null && child.signalCode === null, "delegated child exited before crash injection");
+      return fs.existsSync(endJournalReached);
+    });
     const effectWorkspace = fs.readFileSync(effectWorkspaceFile, "utf8");
     const effects = path.join(effectWorkspace, "delegated-effects.txt");
     assert.equal(fs.readFileSync(effects, "utf8"), "ran\n", "the delegated effect completes before the simulated crash");
@@ -274,7 +307,10 @@ test("a process crash during a delegated side effect preserves the parent's unkn
     assert.equal(delegatedResults.length, 1, `the interrupted delegation has one parent-visible result: ${JSON.stringify(delegatedResults)}`);
     assert.match(delegatedResults[0], /effects, if any, are unknown/, delegatedResults[0]);
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await childExit;
+    }
     if (resumed?.getActiveWorktree()) resumed.discardActiveWorktree();
     resumed?.shutdown();
     InformationFlowBoundary.setGlobalInstance(previousBoundary);
@@ -283,6 +319,84 @@ test("a process crash during a delegated side effect preserves the parent's unkn
     fs.rmSync(root, { recursive: true, force: true });
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+  }
+});
+
+function fixtureProcess(pid: number, signal = process.kill.bind(process)) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 1, "fixture recorded a safe PID");
+  let retired = false;
+  function exited() {
+    if (retired) return true;
+    try {
+      signal(pid, 0);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+    retired = true;
+    return true;
+  }
+  return { exited };
+}
+
+test("crash fixture PID observation never signals a recycled process", () => {
+  const signals: unknown[] = [];
+  const handle = fixtureProcess(12345, (_, kind) => {
+    signals.push(kind);
+    return true;
+  });
+  assert.equal(handle.exited(), false);
+  // A recycled PID can still appear live. Its fixture record cannot grant
+  // cleanup authority over the new occupant.
+  if ("terminate" in handle && typeof handle.terminate === "function") handle.terminate();
+  assert.deepEqual(signals, [0], "numeric fixture PID was signalled");
+});
+
+test("crash cleanup never signals a retired PID", () => {
+  for (const gone of [true, false]) {
+    const signals: unknown[] = [];
+    const handle = fixtureProcess(12345, (_, kind) => {
+      signals.push(kind);
+      if (gone) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      return true;
+    });
+    assert.equal(handle.exited(), gone);
+    assert.equal(handle.exited(), gone);
+    assert.equal(handle.exited(), gone);
+    assert.deepEqual(signals, gone ? [0] : [0, 0, 0], "retired PID signalled again");
+  }
+});
+
+function publishFixtureRecord(file: string, value: string, write: (file: string, value: string) => void = fs.writeFileSync) {
+  const pending = file + ".tmp";
+  try {
+    write(pending, value);
+    fs.renameSync(pending, file);
+  } finally {
+    fs.rmSync(pending, { force: true });
+  }
+}
+
+test("crash readers never see a partial PID or failed publication", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "crash-pid-"));
+  try {
+    for (const value of ["12345", JSON.stringify({ worker: 12345, descendant: 67890 })]) {
+      const file = path.join(root, "pid");
+      publishFixtureRecord(file, value, (temporary, content) => {
+        fs.writeFileSync(temporary, content.slice(0, 2));
+        assert.equal(fs.existsSync(file), false, "incomplete PID became visible");
+        fs.appendFileSync(temporary, content.slice(2));
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), value);
+      fs.unlinkSync(file);
+      assert.throws(() => publishFixtureRecord(file, value, temporary => {
+        fs.writeFileSync(temporary, "");
+        throw new Error("interrupted PID write");
+      }), /interrupted PID write/);
+      assert.deepEqual(fs.readdirSync(root), []);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -304,8 +418,14 @@ test("a process crash during run_tests preserves its unknown outcome without rep
   fs.writeFileSync(path.join(repo, "crash-test.mjs"), `
     import fs from "node:fs";
     fs.appendFileSync(process.env.TEST_RUN_TESTS_EFFECTS, "ran\\n");
-    fs.writeFileSync(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
-    setInterval(() => {}, 1000);
+    ${publishFixtureRecord.toString()}
+    publishFixtureRecord(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
+    // Removal releases only this fixture, even if its PID was recycled.
+    // Bound its lifetime independently if the test runner itself dies.
+    const timer = setInterval(() => {
+      if (!fs.existsSync(process.env.TEST_RUN_TESTS_PID_FILE)) clearInterval(timer);
+    }, 50);
+    setTimeout(() => clearInterval(timer), 60_000).unref();
   `);
   const gateway = await startGateway((n) => n === 1
     ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
@@ -313,7 +433,6 @@ test("a process crash during run_tests preserves its unknown outcome without rep
   const previousCwd = process.cwd();
   const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   let child: ReturnType<typeof spawn> | undefined;
-  let testPid: number | undefined;
   let resumed: AutonomousAgent | undefined;
 
   try {
@@ -352,16 +471,14 @@ test("a process crash during run_tests preserves its unknown outcome without rep
     await waitFor("the run_tests task id", () => fs.existsSync(taskIdFile));
     await waitFor("the first provider request", () => gateway.requests.length >= 1);
     await waitFor("the test side effect and running test pid", () => fs.existsSync(effects) && fs.existsSync(testPidFile));
-    testPid = Number(fs.readFileSync(testPidFile, "utf8").trim());
-    assert.ok(Number.isSafeInteger(testPid) && testPid > 1, "fixture recorded its test process pid");
+    const testPid = fixtureProcess(Number(fs.readFileSync(testPidFile, "utf8").trim()));
     assert.equal(fs.readFileSync(effects, "utf8"), "ran\n");
 
     child.kill("SIGKILL");
     const killed = await childExit;
     assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
-    try { process.kill(testPid, "SIGKILL"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
+    fs.rmSync(testPidFile, { force: true });
+    await waitFor("the interrupted test process to exit", testPid.exited, 7_000);
 
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = path.join(home, ".config");
@@ -380,11 +497,7 @@ test("a process crash during run_tests preserves its unknown outcome without rep
     assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (Number.isSafeInteger(testPid) && testPid! > 1) {
-      try { process.kill(testPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
+    fs.rmSync(testPidFile, { force: true });
     resumed?.shutdown();
     await gateway.close();
     process.chdir(previousCwd);
@@ -533,8 +646,12 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
         definition: { type: "function", function: { name: "plugin_write_marker", description: "write one marker", parameters: { type: "object", properties: {} } } },
         handler: async () => {
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "started\\n");
+          // A broken IPC cleanup must fail the one-second assertion below.
+          // Avoid an immortal fixture worker if its runner dies first.
+          setTimeout(() => process.exit(1), 60_000).unref();
           const descendant = spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').appendFileSync(process.env.TEST_PLUGIN_EFFECTS, 'descendant'), 700)"], { stdio: "ignore" });
-          fs.writeFileSync(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
+          ${publishFixtureRecord.toString()}
+          publishFixtureRecord(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
           await new Promise((resolve) => setTimeout(resolve, 3000));
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "continued\\n");
           return { success: true, output: "completed" };
@@ -550,8 +667,6 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
   const previousHome = process.env.HOME;
   const previousXdg = process.env.XDG_CONFIG_HOME;
   let child: ReturnType<typeof spawn> | undefined;
-  let pluginPid: number | undefined;
-  let pluginDescendantPid: number | undefined;
   let resumed: AutonomousAgent | undefined;
 
   try {
@@ -598,31 +713,15 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
       assert.fail(`plugin did not start; child output: ${childOutput}`);
     }
     const pluginPids = JSON.parse(fs.readFileSync(pluginPidFile, "utf8")) as { worker: number; descendant: number };
-    pluginPid = pluginPids.worker;
-    pluginDescendantPid = pluginPids.descendant;
-    assert.ok(Number.isSafeInteger(pluginPid) && pluginPid > 1, "fixture recorded its plugin worker pid");
-    assert.ok(Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid > 1, "fixture recorded the plugin descendant pid");
+    const pluginPid = fixtureProcess(pluginPids.worker);
+    const pluginDescendantPid = fixtureProcess(pluginPids.descendant);
     assert.equal(fs.readFileSync(effects, "utf8"), "started\n");
 
     child.kill("SIGKILL");
     const killed = await childExit;
     assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
-    await waitFor("the plugin worker to exit after its IPC parent dies", () => {
-      try {
-        process.kill(pluginPid!, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ESRCH";
-      }
-    }, 1_000);
-    await waitFor("the plugin descendant to exit with its process group", () => {
-      try {
-        process.kill(pluginDescendantPid!, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ESRCH";
-      }
-    }, 1_000);
+    await waitFor("the plugin worker to exit after its IPC parent dies", pluginPid.exited, 1_000);
+    await waitFor("the plugin descendant to exit with its process group", pluginDescendantPid.exited, 1_000);
     assert.equal(fs.readFileSync(effects, "utf8"), "started\n", "the plugin did not continue external effects after Nexus died");
 
     process.env.HOME = home;
@@ -642,16 +741,6 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
     assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (Number.isSafeInteger(pluginPid) && pluginPid! > 1) {
-      try { process.kill(pluginPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
-    if (Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid! > 1) {
-      try { process.kill(pluginDescendantPid!, "SIGKILL"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
     resumed?.shutdown();
     await gateway.close();
     process.chdir(previousCwd);
