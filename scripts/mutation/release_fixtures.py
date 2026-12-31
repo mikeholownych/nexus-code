@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -134,16 +135,35 @@ def classify(before, mutant, restored, name, marker):
     return "ERROR"
 
 
+def inventory(command, cwd, env, timeout=90):
+    with subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            out, err = child.communicate(timeout=timeout)
+        except BaseException:
+            # The unreaped session leader reserves the group identity until wait.
+            if child.returncode is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+            raise
+        return subprocess.CompletedProcess(command, child.returncode, out, err)
+
+
 def run(root, file, name):
     with tempfile.TemporaryDirectory() as home:
         env = dict(PATH=os.environ["PATH"], HOME=home, XDG_CONFIG_HOME=home + "/config",
                    XDG_STATE_HOME=home + "/state", XDG_CACHE_HOME=home + "/cache",
                    XDG_DATA_HOME=home + "/data", NEXUS_STATE_DIR=home + "/nexus")
-        result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
-            "--proc", "/proc", "--dev", "/dev", "--chdir", str(root / "cli"), "--", "node", "--import", "tsx", "--test",
-            "--test-reporter=../scripts/mutation/reporter.mjs", "--test-name-pattern",
-            "^" + re.escape(name) + "$", "test/" + file], cwd=root / "cli", env=env,
-            text=True, capture_output=True, timeout=90)
+        command = ["node", "--import", "tsx", "--test", "--test-reporter=../scripts/mutation/reporter.mjs",
+                   "--test-name-pattern", "^" + re.escape(name) + "$", "test/" + file]
+        if file == "../../scripts/mutation/inventory.test.mjs":
+            # User namespaces map root-owned find to the overflow UID. This scanner
+            # launches only non-detached children, so own their session instead.
+            result = inventory(command, root / "cli", env)
+        else:
+            result = subprocess.run(["bwrap", "--unshare-pid", "--die-with-parent", "--bind", "/", "/",
+                "--proc", "/proc", "--dev", "/dev", "--chdir", str(root / "cli"), "--", *command],
+                cwd=root / "cli", env=env, text=True, capture_output=True, timeout=90)
         if result.stderr:
             raise RuntimeError("unexpected test stderr")
         return result.returncode, json.loads(result.stdout)["events"]

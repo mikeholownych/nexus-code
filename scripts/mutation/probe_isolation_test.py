@@ -14,6 +14,18 @@ import service_shutdown
 
 
 class ProbeIsolation(unittest.TestCase):
+    def test_inventory_timeout_stops_the_owned_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = ("import time,pathlib; pathlib.Path('ready').touch(); "
+                     "time.sleep(2); pathlib.Path('leak').touch()")
+            parent = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
+                      + repr(child) + "]); time.sleep(5)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                release_fixtures.inventory([sys.executable, "-c", parent], directory, {"HOME": directory}, 1)
+            self.assertTrue((Path(directory) / "ready").exists())
+            time.sleep(2)
+            self.assertFalse((Path(directory) / "leak").exists())
+
     def test_timeout_removes_new_session_descendants(self):
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as directory:
