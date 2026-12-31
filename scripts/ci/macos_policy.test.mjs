@@ -12,6 +12,10 @@ const policyUrl = process.env.NEXUS_MACOS_POLICY
   : pathToFileURL(path.join(here, "macos_policy.mjs")).href;
 // Every mutation leg must execute in a read-only, network-isolated snapshot.
 if (process.env.NEXUS_MACOS_POLICY) {
+  const sentinel = process.env.CI_ISOLATION_SENTINEL;
+  assert.ok(sentinel, "missing host sentinel");
+  assert.throws(() => fs.readFileSync(sentinel), { code: "ENOENT" });
+  assert.throws(() => fs.writeFileSync(path.join(here, "write-probe"), "probe", { flag: "wx" }), { code: "EROFS" });
   assert.throws(() => fs.accessSync(here, fs.constants.W_OK), { code: "EROFS" });
   assert.deepEqual(fs.readFileSync("/proc/net/dev", "utf8").trim().split("\n").slice(2)
     .map(line => line.split(":")[0].trim()), ["lo"]);

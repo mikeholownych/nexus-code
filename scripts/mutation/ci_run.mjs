@@ -43,7 +43,7 @@ function validateRegistry() {
   return { rows, digest };
 }
 
-function runNamedTest(policyPath, testName) {
+function runNamedTest(policyPath, testName, sentinel) {
   // Only the selected module, reporter and behavioral tests enter the namespace.
   // Keep the strict single-event and stderr checks in ci_verdict for all three legs.
   const test = "scripts/ci/macos_policy.test.mjs";
@@ -58,6 +58,7 @@ function runNamedTest(policyPath, testName) {
     "--ro-bind", policyPath, policy, "--remount-ro", "/",
     "--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "XDG_CONFIG_HOME", "/tmp/home/config",
     "--setenv", "XDG_CACHE_HOME", "/tmp/home/cache", "--setenv", "NEXUS_MACOS_POLICY", policy,
+    "--setenv", "CI_ISOLATION_SENTINEL", sentinel,
     "--chdir", "/workspace", "/runtime/node", "--test", "--test-reporter=/reporter.mjs",
     "--test-name-pattern", "^" + testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", test,
   ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL", env: { PATH: "/usr/bin:/bin" } });
@@ -96,10 +97,12 @@ for (const row of rows) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ci-mutation-"));
   const mutatedPath = path.join(temp, "macos_policy.mjs");
   try {
-    const baseline = runNamedTest(source, row.name);
+    const sentinel = path.join(temp, "host-only");
+    fs.writeFileSync(sentinel, "host-only", { flag: "wx" });
+    const baseline = runNamedTest(source, row.name, sentinel);
     fs.writeFileSync(mutatedPath, applyMutation(original, row.before, row.after));
-    const mutant = runNamedTest(mutatedPath, row.name);
-    const restored = runNamedTest(source, row.name);
+    const mutant = runNamedTest(mutatedPath, row.name, sentinel);
+    const restored = runNamedTest(source, row.name, sentinel);
     if (fs.readFileSync(source, "utf8") !== original) throw new Error("CI policy source changed");
     const classification = classify(baseline, mutant, restored, row);
     results.push({ id: row.id, critical: true, classification, description: row.description });

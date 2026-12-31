@@ -72,7 +72,10 @@ jobs:
       - name: Validate the macOS and release workflow pins
         run: |
           home=$(mktemp -d)
-          cd cli && HOME="$home" node --import tsx --test test/macos_ci.test.ts test/release_workflow_parity.test.ts
+          policy=$(mktemp -d)
+          git archive "$GITHUB_SHA" .github/workflows scripts/ci scripts/check_npm_publish_guard.mjs cli/package.json cli/test/macos_ci.test.ts cli/test/release_workflow_parity.test.ts | tar -x -C "$policy"
+          cd "$policy/cli"
+          HOME="$home" node --experimental-strip-types --test test/macos_ci.test.ts test/release_workflow_parity.test.ts
 
   test-gates:
     runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
