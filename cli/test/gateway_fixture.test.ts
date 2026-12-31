@@ -43,3 +43,23 @@ test("the provider recovery gateway rejects non-chat routes without consuming a 
     await gateway.close();
   }
 });
+
+test("recovery probes and scripted failures retire their sockets before replay", async () => {
+  const gateway = await startProviderGateway(() => ({ kind: "http", status: 500 }));
+  try {
+    const connections = [];
+    for (let i = 0; i < 3; i++) {
+      const probe = await fetch(`${gateway.url}/models`);
+      assert.equal(probe.status, 200);
+      await probe.json();
+      const chat = await fetch(`${gateway.url}/chat/completions`, { method: "POST", body: "{}" });
+      assert.equal(chat.status, 500);
+      await chat.json();
+      connections.push(probe.headers.get("connection"), chat.headers.get("connection"));
+    }
+    assert.equal(gateway.requests.length, 3);
+    assert.deepEqual(connections, Array(6).fill("close"), "scripted recovery left a reusable socket");
+  } finally {
+    await gateway.close();
+  }
+});
