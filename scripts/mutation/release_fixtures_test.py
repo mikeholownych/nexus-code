@@ -3,6 +3,16 @@ from release_fixtures import classify, change, ROWS
 
 
 class Attribution(unittest.TestCase):
+    def test_interrupted_marker_needs_exact_leftover(self):
+        rows = [row for row in ROWS if row[0] == "marker-cleanup"]
+        self.assertEqual(len(rows), 1)
+        name, marker = rows[0][-2:]
+        self.assertIn("partial.marker.failed.tmp", marker)
+        good = (0, [dict(type="pass", name=name, skip=False)])
+        other = marker.replace("partial.marker.failed.tmp", "unrelated.tmp")
+        bad = (1, [dict(type="fail", name=name, code="ERR_ASSERTION", message=other)])
+        self.assertEqual(classify(good, bad, good, name, marker), "ERROR")
+
     def test_unrelated_assertions(self):
         for key, _, _, _, _, name, marker in ROWS:
             good = (0, [{"type": "pass", "name": name, "skip": False}])
