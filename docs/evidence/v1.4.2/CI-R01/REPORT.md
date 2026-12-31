@@ -17,18 +17,17 @@ Inspected on `origin/release/v1.4.2` at `7473bc61b0f71a116a078a30d59510979720d72
 | Cancel superseded pull-request runs | `ci.yml` concurrency group `ci-pr-<n>`, `cancel-in-progress` only for `pull_request` | Yes |
 | Push and dispatch runs are never cancelled by a later PR push | concurrency group `ci-run-<run_id>` | Yes |
 | Restricted push triggers | `main` and `release/**` | Yes |
-| Apple Silicon qualification image | `macos-arm64` and both retries use `runs-on: macos-15` | Yes |
+| Apple Silicon qualification image | `macos-arm64` and both retries use `runs-on: macos-latest` | Yes |
 | First-step runner-start marker | `Record that a runner took this job` writes `started=true` | Yes |
 | Two abandoned-job retries | `macos-arm64-retry-1` and `macos-arm64-retry-2` | Yes |
 | Fail-closed aggregate | `test-matrix` runs with `always()` and requires a deciding Mac success | Yes, now through `scripts/ci/macos_policy.mjs` |
 | Required checks | `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64` | Yes |
-| Native keychain qualification | `keychain-platform.yml` matrix includes `macos-15` | Unchanged |
-| Release packaging | `release.yml` `package-macos-arm64` uses `macos-15` | Unchanged |
+| Native keychain qualification | `keychain-platform.yml` matrix includes `macos-latest` | Label updated |
+| Release packaging | `release.yml` `package-macos-arm64` uses `macos-latest` | Label updated |
 | Workflow pin tests | `cli/test/macos_ci.test.ts`, `release_workflow_parity.test.ts`, `check_requirements.test.ts` | Updated to the new graph |
 | NXE critical mutation registry | `scripts/mutation/registry.json` | Unchanged length and IDs |
 
-No `paths-ignore`, draft skip, label bypass, paid runner, Intel substitution, or
-`macos-latest` substitution was present, and none was added.
+The operator requires GitHub-hosted Apple Silicon on `macos-latest`. No paid capacity, Intel substitution, draft skip or path exemption was added.
 
 ## Baseline measurement
 
@@ -78,21 +77,19 @@ pull_request / push / workflow_dispatch
         |
         +-- linux-preflight (ubuntu-22.04)
         |         |
-        |         +-- macos-arm64 (macos-15) only if preflight succeeded
+        |         +-- macos-arm64 (macos-latest) only if preflight succeeded
         |                   |
-        |                   +-- retry-1 only if abandoned and started != true
-        |                   +-- retry-2 only if retry-1 abandoned and started != true
+        |                   +-- retry-1 only if abandoned, unstarted and proven
+        |                   +-- retry-2 only if retry-1 abandoned, unstarted and proven
         |
         +-- test-gates, test-shard, diff-coverage, critical-mutation, linux-x86_64
         |     start independently of preflight and of macOS
         |
         +-- test-matrix (always) requires preflight, Linux gates, mutation,
-              coverage, and one deciding macos-15 success
+              coverage, and one deciding macos-latest success
 ```
 
-`macos-15` remains the authoritative qualification image. `release.yml` and
-`keychain-platform.yml` already pin the same label. `macos-latest` is rejected
-by the platform assertion and by the workflow pin tests.
+CI, release packaging and native keychain use `macos-latest` and check Darwin arm64 at runtime. A manual dispatch builds the selected ref and obtains the admission tests and architecture guard from the workflow revision so older refs cannot supply or omit those controls.
 
 Linux jobs are not serialized behind preflight. Only Mac acquisition waits.
 
@@ -106,10 +103,10 @@ by the sample.
 | Asset | Threat | Control |
 |---|---|---|
 | Required Mac qualification | Skip, draft bypass, or `paths-ignore` makes a missing Mac look successful | Aggregate rejects skipped, abandoned-exhausted, and failed preflight; pin tests forbid `paths-ignore` and `workflow_run` |
-| Retry budget | Retry an executed failure, a started job, a cancelled run, or a third attempt | Retry `if:` requires preflight success, `abandoned`, and `started != true`; policy `shouldRetry` encodes the same rules |
-| Platform identity | Intel, Linux, or `macos-latest` accepted as ARM64 qualification | `assert-platform` requires Darwin, arm64, and label `macos-15` |
+| Retry budget | Retry an executed failure, a started job, a cancelled run, or a third attempt | Retry `if:` requires preflight success, `abandoned`, `started != true` and a successful proof job with `retry == true` |
+| Platform identity | Intel, Linux, or a different runner label accepted as ARM64 qualification | `assert-platform` requires Darwin, arm64, and label `macos-latest` |
 | Evidence identity | Stale SHA, wrong workflow, or unpaginated job list | `acceptEvidence` and `paginateJobs`; no write-authority consumer of PR artifacts |
-| Privileged automation | `workflow_run` with `actions: write` executing untrusted PR source | Not introduced. Workflow permissions remain `contents: read` |
+| Privileged automation | `workflow_run` with `actions: write` executing untrusted PR source | Not introduced. Default access is `contents: read`. Both proof jobs also use `actions: read` and `checks: read` with `GH_TOKEN` to verify job identity and runner acquisition annotations |
 | Fork and contributor runs | Untrusted code on self-hosted Linux | Existing fork routing to `ubuntu-22.04` is unchanged |
 | Workflow self-edit | A candidate can change its own checks | Documented AT-13 residual; independent review of the exact head remains required |
 
@@ -122,15 +119,15 @@ mutation registry is still required before merge.
 - Add `linux-preflight` on `ubuntu-22.04`: version sync, invariants, lockfile
   checks, `npm ci` / TypeScript build, `cargo check --locked`, policy tests, and
   the macOS / release workflow pin tests.
-- `macos-arm64` needs `linux-preflight` and asserts Darwin arm64 on `macos-15`.
+- `macos-arm64` needs `linux-preflight` and asserts Darwin arm64 on `macos-latest`.
 - Both retries need `linux-preflight` and still require the previous attempt to
-  be `abandoned` with `started != true`.
+  be `abandoned` with `started != true`. Each also requires its proof job to succeed and report `retry == true`. Zero steps alone never qualify.
 - `test-matrix` checks out the candidate, installs Node, and runs
   `node scripts/ci/macos_policy.mjs enforce-aggregate`. Timeout is 10 minutes
   because checkout and setup-node were added.
 - `critical-mutation` and the scheduled mutation workflow also run
   `scripts/mutation/ci_run.mjs`.
-- Concurrency, `macos-15`, the started marker, two retries, and fail-closed
+- Concurrency, `macos-latest`, the started marker, two retries, and fail-closed
   required checks are preserved.
 - Draft and documentation-only pull requests still require final-head macOS
   qualification. No merge-requirement change is proposed.
@@ -165,20 +162,20 @@ The aggregate accepts only:
 - `abandoned / abandoned / success`
 
 after preflight and the Linux gates succeed. `abandoned / abandoned / abandoned`
-is `BLOCKED_UPSTREAM_CAPACITY`. All-skipped Mac results are not success.
+fails as `INFRASTRUCTURE_FAILURE`. Only the separate evidence classifier can establish `BLOCKED_UPSTREAM_CAPACITY`. An all-skipped run fails.
 
 ## Tests and mutations
 
 Policy tests live in `scripts/ci/macos_policy.test.mjs`. Workflow pins live in
-the existing TypeScript files. CI mutations CI-M01 through CI-M13 live in
+the existing TypeScript files. CI mutations CI-M01 through CI-M19 live in
 `scripts/mutation/ci_registry.json` and are executed by
 `scripts/mutation/ci_run.mjs`. The NXE registry is unchanged.
 
-Each CI mutation applies one production defect, runs the named test against the
+Each CI mutation runs in an isolated network namespace with read-only policy, test and reporter inputs. It applies one production defect, runs the named test against the
 mutant, and requires the unmodified baseline and restored source to pass. A
 kill requires the exact marker and an assertion error.
 
-Local qualification on the uncommitted candidate based on `7473bc61b`:
+Historical local qualification of the original 13 controls on the uncommitted candidate based on `7473bc61b`:
 
 | Command | Result |
 |---|---|
@@ -189,21 +186,19 @@ Local qualification on the uncommitted candidate based on `7473bc61b`:
 | `cd cli && HOME=$(mktemp -d) node --import tsx --test test/macos_ci.test.ts test/release_workflow_parity.test.ts test/check_requirements.test.ts` | 46 pass, 0 fail |
 | `npm --prefix cli run build` | exit 0 |
 
-GitHub CI for this head has not run yet. After-change Mac queue, acquisition,
+The historical table predates final-head verification. After-change Mac queue, acquisition,
 retry, and end-to-end times must be measured from those runs. This record does
 not claim improved acquisition probability.
 
 ## Operational runbook
 
-1. If `test-matrix` fails and every Mac attempt is abandoned, classify
-   `BLOCKED_UPSTREAM_CAPACITY`. Re-run only the failed Mac jobs and their
-   dependents. Do not treat the candidate as qualified.
+1. If every attempt is abandoned, retain the aggregate `INFRASTRUCTURE_FAILURE`. Check each attempt for the exact hosted acquisition annotation, no assigned runner and no executed step before recording `BLOCKED_UPSTREAM_CAPACITY` with `classifyAttempts`. Preserve the original jobs. A maintainer may rerun confirmed acquisition failures and their dependents.
 2. If a Mac job started and failed, classify `BEHAVIORAL_FAILURE`. Do not retry
    it as capacity. The sandbox service-cleanup investigation stays on that
    path.
 3. If a newer pull-request push cancelled the run, classify `SUPERSEDED`. Do
    not requeue the obsolete candidate.
-4. Confirm the job requested `macos-15`, then confirm Darwin arm64 after a
+4. Confirm the job requested `macos-latest`, then confirm Darwin arm64 after a
    runner starts.
 5. Keep the original attempt conclusions. Do not add a third automatic retry
    without a new measurement.

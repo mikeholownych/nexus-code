@@ -99,9 +99,9 @@ Worktree `feat/ci-macos-runner-efficiency` from `origin/release/v1.4.2` `7473bc6
 
 - [x] Inventory existing CI mitigations and required checks
 - [x] Measure baseline hosted Mac acquisition from recent CI runs
-- [x] Keep `macos-15`, PR cancellation, started marker, two abandoned retries, fail-closed aggregate
+- [x] Require GitHub-hosted `macos-latest` on Darwin arm64, PR cancellation, started marker, two abandoned retries, fail-closed aggregate
 - [x] Add Linux preflight before Mac acquisition; leave the Linux suite concurrent
-- [x] Classify acquisition, behavioral, superseded, skipped, and exhausted capacity separately
+- [x] Separate acquisition, behavioral, superseded and skipped outcomes. The aggregate reports infrastructure failure for three abandonments. Only the evidence classifier can establish exhausted capacity.
 - [x] Keep one retry mechanism; do not add a privileged `workflow_run` watcher
 - [x] Add policy tests and CI-M01–CI-M13 mutations; require every mutation killed
 - [x] Record inventory, threat model, classification, baseline, runbook, and remaining capacity dependency

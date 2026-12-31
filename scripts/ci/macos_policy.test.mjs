@@ -10,6 +10,12 @@ const root = path.resolve(here, "../..");
 const policyUrl = process.env.NEXUS_MACOS_POLICY
   ? pathToFileURL(path.resolve(process.env.NEXUS_MACOS_POLICY)).href
   : pathToFileURL(path.join(here, "macos_policy.mjs")).href;
+// Every mutation leg must execute in a read-only, network-isolated snapshot.
+if (process.env.NEXUS_MACOS_POLICY) {
+  assert.throws(() => fs.accessSync(here, fs.constants.W_OK), { code: "EROFS" });
+  assert.deepEqual(fs.readFileSync("/proc/net/dev", "utf8").trim().split("\n").slice(2)
+    .map(line => line.split(":")[0].trim()), ["lo"]);
+}
 const policy = await import(policyUrl);
 
 const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -434,3 +440,14 @@ test("CI-M12 a job from another head cannot authorize retry", () => {
   const { job, decide } = retryFixture();
   assert.equal(decide([{ ...job, head_sha: OTHER }]), false, "CI-M12");
 });
+
+for (const [id, key] of [["CI-M16", "gates"], ["CI-M17", "shards"], ["CI-M18", "coverage"], ["CI-M19", "mutation"]]) {
+  test(`${id} aggregate rejects missing or unsuccessful ${key}`, () => {
+    const input = { preflight: "success", gates: "success", shards: "success", coverage: "success",
+      mutation: "success", first: "success", retry1: "skipped", retry2: "skipped" };
+    assert.equal(policy.aggregateQualification(input).ok, true);
+    for (const value of ["failure", "skipped", "cancelled", "", undefined]) {
+      assert.equal(policy.aggregateQualification({ ...input, [key]: value }).ok, false, id);
+    }
+  });
+}

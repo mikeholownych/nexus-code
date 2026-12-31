@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
-const required = Array.from({ length: 15 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
+const required = Array.from({ length: 19 }, (_, i) => "CI-M" + String(i + 1).padStart(2, "0"));
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 
 function applyMutation(text, before, after) {
@@ -44,23 +44,23 @@ function validateRegistry() {
 }
 
 function runNamedTest(policyPath, testName) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ci-mutation-home-"));
-  try {
-    const result = spawnSync(process.execPath, ["--test", "--test-reporter=./scripts/mutation/reporter.mjs", "--test-name-pattern", `^${testName}$`, "scripts/ci/macos_policy.test.mjs"], {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH,
-        HOME: home,
-        XDG_CONFIG_HOME: path.join(home, ".config"),
-        XDG_CACHE_HOME: path.join(home, ".cache"),
-        NEXUS_MACOS_POLICY: policyPath,
-      },
-    });
-    return result;
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  // Only the selected module, reporter and behavioral tests enter the namespace.
+  // Keep the strict single-event and stderr checks in ci_verdict for all three legs.
+  const test = "scripts/ci/macos_policy.test.mjs";
+  const policy = "/workspace/scripts/ci/macos_policy.mjs";
+  return spawnSync("/usr/bin/bwrap", [
+    "--unshare-all", "--die-with-parent", "--new-session",
+    "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/home",
+    "--ro-bind", process.execPath, "/runtime/node",
+    "--ro-bind", path.join(here, "reporter.mjs"), "/reporter.mjs",
+    "--ro-bind", path.join(root, test), "/workspace/" + test,
+    "--ro-bind", policyPath, policy, "--remount-ro", "/",
+    "--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "XDG_CONFIG_HOME", "/tmp/home/config",
+    "--setenv", "XDG_CACHE_HOME", "/tmp/home/cache", "--setenv", "NEXUS_MACOS_POLICY", policy,
+    "--chdir", "/workspace", "/runtime/node", "--test", "--test-reporter=/reporter.mjs",
+    "--test-name-pattern", "^" + testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", test,
+  ], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL", env: { PATH: "/usr/bin:/bin" } });
 }
 
 // Bind the report to the checked-out commit, including the code that

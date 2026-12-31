@@ -104,5 +104,9 @@ test("workflow dispatch can test a selected same-repository ref without changing
     preflight,
     /^          ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_ref != '' && inputs\.macos_ref \|\| github\.sha \}\}$/m,
   );
+  for (const job of [preflight, macos]) {
+    assert.match(job, /git archive "\$GITHUB_SHA" .*scripts\/ci/);
+    assert.match(job, /cd "\$policy"/);
+  }
   assert.equal((ci.match(/^          ref:/gm) ?? []).length, 2, "preflight and macOS dispatches can select a ref");
 });

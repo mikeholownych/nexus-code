@@ -163,5 +163,49 @@
     "name": "CI-M15 only the exact unassigned attempt with a hosted annotation may retry",
     "marker": "CI-M15",
     "description": "only the exact unassigned attempt with a hosted annotation may retry"
+  },
+  {
+    "id": "CI-M16",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "gates !== \"success\"",
+    "after": "false",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M16 aggregate rejects missing or unsuccessful gates",
+    "marker": "CI-M16",
+    "description": "aggregate rejects missing or unsuccessful gates"
+  },
+  {
+    "id": "CI-M17",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "shards !== \"success\"",
+    "after": "false",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M17 aggregate rejects missing or unsuccessful shards",
+    "marker": "CI-M17",
+    "description": "aggregate rejects missing or unsuccessful shards"
+  },
+  {
+    "id": "CI-M18",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "coverage !== \"success\"",
+    "after": "false",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M18 aggregate rejects missing or unsuccessful coverage",
+    "marker": "CI-M18",
+    "description": "aggregate rejects missing or unsuccessful coverage"
+  },
+  {
+    "id": "CI-M19",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "mutation !== \"success\"",
+    "after": "false",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M19 aggregate rejects missing or unsuccessful mutation",
+    "marker": "CI-M19",
+    "description": "aggregate rejects missing or unsuccessful mutation"
   }
 ]

@@ -64,6 +64,10 @@ jobs:
       - name: Qualify the macOS admission policy
         run: |
           home=$(mktemp -d)
+          # A dispatch may build an older ref. Use the workflow revision for the admission controls.
+          policy=$(mktemp -d)
+          git archive "$GITHUB_SHA" .github/workflows scripts/ci scripts/mutation | tar -x -C "$policy"
+          cd "$policy"
           HOME="$home" node --test scripts/ci/macos_policy.test.mjs
       - name: Validate the macOS and release workflow pins
         run: |
@@ -320,7 +324,11 @@ jobs:
       - name: Require Apple Silicon on the qualification image
         env:
           RUNNER_LABEL: macos-latest
-        run: node scripts/ci/macos_policy.mjs assert-platform
+        run: |
+          policy=$(mktemp -d)
+          git archive "$GITHUB_SHA" scripts/ci | tar -x -C "$policy"
+          cd "$policy"
+          node scripts/ci/macos_policy.mjs assert-platform
       - name: Isolate Rust build output under the runner temp directory
         run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/nexus-cargo-target" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
