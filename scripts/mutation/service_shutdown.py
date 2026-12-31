@@ -40,6 +40,7 @@ def probe(root, reap=False, group=False):
         target = root / "target"
         target.mkdir(exist_ok=True)
         result = subprocess.run(["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--ro-bind", "/etc/alternatives", "/etc/alternatives",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--dir", "/tmp/home", "--dir", "/tmp/cargo", "--ro-bind", str(cargo / "registry"), "/tmp/cargo/registry",
