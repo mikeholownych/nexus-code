@@ -116,6 +116,7 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
   const denied = (reason: string): RemoteDispatchResult => ({ action: "denied", reason });
   const { transport, journal } = options;
   const requirements = freezeJson(structuredClone(options.discovery));
+  if (requirements.enabled !== true) return denied("disabled");
   const capability = request.tool === "run_command" ? "proc_exec"
     : request.tool === "run_tests" ? "test_discover_run" : undefined;
   if (!capability || transport.backendId !== request.backendId || transport.authenticatedEndpoint !== request.endpointId ||

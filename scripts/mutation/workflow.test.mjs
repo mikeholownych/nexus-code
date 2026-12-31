@@ -17,8 +17,9 @@ test("critical mutation qualification is required by the aggregate", () => {
   assert.match(mutation, throwawayHome);
   assert.doesNotMatch(mutation, /continue-on-error|^    if:/m);
   assert.match(aggregate, /^    needs: .*critical-mutation/m);
+  assert.match(mutation, /run: node scripts\/mutation\/ci_run\.mjs/);
   assert.match(aggregate, /MUTATION_RESULT: \$\{\{ needs\.critical-mutation\.result \}\}/);
-  assert.match(aggregate, /test "\$MUTATION_RESULT" = success/);
+  assert.match(aggregate, /run: node scripts\/ci\/macos_policy\.mjs enforce-aggregate/);
   assert.doesNotMatch(aggregate, /continue-on-error/);
 });
 test("scheduled qualification runs the complete gate on both supported Node versions", () => {
@@ -26,6 +27,7 @@ test("scheduled qualification runs the complete gate on both supported Node vers
   assert.match(scheduled, /schedule:/);
   assert.match(scheduled, /node: \[22, 24\]/);
   assert.match(scheduled, /run: node scripts\/mutation\/run\.mjs/);
+  assert.match(scheduled, /run: node scripts\/mutation\/ci_run\.mjs/);
   assert.match(scheduled, throwawayHome);
   assert.doesNotMatch(scheduled, /continue-on-error|--diagnostic/);
 });

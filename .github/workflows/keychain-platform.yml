@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,6 +26,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: cli/package-lock.json
+      - name: Require native Apple Silicon
+        if: matrix.os == 'macos-latest'
+        env:
+          RUNNER_LABEL: macos-latest
+        run: node scripts/ci/macos_policy.mjs assert-platform
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes dbus-x11 gnome-keyring libsecret-tools
       - run: npm ci --ignore-scripts

@@ -55,8 +55,8 @@ export function exitZero(fn: () => unknown, ...no: number[]): boolean {
 }
 
 /** The records of a JSON-lines text that may still be being written: the unterminated tail is not a record yet. */
-export function completeJsonLines(text: string): any[] {
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+export function completeJsonLines(text: string, accept: (line: string) => boolean = Boolean): any[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(accept).map((line) => JSON.parse(line));
 }
 
 /** Inside a `catch` or an error listener: returns when `error` carries one of `codes`, otherwise throws it. */

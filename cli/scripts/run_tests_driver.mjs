@@ -10,6 +10,11 @@ import { timeoutSecondsForTestFile } from "./test_file_timeout_policy.mjs";
 
 const files = process.argv.slice(2);
 const cwd = fs.realpathSync(process.cwd());
+// A test registered by a shared helper reports the helper as its source. Only
+// requested files own watchdogs, durations and parent restart positions.
+const requested = files.map(file => path.resolve(file));
+const remaining = new Set(requested);
+
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
 const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
@@ -30,8 +35,7 @@ const watch = (file) => {
   const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs, hasExplicitTimeout);
   timer = setTimeout(() => report({ timeout: file, timeoutSecs, activeTest, tail }), timeoutSecs * 1000);
 };
-// The watchdog is armed by the first top-level event of each file. Node 24 emits one named after the file itself; Node 22
-// (process isolation) emits only the file's own top-level tests, so keying on a file-named event never armed it there.
+// Arm before discovery. A module can block before registering its first test.
 let current;
 let startedAt = 0;
 const secondsSinceStart = () => (Date.now() - startedAt) / 1000;
@@ -40,36 +44,67 @@ const reportDuration = (file) => {
   const canonicalFile = fs.realpathSync(file);
   report({ duration: { file: path.relative(cwd, canonicalFile).split(path.sep).join("/"), secs: Math.round(secondsSinceStart() * 100) / 100 } });
 };
-stream.on("test:dequeue", (e) => {
-  if (e.file) {
-    // Preserve the last test Node started so a file-level timeout identifies the blocked test, not only its file.
-    // This state is emitted only if the watchdog fires; successful runs remain silent.
-    activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
-  }
-  if (e.nesting === 0 && e.file && e.file !== current) {
+// Files run serially. Helper locations never own the deadline. Node emits a
+// file summary for registered tests and a wrapper result for bare scripts.
+const begin = (file) => {
+  current = file;
+  activeTest = undefined;
+  startedAt = Date.now();
+  watch(file);
+};
+if (requested.length) begin(requested[0]);
+const complete = (file) => {
+  if (!file || !remaining.delete(path.resolve(file))) return;
+  if (current !== path.resolve(file)) return;
+  const next = requested[requested.indexOf(current) + 1];
+  if (next) {
     reportDuration(current);
-    current = e.file;
-    startedAt = Date.now();
-    watch(e.file);
+    begin(next);
   }
+};
+stream.on("test:dequeue", (e) => {
+  if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
 });
+for (const type of ["test:pass", "test:fail"]) {
+  stream.on(type, (e) => {
+    if (e.nesting === 0 && e.name === e.file) complete(e.file);
+  });
+}
 stream.on("test:stdout", (e) => lastLines(e.message));
 stream.on("test:stderr", (e) => lastLines(e.message));
 stream.on("test:pass", (e) => lastLines(`ok ${e.name}`));
+let sawFailure = false;
 stream.on("test:fail", (e) => {
+  if (!e.todo && !e.skip) sawFailure = true;
   lastLines(`not ok ${e.name}`);
-  if (!outerDriver || e.details?.error?.failureType === "subtestsFailed") return;
+  if (e.details?.error?.failureType === "subtestsFailed") return;
+  // The spec reporter buffers details until the final summary, which a later
+  // watchdog kill can prevent. Emit the reason while the segment is alive.
+  const reason = e.details?.error?.cause?.message ?? e.details?.error?.message;
+  if (reason) process.stdout.write(`test failure: ${JSON.stringify({ name: e.name, reason })}\n`);
+  if (!outerDriver) return;
   // One write per event keeps workers independent of spec summary ordering.
   const worker = Number(process.env.NEXUS_TEST_SHARD) || 1;
   process.stdout.write(`\n[nexus-test-failure-v1] ${JSON.stringify({ worker, name: e.name })}\n`);
 });
-let counts = { tests: 0, failed: 0 };
-stream.on("test:summary", (e) => { if (!e.file) counts = e.counts; });
+let counts;
+stream.on("test:summary", (e) => {
+  if (!e.file) counts = e.counts;
+  else complete(e.file);
+});
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });
 output.on("end", () => {
   clearTimeout(timer);
   reportDuration(current);
-  report({ done: true, tests: counts.tests, fail: counts.failed });
-  process.stdout.write("", () => process.exit(counts.failed ? 1 : 0));
+  if (!counts || remaining.size) {
+    process.exitCode = 1;
+    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : [...remaining].join(", ")}\n`);
+    return;
+  }
+  // Suite definition and cleanup errors can emit test:fail without a
+  // failed leaf test. Keep those failures visible to the parent as well.
+  const fail = counts.failed + counts.cancelled || Number(sawFailure);
+  report({ done: true, tests: counts.tests, fail });
+  process.stdout.write("", () => process.exit(fail ? 1 : 0));
 });

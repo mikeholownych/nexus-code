@@ -1,0 +1,167 @@
+[
+  {
+    "id": "CI-M01",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (preflight !== \"success\") {",
+    "after": "if (false) {",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M01 failed preflight blocks aggregate qualification",
+    "marker": "CI-M01",
+    "description": "failed preflight blocks aggregate qualification"
+  },
+  {
+    "id": "CI-M02",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.preflightResult !== \"success\") return false;",
+    "after": "",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M02 failed preflight blocks a retry",
+    "marker": "CI-M02",
+    "description": "failed preflight blocks a retry"
+  },
+  {
+    "id": "CI-M03",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.previousResult !== \"abandoned\") return false;",
+    "after": "if (input.previousResult !== \"abandoned\" && input.previousResult !== \"failure\") return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M03 an executed behavioral failure is never retried",
+    "marker": "CI-M03",
+    "description": "Retry an executed behavioral failure"
+  },
+  {
+    "id": "CI-M04",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.workflowCancelled) return false;",
+    "after": "if (false && input.workflowCancelled) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M04 a cancelled or superseded run is never retried",
+    "marker": "CI-M04",
+    "description": "Retry a user-cancelled or superseded run"
+  },
+  {
+    "id": "CI-M05",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.started === true || input.started === \"true\") return false;",
+    "after": "if (false && (input.started === true || input.started === \"true\")) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M05 the runner-start marker blocks a retry even if the result looks abandoned",
+    "marker": "CI-M05",
+    "description": "Ignore the runner-start marker"
+  },
+  {
+    "id": "CI-M06",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (!(attempt >= 1 && attempt <= RETRY_BUDGET)) return false;",
+    "after": "if (!(attempt >= 1)) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M06 retry attempts stop at the recorded budget",
+    "marker": "CI-M06",
+    "description": "Bypass retry limits"
+  },
+  {
+    "id": "CI-M07",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.previousJob !== expectedPrevious) return false;",
+    "after": "if (false && input.previousJob !== expectedPrevious) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M07 a retry may follow only the matching previous macOS job",
+    "marker": "CI-M07",
+    "description": "Retry an unrelated failed job"
+  },
+  {
+    "id": "CI-M08",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (matching.length !== 1) return false;",
+    "after": "if (matching.length === 0) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M08 duplicate matching jobs block retry",
+    "marker": "CI-M08",
+    "description": "duplicate matching jobs block retry"
+  },
+  {
+    "id": "CI-M09",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "job.run_id !== input.runId ||",
+    "after": "",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M09 a job from another workflow run cannot authorize retry",
+    "marker": "CI-M09",
+    "description": "a job from another workflow run cannot authorize retry"
+  },
+  {
+    "id": "CI-M10",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if ([first, retry1, retry2].every((value) => value === \"skipped\" || value === \"\" || value == null)) {\n    return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: \"macOS qualification was skipped\" };\n  }",
+    "after": "if ([first, retry1, retry2].every((value) => value === \"skipped\" || value === \"\" || value == null)) {\n    return { ok: true, state: STATES.QUALIFICATION_PASSED };\n  }",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M10 skipped macOS qualification is not success",
+    "marker": "CI-M10",
+    "description": "Treat skipped macOS qualification as success"
+  },
+  {
+    "id": "CI-M11",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: false, state: STATES.INFRASTRUCTURE_FAILURE, reason: \"every macOS attempt was abandoned\" };\n  }",
+    "after": "if (first === \"abandoned\" && retry1 === \"abandoned\" && retry2 === \"abandoned\") {\n    return { ok: true, state: STATES.QUALIFICATION_PASSED };\n  }",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M11 exhausted acquisition attempts are not success",
+    "marker": "CI-M11",
+    "description": "Treat exhausted acquisition attempts as success"
+  },
+  {
+    "id": "CI-M12",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "job.head_sha !== input.head ||",
+    "after": "",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M12 a job from another head cannot authorize retry",
+    "marker": "CI-M12",
+    "description": "a job from another head cannot authorize retry"
+  },
+  {
+    "id": "CI-M13",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "return os === \"Darwin\" && arch === \"arm64\" && label === QUALIFICATION_LABEL;",
+    "after": "return true;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M13 qualification requires Darwin arm64 on the macos-latest label",
+    "marker": "CI-M13",
+    "description": "Bypass the required ARM64 platform check"
+  },
+  {
+    "id": "CI-M14",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "if (input.classification !== STATES.ACQUISITION_ABANDONED) return false;",
+    "after": "if (input.classification && input.classification !== STATES.ACQUISITION_ABANDONED) return false;",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M14 missing acquisition classification cannot authorize retry",
+    "marker": "CI-M14",
+    "description": "missing acquisition classification cannot authorize retry"
+  },
+  {
+    "id": "CI-M15",
+    "critical": true,
+    "file": "scripts/ci/macos_policy.mjs",
+    "before": "classification: classifyJob(evidence)",
+    "after": "classification: STATES.ACQUISITION_ABANDONED",
+    "test": "scripts/ci/macos_policy.test.mjs",
+    "name": "CI-M15 only the exact unassigned attempt with a hosted annotation may retry",
+    "marker": "CI-M15",
+    "description": "only the exact unassigned attempt with a hosted annotation may retry"
+  }
+]

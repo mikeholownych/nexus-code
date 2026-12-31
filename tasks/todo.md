@@ -92,3 +92,23 @@ Release branch `release/v1.4.2`. Not ready to land; nothing is merged to `main`,
 - [ ] Installed-artifact and live qualification (G)
 - [ ] One docs PR regenerating `docs/v1.4.2/PLAN.md` and the ledger from merged PRs
 - [ ] Post-landing review of the process docs and every CI job (#1517)
+
+# CI-R01 hosted macOS capacity resilience (2026-12-29)
+
+Worktree `feat/ci-macos-runner-efficiency` from `origin/release/v1.4.2` `7473bc61b`. Review-only PR. Do not merge without owner authorization. Sandbox service-cleanup remains a separate investigation.
+
+- [x] Inventory existing CI mitigations and required checks
+- [x] Measure baseline hosted Mac acquisition from recent CI runs
+- [x] Keep `macos-15`, PR cancellation, started marker, two abandoned retries, fail-closed aggregate
+- [x] Add Linux preflight before Mac acquisition; leave the Linux suite concurrent
+- [x] Classify acquisition, behavioral, superseded, skipped, and exhausted capacity separately
+- [x] Keep one retry mechanism; do not add a privileged `workflow_run` watcher
+- [x] Add policy tests and CI-M01–CI-M13 mutations; require every mutation killed
+- [x] Record inventory, threat model, classification, baseline, runbook, and remaining capacity dependency
+- [ ] Open review-only PR against `release/v1.4.2`
+- [ ] Measure after-change Mac queue and acquisition metrics from that PR's CI
+- [ ] Independent review of the exact head
+
+## Review
+
+Local Node 22 and 24 policy tests passed. CI mutations CI-M01–CI-M13 were killed on both Node versions. Workflow pin tests and `tsc` passed. After-change acquisition metrics are pending GitHub CI. No acquisition-probability improvement is claimed.

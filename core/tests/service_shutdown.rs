@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Upper bound for one wait. It only has to be longer than a loaded host needs to start a worker and Python; the
+/// Upper bound for one wait. It only has to be longer than a loaded host needs to start a worker and shell; the
 /// assertions below, not this bound, are what check the escalation.
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -57,15 +57,17 @@ fn cancel_starting_service(disconnect: bool) {
         worker,
         dir: dir.clone(),
     };
+    // Cancellation must land before the worker hands the service off after
+    // 150 ms. A cold interpreter could publish readiness after that handoff.
+    // Install the trap and publish readiness using only shell builtins. TERM
+    // can end a sleep, so keep the leader alive through the escalation grace.
     let script = r#"
-import os, signal, time
-fd = os.open("terms", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-signal.signal(signal.SIGTERM, lambda *_: os.write(fd, b"T"))
-open("ready", "x").close()
-time.sleep(12)
+trap 'printf T >>terms' TERM
+: >ready
+for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
 "#;
     let request = json!({"id": 1, "method": "run_command", "params": {
-        "command": "python3", "argv": ["python3", "-I", "-c", script],
+        "command": "/bin/sh", "argv": ["/bin/sh", "-c", script],
         "background": true, "service_name": "starting"
     }});
     writeln!(input, "{request}").unwrap();
@@ -80,7 +82,14 @@ time.sleep(12)
         let mut replies = Vec::new();
         for line in output.lines().take(3) {
             let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            assert_eq!(reply["result"]["cancelled"], true, "{reply}");
+            if reply["id"] == 3 {
+                assert_eq!(
+                    reply["result"]["cancelled"], true,
+                    "duplicate startup cancellation lost its acknowledgement"
+                );
+            } else {
+                assert_eq!(reply["result"]["cancelled"], true, "{reply}");
+            }
             if reply["id"] == 1 {
                 assert!(reply["result"]["exit_code"].is_null());
                 assert!(reply["result"]["duration_ms"].as_u64().unwrap() >= 2000);
