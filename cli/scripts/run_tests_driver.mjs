@@ -50,8 +50,11 @@ const reportDuration = (file) => {
 // script finishes with the file wrapper as its sole dequeue.
 let dequeues;
 let summarized;
+let outstanding;
+let missingSummary;
 const begin = (file) => {
   dequeues = 0;
+  outstanding = 0;
   summarized = false;
   current = file;
   activeTest = undefined;
@@ -74,6 +77,7 @@ const stream = run({
   setup(reporter) {
     reporter.on("test:dequeue", (e) => {
       dequeues++;
+      if (e.nesting === 0) outstanding++;
       if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
     });
   },
@@ -108,16 +112,30 @@ stream.on("test:summary", (e) => {
 // The child can still be in its exit handlers after its summary. Only
 // the subsequent wrapper completion releases the serial file slot.
 stream.on("test:complete", (e) => {
-  if (summarized && e.nesting === 0 && e.name === e.file) complete(e.file);
+  // A crashed worker may have emitted tests but no summary. Only its
+  // process wrapper has exit metadata. Bare files advance on pass/fail.
+  const error = e.details?.error;
+  const crashed = dequeues > 1 && (Number.isInteger(error?.exitCode) || !!error?.signal);
+  if (e.nesting !== 0) return;
+  outstanding--;
+  if (e.name !== e.file || e.file !== current) return;
+  if (summarized || crashed) complete(e.file);
+  else if (dequeues > 1 && outstanding === 0 && e.details?.passed) {
+    // Even process.exit(0) can truncate a registered suite. The outer
+    // wrapper is the last outstanding top-level dequeue. A same-name
+    // test still has the wrapper outstanding when that test completes.
+    missingSummary ??= current;
+    complete(e.file);
+  }
 });
 const output = stream.compose(new spec());
 output.pipe(process.stdout, { end: false });
 output.on("end", () => {
   clearTimeout(timer);
   reportDuration(current);
-  if (!counts || position !== requested.length) {
+  if (!counts || position !== requested.length || missingSummary) {
     process.exitCode = 1;
-    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : requested.slice(position).join(", ")}\n`);
+    process.stderr.write(`missing test result: ${!counts ? "aggregate summary" : missingSummary ?? requested.slice(position).join(", ")}\n`);
     return;
   }
   // Suite definition and cleanup errors can emit test:fail without a

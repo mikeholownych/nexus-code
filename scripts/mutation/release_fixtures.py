@@ -9,11 +9,21 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 
 PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("watchdog-zero", "../scripts/run_tests_driver.mjs", "outstanding === 0", "outstanding < 0",
+     "run_tests_timeout_diagnostics.test.ts", "an early zero exit cannot lend its deadline to a successor",
+     "successor lost its own deadline"),
+    ("watchdog-crash", "../scripts/run_tests_driver.mjs", "summarized || crashed", "summarized",
+     "run_tests_timeout_diagnostics.test.ts", "a registered file crash releases its watchdog slot",
+     "dead file still owns watchdog"),
+    ("watchdog-group", "../scripts/run_tests.mjs", 'process.kill(-child.pid, "SIGKILL")', 'child.kill("SIGKILL")',
+     "run_tests_timeout_diagnostics.test.ts", "the watchdog retains a passing file through exit cleanup",
+     "exit fixture survived watchdog"),
     ("watchdog-exit", "../scripts/run_tests_driver.mjs", "=== current) summarized = true;",
      "=== current) complete(e.file);", "run_tests_timeout_diagnostics.test.ts",
      "the watchdog retains a passing file through exit cleanup", "exit cleanup time charged to successor"),
@@ -174,19 +184,30 @@ def run(root, file, name):
         if file == "../../scripts/mutation/inventory.test.mjs":
             # No daemon socket or host credentials in the container. Bound the
             # container independently of the client and reap it on timeout.
-            args = ["docker", "create", "--pull=never", "--network=none", "--read-only", "--init",
+            label = "nexus.inventory=" + uuid.uuid4().hex
+            args = ["docker", "create", "--label", label, "--pull=never", "--network=none", "--read-only", "--init",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
                     "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp", "--workdir", "/workspace/cli",
                     "--mount", f"type=bind,src={root},dst=/workspace,readonly",
                     "--mount", f"type=bind,src={node},dst=/runtime/node,readonly",
                     IMAGE, "timeout", "-k", "1", "85", "/runtime/node", *command[1:]]
-            cid = subprocess.check_output(args, text=True, env=env, timeout=30).strip()
-            if not re.fullmatch("[a-f0-9]{64}", cid):
-                raise RuntimeError("invalid container identity")
+            cid = ""
             try:
+                created = subprocess.check_output(args, text=True, env=env, timeout=30).strip()
+                if not re.fullmatch("[a-f0-9]{64}", created):
+                    raise RuntimeError("invalid container identity")
+                cid = created
                 result = inventory(["docker", "start", "-a", cid], root, env)
             finally:
-                subprocess.run(["docker", "rm", "-f", cid], check=True, env=env, capture_output=True, timeout=30)
+                # The daemon may have created a container before the client
+                # timed out. Recover only our unique label and use full IDs.
+                if not cid:
+                    cid = subprocess.check_output(["docker", "ps", "-aq", "--no-trunc", "--filter",
+                                                   "label=" + label], text=True, env=env, timeout=30).strip()
+                if cid:
+                    if not re.fullmatch("[a-f0-9]{64}", cid):
+                        raise RuntimeError("ambiguous container cleanup")
+                    subprocess.run(["docker", "rm", "-f", cid], check=True, env=env, capture_output=True, timeout=30)
         else:
             result = subprocess.run(["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",

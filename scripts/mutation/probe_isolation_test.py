@@ -14,6 +14,21 @@ import service_shutdown
 
 
 class ProbeIsolation(unittest.TestCase):
+    def test_inventory_create_timeout_cleans_owned_container(self):
+        calls = []
+
+        def docker(args, **kwargs):
+            calls.append(args)
+            if args[1] == "create":
+                raise subprocess.TimeoutExpired(args, 30)
+            return subprocess.CompletedProcess(args, 0, "a" * 64 + "\n", "")
+
+        with patch.object(subprocess, "run", docker), self.assertRaises(subprocess.TimeoutExpired):
+            release_fixtures.run(Path.cwd(), "../../scripts/mutation/inventory.test.mjs", "unused")
+        self.assertEqual(calls[-1], ["docker", "rm", "-f", "a" * 64], "unreaped creation")
+        label = calls[0][calls[0].index("--label") + 1]
+        self.assertIn("label=" + label, calls[1])
+
     def test_inventory_timeout_stops_the_owned_group(self):
         with tempfile.TemporaryDirectory() as directory:
             child = ("import time,pathlib; pathlib.Path('ready').touch(); "

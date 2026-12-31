@@ -274,8 +274,11 @@ test("the watchdog retains a passing file through exit cleanup", t => {
   fs.writeFileSync(a, `import test from "node:test"; import fs from "node:fs";
     test("passes before exit", () => {});
     process.on("exit", () => {
-      fs.writeFileSync(${JSON.stringify(exiting)}, "started");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);
+      const marker = ${JSON.stringify(exiting)};
+      fs.writeFileSync(marker, String(process.pid));
+      const until = Date.now() + 20000;
+      while (fs.existsSync(marker) && Date.now() < until)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     });`);
   fs.writeFileSync(b, 'console.log("ran after cleanup timeout");');
   const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "8" };
@@ -284,9 +287,64 @@ test("the watchdog retains a passing file through exit cleanup", t => {
     { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 45000 });
   assert.ifError(result.error);
   assert.equal(result.status, 1);
-  assert.equal(fs.readFileSync(exiting, "utf8"), "started");
+  const pid = Number(fs.readFileSync(exiting, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 1);
+  // Removing the marker during teardown releases a survivor without
+  // signalling a possibly recycled PID.
+  const gone = () => {
+    try { process.kill(pid, 0); return false; }
+    catch (error: any) { if (error.code === "ESRCH") return true; throw error; }
+  };
+  const until = Date.now() + 2000;
+  while (!gone() && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  assert.ok(gone(), "exit fixture survived watchdog");
   assert.match(result.stdout, /passes before exit/);
   assert.match(result.stderr, /TEST FILE TIMEOUT/);
   assert.equal(result.stderr.includes("8s: " + a), true, "exit cleanup time charged to successor");
   assert.match(result.stdout, /ran after cleanup timeout/);
+});
+
+test("a registered file crash releases its watchdog slot", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-crash-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  const visits = path.join(dir, "visits");
+  fs.writeFileSync(a, `import test from "node:test";
+    test("passed before crash", () => {});
+    setTimeout(() => process.exit(2), 300);`);
+  fs.writeFileSync(b, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(visits)}, "B");`);
+  const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "8" };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, b],
+    { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /passed before crash/);
+  assert.equal(fs.readFileSync(visits, "utf8"), "B");
+  assert.doesNotMatch(result.stderr, /missing test result|TEST FILE TIMEOUT/, "dead file still owns watchdog");
+});
+
+test("an early zero exit cannot lend its deadline to a successor", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-zero-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  const durations = path.join(dir, "durations.json");
+  fs.writeFileSync(a, `import test from "node:test";
+    test("registered before exit", () => {});
+    setTimeout(() => process.exit(0), 300);`);
+  fs.writeFileSync(b, 'console.log("successor ran");');
+  const env = { ...process.env, NEXUS_TEST_DURATIONS_OUT: durations };
+  delete env.NODE_TEST_CONTEXT;
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, b],
+    { env, cwd, encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing test result/);
+  assert.match(result.stdout, /registered before exit/);
+  assert.match(result.stdout, /successor ran/);
+  const measured = JSON.parse(fs.readFileSync(durations, "utf8"));
+  assert.ok(Object.hasOwn(measured, path.relative(cwd, fs.realpathSync(b))), "successor lost its own deadline");
 });
