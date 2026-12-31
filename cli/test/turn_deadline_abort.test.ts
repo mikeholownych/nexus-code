@@ -224,3 +224,25 @@ test("operator cancellation reaches a ready shell and stays terminal", { timeout
   assert.equal(gateway.requests.length, 1);
   assert.equal(agent.getStateManager().loadTaskState(agent.getTaskId()).lastTurn?.execution, "INTERRUPTED");
 });
+
+test("notification errors preserve the published task and session", async (t) => {
+  const { ApplicationCore } = await import("../src/core/app.js");
+  const gateway = await startGateway(() => ({ kind: "text", content: "done" }));
+  t.after(() => gateway.close());
+  for (const aborted of [false, true]) {
+    const workspace = makeRepo();
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    const app = new ApplicationCore({ endpoint: gateway.url, model: "m", maxSteps: 2,
+      temperature: 0, workspace, shell: "bash", approvalMode: "auto", sandbox: "auto" });
+    const agent = app.getAgent();
+    t.after(() => agent.shutdown());
+    t.mock.method(agent.getUi(), "turnSummary", () => { throw new Error("terminal output unavailable"); });
+    const output = await app.runTask("Finish now", { quiet: true, signal: aborted ? AbortSignal.abort() : undefined });
+    const expected = aborted ? "INTERRUPTED" : "COMPLETED";
+    assert.equal(agent.getLastTurnResult()?.execution, expected);
+    assert.equal(output.turn?.execution, expected, "lost published task");
+    assert.equal(app.getTaskState().lastTurn?.execution, expected);
+    assert.equal(app.getSessionManager().loadSession(agent.getTaskId())?.lastTurn?.execution, expected);
+    assert.equal(agent.getSettledTurns(), aborted ? 0 : 1, "lost published settlement");
+  }
+});
