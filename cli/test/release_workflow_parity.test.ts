@@ -65,7 +65,7 @@ test("every job that runs the CLI suite prepares the same evaluator environment 
     );
     assert.equal(job.includes(WHOLE_SUITE), kind === "whole", `${jobName} runs the ${kind === "whole" ? "whole suite in one step" : "suite by shard"}`);
     const suite = suiteStep(job, jobName);
-    if (kind === "whole") assert.equal(suite.timeoutMinutes, 45, `${jobName} bounds the whole suite to 45 minutes`);
+    if (kind === "whole") assert.equal(suite.timeoutMinutes, 90, `${jobName} bounds the whole suite to 90 minutes`);
     else assert.ok(suite.timeoutMinutes <= 45, `${jobName} bounds a shard no more loosely than the whole suite`);
     const positions = REQUIRED_EVALUATOR_SETUP.map((step) => {
       const position = job.indexOf(step);
@@ -371,4 +371,14 @@ test("the publish guard still sees a publish step after an indented comment, beh
     fs.writeFileSync(path.join(fixture, ".github", "actions", "pub", "action.yml"), "runs:\n  using: composite\n  steps:\n    - run: npm publish --ignore-scripts\n      shell: bash\n");
     assert.match(checkPublishGuard(fixture).join("\n"), /actions.*--ignore-scripts/, "composite actions are scanned");
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("release notes survive version-only promotion", () => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const stable = version.replace(/-rc\.\d+$/, "");
+  for (const tag of new Set([version, stable])) {
+    const notes = path.join(root, "docs", "releases", `v${tag}.md`);
+    assert.ok(fs.lstatSync(notes, { throwIfNoEntry: false })?.isFile(), "missing release notes for version-only promotion");
+    assert.ok(fs.readFileSync(notes, "utf8").trim().length > 0, "release notes are empty");
+  }
 });
