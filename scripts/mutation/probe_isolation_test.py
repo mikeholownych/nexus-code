@@ -1,5 +1,6 @@
 """Linux-only checks for the process boundaries used by the release mutation probes."""
 import os
+import select
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,17 @@ import service_shutdown
 
 
 class ProbeIsolation(unittest.TestCase):
+    def exit_witness(self, fifo):
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+
+        def assert_closed():
+            self.assertTrue(select.select([reader], [], [], 1)[0], "descendant kept FIFO open")
+            self.assertEqual(os.read(reader, 1), b"", "expected EOF from descendant")
+
+        return "witness = open(" + repr(str(fifo)) + ", 'wb'); ", assert_closed
+
     def test_inventory_create_timeout_cleans_owned_container(self):
         calls = []
 
@@ -31,13 +43,15 @@ class ProbeIsolation(unittest.TestCase):
 
     def test_inventory_timeout_stops_the_owned_group(self):
         with tempfile.TemporaryDirectory() as directory:
-            child = ("import time,pathlib; pathlib.Path('ready').touch(); "
+            hold, assert_closed = self.exit_witness(Path(directory) / "exit")
+            child = (hold + "import time,pathlib; pathlib.Path('ready').touch(); "
                      "time.sleep(2); pathlib.Path('leak').touch()")
             parent = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
                       + repr(child) + "]); time.sleep(5)")
             with self.assertRaises(subprocess.TimeoutExpired):
                 release_fixtures.inventory([sys.executable, "-c", parent], directory, {"HOME": directory}, 1)
             self.assertTrue((Path(directory) / "ready").exists())
+            assert_closed()
             time.sleep(2)
             self.assertFalse((Path(directory) / "leak").exists())
 
@@ -80,7 +94,8 @@ class ProbeIsolation(unittest.TestCase):
                 with self.subTest(target=target):
                     ready = root / (target + ".ready")
                     leaked = root / (target + ".leaked")
-                    child = ("import time,pathlib; open('/dev/null','wb').close(); "
+                    hold, assert_closed = self.exit_witness(root / (target + ".exit"))
+                    child = (hold + "import time,pathlib; open('/dev/null','wb').close(); "
                              "assert open('/dev/urandom','rb').read(1); pathlib.Path(" + repr(str(ready)) + ").touch(); "
                              "time.sleep(2); pathlib.Path(" + repr(str(leaked)) + ").touch()")
                     parent = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
@@ -98,6 +113,7 @@ class ProbeIsolation(unittest.TestCase):
                     with patch.object(subprocess, "run", stall), self.assertRaises(subprocess.TimeoutExpired):
                         probe()
                     self.assertTrue(ready.exists(), "descendant did not start")
+                    assert_closed()
                     time.sleep(2)
                     self.assertFalse(leaked.exists(), "descendant survived timeout")
 
