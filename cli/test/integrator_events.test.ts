@@ -8,6 +8,7 @@ import { ExecutionSpine } from "../src/core/spine.js";
 import { HookRegistry } from "../src/core/hooks.js";
 import { createContextAdmission, createEvidenceEmission, forIntegrator, IntegratorClient } from "../src/core/context_admission.js";
 import { EVENT_QUEUE_LIMIT } from "../src/core/integrator_transport.js";
+import { completeJsonLines } from "./helpers/expected_errors.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "events-"));
 const previous = process.env.HOME;
@@ -24,18 +25,16 @@ after(() => {
 });
 
 function parsePeerRows(text: string) {
-  const lines = text.split("\n");
-  // The peer may still be writing the final record. Only consume complete lines.
-  lines.pop();
-  return lines.flatMap(line => line.startsWith("{") ? [JSON.parse(line)] : []);
+  return completeJsonLines(text, line => line.startsWith("{"));
 }
 
 test("peer log readers wait for complete newline-terminated records", () => {
   assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":'), [{ type: "hello" }]);
-  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}'), [{ type: "hello" }]);
+  assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}'), [{ type: "hello" }], "Peer log consumed a valid but unterminated record");
   assert.deepEqual(parsePeerRows('{"type":"hello"}\n{"type":"event"}\n'),
     [{ type: "hello" }, { type: "event" }]);
   assert.throws(() => parsePeerRows('{"type":}\n'), SyntaxError);
+  assert.deepEqual(parsePeerRows('diagnostic\n{"type":"event"}\n'), [{ type: "event" }]);
 });
 
 function setup(t: import("node:test").TestContext, mode: string, options: { events?: boolean; required?: boolean; deadline?: number } = {}) {
