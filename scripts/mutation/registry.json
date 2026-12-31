@@ -1316,5 +1316,18 @@
     "name": "NXE-C69",
     "marker": "NXE-C69",
     "description": "Drop adapter failures after timeout"
+  },
+  {
+    "id": "C70",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_observed_scenario.ts",
+    "before": "const actual = await session!.snapshot();\n      ensureActive();",
+    "after": "const actual = await session!.snapshot();",
+    "test": "cli/test/ec1_async_scenario.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C70",
+    "marker": "NXE-C70",
+    "description": "Inspect a late snapshot after closing its session"
   }
 ]

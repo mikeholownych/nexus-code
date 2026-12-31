@@ -114,3 +114,25 @@ test("NXE-C69", async () => {
     sink.unsubscribe(collect);
   }
 });
+
+test("NXE-C70", async () => {
+  const pending = Promise.withResolvers<{ state: unknown; effects: unknown }>();
+  const events: unknown[] = [];
+  const collect = (event: unknown) => { events.push(event); };
+  const sink = channel("nexus.ec1.late_failure");
+  sink.subscribe(collect);
+  try {
+    const result = await runObservedScenario(scenario, () => ({
+      invoke: () => 1,
+      snapshot: () => pending.promise,
+      close: () => undefined,
+    }), 30);
+    assert.deepEqual(result, { status: "BLOCKED", reason: "adapter_timeout_cleanup_unconfirmed" });
+    let reads = 0;
+    pending.resolve({ get state() { reads++; return null; }, effects: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual({ reads, events }, { reads: 0, events: [] }, "NXE-C70");
+  } finally {
+    sink.unsubscribe(collect);
+  }
+});

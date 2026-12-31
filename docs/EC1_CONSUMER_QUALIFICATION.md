@@ -22,7 +22,7 @@ locally. A jointly accepted contract digest is unavailable.
 ## Invariant and mutation traceability
 
 C63–C65 run in `cli/test/ec1_v2_inventory.test.ts`. C68 checks extra files in
-`cli/test/ec1_contract_proposal.test.ts`. C69 checks late diagnostics in
+`cli/test/ec1_contract_proposal.test.ts`. C69 checks late rejections and C70 checks late snapshot isolation in
 `cli/test/ec1_async_scenario.test.ts`. Other C identifiers name tests in
 `cli/test/ec1_mutation_invariants.test.ts` or
 `cli/test/ec1_boundary_mutation_invariants.test.ts`. The mutation registry

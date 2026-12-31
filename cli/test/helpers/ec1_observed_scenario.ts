@@ -85,6 +85,7 @@ export async function runObservedScenario(
       }
       ensureActive();
       const actual = await session!.snapshot();
+      ensureActive();
       if (!isDeepStrictEqual(actual.state, scenario.finalState) ||
           !isDeepStrictEqual(actual.effects, scenario.effects)) throw new Mismatch();
     };
