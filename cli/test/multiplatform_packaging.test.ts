@@ -230,7 +230,7 @@ test(".github/workflows/release.yml defines package-linux-arm64, package-macos-a
   assert.match(workflow, /^ {4}runs-on: ubuntu-22\.04-arm$/m);
   assert.match(workflow, /run: test "\$\(getconf GNU_LIBC_VERSION\)" = "glibc 2\.35"$/m, "the ARM64 build runs on the oldest supported glibc");
   assert.match(workflow, /^ {2}package-macos-arm64:$/m);
-  assert.match(workflow, /^ {4}runs-on: macos-15$/m);
+  assert.match(workflow, /^ {4}runs-on: macos-latest$/m);
   assert.match(workflow, /^ {2}publish:$/m);
   assert.match(workflow, /^ {4}needs: \[package, package-linux-arm64, package-macos-arm64\]$/m);
   assert.ok(workflow.includes("bash scripts/package-macos.sh"), "release.yml invokes scripts/package-macos.sh");
