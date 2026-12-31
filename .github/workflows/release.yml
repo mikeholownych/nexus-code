@@ -155,7 +155,7 @@ jobs:
           path: ${{ runner.temp }}/dist-linux-arm64/*
 
   package-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
     permissions:
       contents: read
     steps:
@@ -168,6 +168,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
+      - name: Require native Apple Silicon
+        env:
+          RUNNER_LABEL: macos-latest
+        run: node scripts/ci/macos_policy.mjs assert-platform
       - name: Package macOS Apple Silicon (ARM64)
         run: bash scripts/package-macos.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/dist-macos-arm64"
       - name: Upload macOS ARM64 release artifacts

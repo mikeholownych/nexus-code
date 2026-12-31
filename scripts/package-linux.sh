@@ -263,7 +263,7 @@ if [[ -n "${NEXUS_RELEASE_TOOLS_NODE24_BIN:-}" ]]; then
     exit 2
   }
   PATH="$RELEASE_TOOLS_PATH" "$RELEASE_TOOLS_NPM" ci --ignore-scripts --prefix "$RELEASE_TOOLS" >&2
-  PATH="$RELEASE_TOOLS_PATH" "$RELEASE_TOOLS/node_modules/.bin/license-checker-rseidelsohn" \
+  PATH="$RELEASE_TOOLS_PATH" "$RELEASE_TOOLS/node_modules/.bin/license-checker" \
     --production --plainVertical --start "$PKG/lib/cli" > "$WORK/notices-npm.txt"
 else
   command -v docker >/dev/null || { echo "docker is required for the isolated, digest-pinned Node 24 release-tools runtime" >&2; exit 2; }
@@ -278,7 +278,7 @@ else
       test "$(node --version)" = "v24.22.2"
       test "$(npm --version)" = "11.19.1"
       npm ci --ignore-scripts >&2
-      exec ./node_modules/.bin/license-checker-rseidelsohn --production --plainVertical --start /package
+      exec ./node_modules/.bin/license-checker --production --plainVertical --start /package
     ' > "$WORK/notices-npm.txt"
 fi
 cat > "$PKG/THIRD_PARTY_NOTICES.txt" <<'EOF'
