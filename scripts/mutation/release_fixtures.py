@@ -13,6 +13,9 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("sidecar-notice", "../src/sidecar.ts", "notificationFailed = err instanceof TurnNotificationError;",
+     "notificationFailed = false;", "turn_deadline_abort.test.ts",
+     "sidecar reports a notification failure separately from the terminal result", "lost notification failure notice"),
     ("watchdog-relative", "../scripts/run_tests_driver.mjs", "files: requested, concurrency:", "files, concurrency:",
      "run_tests_timeout_diagnostics.test.ts", "the watchdog counts repeated files and relative bare scripts",
      "lost repeated or relative result"),
