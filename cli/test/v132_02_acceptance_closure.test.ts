@@ -39,6 +39,12 @@ test("V132-02: a partially written streaming marker is never visible", () => {
       fs.appendFileSync(file, content.slice(2));
     });
     assert.equal(fs.readFileSync(marker, "utf8"), "complete");
+    const failed = marker + ".failed";
+    assert.throws(() => publishPartialMarker(failed, "incomplete", (file, content) => {
+      fs.writeFileSync(file, content);
+      throw new Error("interrupted write");
+    }), /interrupted write/);
+    assert.deepEqual(fs.readdirSync(root), ["partial.marker"]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
