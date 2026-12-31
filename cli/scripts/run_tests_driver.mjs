@@ -46,7 +46,11 @@ const reportDuration = (file) => {
 };
 // Files run serially. Helper locations never own the deadline. Node emits a
 // file summary for registered tests and a wrapper result for bare scripts.
+// A registered test can use its own filename as its name. Only a bare
+// script finishes with the file wrapper as its sole dequeue.
+let dequeues;
 const begin = (file) => {
+  dequeues = 0;
   current = file;
   activeTest = undefined;
   startedAt = Date.now();
@@ -63,11 +67,12 @@ const complete = (file) => {
   }
 };
 stream.on("test:dequeue", (e) => {
+  dequeues++;
   if (e.file) activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
 });
 for (const type of ["test:pass", "test:fail"]) {
   stream.on(type, (e) => {
-    if (e.nesting === 0 && e.name === e.file) complete(e.file);
+    if (dequeues === 1 && e.nesting === 0 && e.name === e.file) complete(e.file);
   });
 }
 stream.on("test:stdout", (e) => lastLines(e.message));

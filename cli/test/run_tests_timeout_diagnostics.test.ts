@@ -82,7 +82,7 @@ test("a helper-defined timeout belongs to its requested file and the next file r
         test("blocked in helper", () => new Promise(() => setInterval(() => {}, 1000)));
       }
     `);
-    fs.writeFileSync(blocked, 'import { register } from "./helper.mjs"; register();');
+    fs.writeFileSync(blocked, 'import test from "node:test"; import { register } from "./helper.mjs"; test(import.meta.filename, () => {}); register();');
     fs.writeFileSync(next, `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(witness)}, "ran"); throw Error("after timeout witness");`);
     const env = { ...process.env, NEXUS_TEST_FILE_TIMEOUT_SECS: "5", NEXUS_KEEP_TEST_HOME: "0" };
     delete env.NODE_TEST_CONTEXT;
