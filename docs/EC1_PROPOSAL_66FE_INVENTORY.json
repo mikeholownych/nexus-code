@@ -1,0 +1,184 @@
+{
+  "format": "nexus.ec1-proposal-inventory.v1",
+  "repository": "github.com/mikeholownych/homelab-ai",
+  "revision": "66fe9d18815008521a52d9680a42e1670f7e83a8",
+  "scope": "schemas/ec1/**, docs/specs/ec-1-{protocol,canonical-encoding}.md, docs/adr/*-ec1-*",
+  "inventorySha256": "e4c95d6bd3ba051dc3fab1ab000c441e787d7fa3ec40334a8a5bc92d79972190",
+  "status": "PROPOSED_NOT_ACCEPTED",
+  "files": [
+    {
+      "path": "docs/adr/001-ec1-transport-https.md",
+      "gitBlob": "bbc88a660f01623640295c7f2e9784f732e60a02",
+      "size": 2884,
+      "sha256": "7b482a8d35b227835ebc06e293fbfc3eb5d397fb2df033f62483b4efba213ac6"
+    },
+    {
+      "path": "docs/adr/002-ec1-mtls-auth.md",
+      "gitBlob": "f79b1d9dc44392060fb2b4cb56827cf6fbeaa227",
+      "size": 3641,
+      "sha256": "5f9c79b1b82afa146a429ca19dfe36d289c0f7ddd9876cd7a72c2b7892ab05e3"
+    },
+    {
+      "path": "docs/adr/003-ec1-ed25519-receipts.md",
+      "gitBlob": "cb3b775914fe01bd8a264c96e4f0e84e7ae56362",
+      "size": 3368,
+      "sha256": "acddd385fd98368b0f8bdf78f657366580c57a8b73a31f88de8a5c692b936baf"
+    },
+    {
+      "path": "docs/adr/004-ec1-event-retention.md",
+      "gitBlob": "df436be92b95081c0dcb75fe57745d319252ce22",
+      "size": 3492,
+      "sha256": "d30fd328c1bc585c5b033aa5cd084ba9f167edbddafc4d77609272964721f07a"
+    },
+    {
+      "path": "docs/adr/005-ec1-lease-duration.md",
+      "gitBlob": "1b892b2b26ffa05739f0bf89d786eacfbe2e6106",
+      "size": 4326,
+      "sha256": "c18560d71c484b5d87e06ac1ea444063d7e2016e9f2c3b59a23d6729e9336c96"
+    },
+    {
+      "path": "docs/specs/ec-1-canonical-encoding.md",
+      "gitBlob": "855e9e7296e6bc87f5928dacd0c5515c6a5b6f68",
+      "size": 4530,
+      "sha256": "ef112b23ce6c163cabdcee2ba51a33abbbe6762c0125584a10797c151fcd0064"
+    },
+    {
+      "path": "docs/specs/ec-1-protocol.md",
+      "gitBlob": "626d2670dc38abcc986da55042ce5df0a2df0cf3",
+      "size": 10715,
+      "sha256": "373431496d323b67d0b1fef29a8b6848ddfd0c795b9918edeb44d6f5674bbd2b"
+    },
+    {
+      "path": "schemas/ec1/cancel-job.schema.json",
+      "gitBlob": "d62194e13c0be66ec12ea58bf2482e4e57d36f28",
+      "size": 1460,
+      "sha256": "661c9f294c3e4aadef936cdeb76cc080ded40cc38a0bc279e6f6b0bbf5d29bb5"
+    },
+    {
+      "path": "schemas/ec1/conformance-fixture.schema.json",
+      "gitBlob": "bd4da11875fcc9bc973921f9f3f004337d27824e",
+      "size": 2834,
+      "sha256": "4887d58837ab55e88739d1a8b0402c19bb1998ef1ceeecd8ed9ffaff8d85ef9b"
+    },
+    {
+      "path": "schemas/ec1/discover-capabilities.schema.json",
+      "gitBlob": "04e99527dca7bf8c7875ed70e0783b99741f9ab0",
+      "size": 1341,
+      "sha256": "8e3703d06d7895139fd16bbba67332e9c6a29e80eb6dfc33799407d58bd1c947"
+    },
+    {
+      "path": "schemas/ec1/event.schema.json",
+      "gitBlob": "9181f236ddcfbe97123fb14a376143216bf62717",
+      "size": 1374,
+      "sha256": "bd2718145b27de4dac4fe8314b8439cbdf706f316a4e55a072e4cdc022c2b709"
+    },
+    {
+      "path": "schemas/ec1/fixtures/001-incompatibility.json",
+      "gitBlob": "12c693bd54bbeb468624b509490edb68963e55a7",
+      "size": 1686,
+      "sha256": "7ba06a33fcea2b59d6e772c4104c2566322efe4c32d7944323e43065bda7b616"
+    },
+    {
+      "path": "schemas/ec1/fixtures/002-unauthorized.json",
+      "gitBlob": "20065c83b9ea397528ed39996767d768cc757d00",
+      "size": 2229,
+      "sha256": "d3e057169040fecec55abdea0b7bc08b9541f8bdd2e2e7b03698bc4c245ca091"
+    },
+    {
+      "path": "schemas/ec1/fixtures/cancel_race.json",
+      "gitBlob": "70ef813b9d93655bc29b944e554301e888b9f7e6",
+      "size": 1609,
+      "sha256": "bfd30513bb9e391d69eab69c674b042c57add7a2f7d1061311f3faa453e8dee9"
+    },
+    {
+      "path": "schemas/ec1/fixtures/changed_key_payload.json",
+      "gitBlob": "11ee57e194e06a512c88701148f8bc73519d8094",
+      "size": 2363,
+      "sha256": "886c1d4a743f278225023695c581af46bc4bf1b73ba9101b2d92241d07906d2c"
+    },
+    {
+      "path": "schemas/ec1/fixtures/cross_session_artifact_isolation.json",
+      "gitBlob": "89f6ee90834d2fcbc5628d2e89543c249631f82d",
+      "size": 1738,
+      "sha256": "f115adf084cde777cc9a62e25397bf7eb1eea27b8c36c32536a2d5aa3470e92d"
+    },
+    {
+      "path": "schemas/ec1/fixtures/expired_lease.json",
+      "gitBlob": "b5a8ae5a8089cefa89b9c0ab18b35a258683eb89",
+      "size": 2271,
+      "sha256": "91234e1944ef4753d8442fb042e2d3adde618b6b8765b110f6f459fcd16d9e5a"
+    },
+    {
+      "path": "schemas/ec1/fixtures/lost_submit_reply.json",
+      "gitBlob": "e666de3f7b65c1ad3c889594208ce9165de8349c",
+      "size": 3255,
+      "sha256": "9ca36230397e57195486d36ffa1ff3148a6e9fec3f1254923cccc136f88c3a9c"
+    },
+    {
+      "path": "schemas/ec1/fixtures/output_truncation.json",
+      "gitBlob": "774455d4bda69f97ccba656ac6442344ba9602fd",
+      "size": 1642,
+      "sha256": "a51cc301dfb59af0d59b4b9dd29dcb3551078c88d6adf35b9511b2e15efd5f99"
+    },
+    {
+      "path": "schemas/ec1/fixtures/read_only_violation.json",
+      "gitBlob": "fb659661424fcb5724f516fa0b31230ec956104d",
+      "size": 1541,
+      "sha256": "8eff7f917e1b8de1f983a3c9fe13611ada4e4efe1a44bcbc6919cdf89e3e08bc"
+    },
+    {
+      "path": "schemas/ec1/fixtures/receipt_tamper.json",
+      "gitBlob": "a20c3f9e4a2883c3dbc5f878589397c5aa645ded",
+      "size": 1663,
+      "sha256": "91d69186b6a5b411ce7e5d60d5100e03a84f6b3551810d27219d26bc16148ba0"
+    },
+    {
+      "path": "schemas/ec1/fixtures/same_key_duplicate.json",
+      "gitBlob": "12b290d4fa217d02a870f801ef8e2ed085c2644d",
+      "size": 2463,
+      "sha256": "a3b9da950b370c2e1613852045be0ff1a528c06e0331ed833c0587232f8b393e"
+    },
+    {
+      "path": "schemas/ec1/fixtures/stale_capability.json",
+      "gitBlob": "14403b0a5105a981fdd5a571948c0516f43eeb76",
+      "size": 2293,
+      "sha256": "703a74e326180e9ca9fff4e4d61ab969e38cdad4f63cbe4c0d8aaca1d0a0fdca"
+    },
+    {
+      "path": "schemas/ec1/fixtures/worker_restart_mid_job.json",
+      "gitBlob": "b9133292b706897e5b1a829f342fdd47081572b4",
+      "size": 1653,
+      "sha256": "efa4945a47d95c98b8574230e433e0bb7db2e7296e2643ca6d9c439691f41f72"
+    },
+    {
+      "path": "schemas/ec1/fixtures/wrong_candidate_or_policy.json",
+      "gitBlob": "d7dba094853d3f5f25a52ae43978f625b2f9b3ae",
+      "size": 2084,
+      "sha256": "34bf8c36841d2954a3a88c92f6b53e99b01cdf01b55ec7e596672105c39c4a9e"
+    },
+    {
+      "path": "schemas/ec1/protocol-envelope.schema.json",
+      "gitBlob": "33e788db63c883ff50815331d8b31e0d75a1aed2",
+      "size": 1422,
+      "sha256": "b7d683c9005d29b932706c8fef9630ce3e4843149c4d7fe95bc99d1d891e7d60"
+    },
+    {
+      "path": "schemas/ec1/query-status.schema.json",
+      "gitBlob": "e32bac57e2a35107d251f907a354648cfe02ac85",
+      "size": 1489,
+      "sha256": "9b7900d900f923fb3a88905f5ec463ee54df209159c11c777ed25e66c06c97b6"
+    },
+    {
+      "path": "schemas/ec1/responses.schema.json",
+      "gitBlob": "2a2ba8914e8cbda9d36e62cd1e332f9d96f67ef7",
+      "size": 5805,
+      "sha256": "7245983ae4939ed7cd6b5435f5f06d0e9e024fdb3df59cd0a4844c26358078d4"
+    },
+    {
+      "path": "schemas/ec1/submit-job.schema.json",
+      "gitBlob": "539cb8454842dc57810c8843f05325ce540a5e64",
+      "size": 3117,
+      "sha256": "10d33fe62180a947c184bffcffd9bda7f26e6700d6f37ea4f5380c932d022620"
+    }
+  ]
+}

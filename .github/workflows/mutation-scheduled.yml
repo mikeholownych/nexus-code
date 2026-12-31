@@ -31,12 +31,16 @@ jobs:
           home=$(mktemp -d "$RUNNER_TEMP/home.XXXXXX")
           printf '%s\n' "HOME=$home" "XDG_CONFIG_HOME=$home/.config" "XDG_CACHE_HOME=$home/.cache" >> "$GITHUB_ENV"
       - name: Qualify the mutation harness
-        run: node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
+        run: node --test scripts/mutation/harness.test.mjs scripts/mutation/dependencies.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
       - name: Require critical mutations to be detected
         run: node scripts/mutation/run.mjs > "$RUNNER_TEMP/critical-mutation.json"
+      - name: Require hosted macOS policy mutations to be detected
+        run: node scripts/mutation/ci_run.mjs > "$RUNNER_TEMP/ci-macos-mutation.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: scheduled-critical-mutation-node${{ matrix.node }}-${{ github.sha }}
-          path: ${{ runner.temp }}/critical-mutation.json
+          path: |
+            ${{ runner.temp }}/critical-mutation.json
+            ${{ runner.temp }}/ci-macos-mutation.json
           if-no-files-found: error
