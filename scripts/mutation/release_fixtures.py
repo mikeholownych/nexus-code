@@ -15,6 +15,9 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("watchdog-commonjs", "../scripts/test_exit_guard.mjs", 'if (id === "node:test") registered = true;', "",
+     "run_tests_timeout_diagnostics.test.ts", "the loader fallback detects truncated CommonJS tests",
+     "asynchronous loader lost registration"),
     ("watchdog-drain", "../scripts/test_exit_guard.mjs", "process.exitCode = 86;", "",
      "run_tests_timeout_diagnostics.test.ts", "a root cleanup exit cannot discard a test failure",
      "root cleanup hid failure"),
