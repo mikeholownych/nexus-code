@@ -73,7 +73,7 @@ const complete = (file) => {
 // Node 22 can dequeue the first file before run() returns. Attach the
 // listener in setup so even the first bare script owns its wrapper.
 const stream = run({
-  files: requested, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"],
+  files: requested, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx", "--import", new URL("./test_exit_guard.mjs", import.meta.url).href],
   setup(reporter) {
     reporter.on("test:dequeue", (e) => {
       dequeues++;

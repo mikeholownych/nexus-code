@@ -15,6 +15,15 @@ PEER = "peer log readers wait for complete newline-terminated records"
 CRASH = "p10_process_crash_recovery.test.ts"
 JSONL = "helpers/expected_errors.ts"
 ROWS = [
+    ("watchdog-immediate", "../scripts/test_exit_guard.mjs", "process.exitCode = 1;", "",
+     "run_tests_timeout_diagnostics.test.ts", "a zero exit during an immediate test cannot report success",
+     "truncated test reported success"),
+    ("watchdog-active", "../scripts/test_exit_guard.mjs", "process.exitCode = 1;", "",
+     "run_tests_timeout_diagnostics.test.ts", "a zero exit during an active test cannot report success",
+     "active exit retained successor deadline"),
+    ("watchdog-bare", "../scripts/test_exit_guard.mjs", 'resolved.url === "node:test"', 'true',
+     "run_tests_timeout_diagnostics.test.ts", "a bare script can exit successfully without registering tests",
+     "bare exit mistaken for truncated test"),
     ("watchdog-zero", "../scripts/run_tests_driver.mjs", "outstanding === 0", "outstanding < 0",
      "run_tests_timeout_diagnostics.test.ts", "an early zero exit cannot lend its deadline to a successor",
      "successor lost its own deadline"),

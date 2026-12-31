@@ -348,3 +348,45 @@ test("an early zero exit cannot lend its deadline to a successor", t => {
   const measured = JSON.parse(fs.readFileSync(durations, "utf8"));
   assert.ok(Object.hasOwn(measured, path.relative(cwd, fs.realpathSync(b))), "successor lost its own deadline");
 });
+
+for (const phase of ["immediate", "active"]) test(`a zero exit during an ${phase} test cannot report success`, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-truncated-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = path.join(dir, "a.mjs");
+  const b = path.join(dir, "b.mjs");
+  const witness = path.join(dir, "started");
+  const durations = path.join(dir, "durations.json");
+  fs.writeFileSync(a, `import test from "node:test"; import fs from "node:fs";
+    ${phase === "active" ? 'test("before", () => {});' : ''}
+    test("truncated", async () => {
+      ${phase === "active" ? "await new Promise(r => setTimeout(r, 450));" : ""}
+      fs.writeFileSync(${JSON.stringify(witness)}, "entered");
+      process.exit(0);
+    });
+    test("never ran", () => {});`);
+  fs.writeFileSync(b, 'console.log("bare successor");');
+  const env = { ...process.env, NEXUS_TEST_DURATIONS_OUT: durations };
+  delete env.NODE_TEST_CONTEXT;
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", a, b],
+    { env, cwd, encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(fs.readFileSync(witness, "utf8"), "entered");
+  assert.equal(result.stdout.match(/bare successor/g)?.length, 1);
+  assert.equal(result.status, 1, "truncated test reported success");
+  const measured = JSON.parse(fs.readFileSync(durations, "utf8"));
+  assert.ok(Object.hasOwn(measured, path.relative(cwd, fs.realpathSync(b))), "active exit retained successor deadline");
+});
+
+test("a bare script can exit successfully without registering tests", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "watch-bare-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "bare.mjs");
+  fs.writeFileSync(file, 'process.exit(0);');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ["scripts/run_tests.mjs", file],
+    { env, cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, "bare exit mistaken for truncated test");
+});
