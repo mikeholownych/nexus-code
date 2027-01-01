@@ -4,7 +4,7 @@ Usage: python3 scripts/tui_installed_matrix.py INSTALL_ROOT   (INSTALL_ROOT hold
 Prints JSON: for each profile and size, whether the alternate screen was entered and left, the process exited, text was
 drawn and which colour classes appeared. Uses a throwaway HOME and an empty git repository.
 """
-import os,pty,sys,time,select,struct,fcntl,termios,re,json,tempfile,subprocess,signal
+import errno,os,pty,sys,time,select,struct,fcntl,termios,re,json,tempfile,subprocess,signal
 HERE=os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0,os.path.join(HERE,"..","cli","test","helpers"))
 from tui_pty_driver import Screen
@@ -31,52 +31,82 @@ if "--self-test" in sys.argv:
     assert classify_sgr("\x1b[31m")=={"rgb":False,"idx":False,"color":True}
     assert classify_sgr("\x1b[0m\x1b[1m")=={"rgb":False,"idx":False,"color":False}
     print("self-test ok"); sys.exit(0)
-repo=tempfile.mkdtemp(); home0=tempfile.mkdtemp()
-subprocess.run(["git","init","-q",repo],check=True,env=clean_env(home0))
 SIZES=[(40,10),(80,24),(119,30),(120,24),(160,48),(23,6)]
 PROFILES={"rgb":{"TERM":"xterm-256color","COLORTERM":"truecolor"},"indexed":{"TERM":"xterm-256color"},"linux":{"TERM":"linux"},"nocolor":{"TERM":"xterm-256color","NO_COLOR":"1"},"dumb":{"TERM":"dumb"}}
-def run(cols,rows,env):
-    home=tempfile.mkdtemp()
+def run(cols,rows,env,repo,home):
     e=clean_env(home,{"NEXUS_HOME":I,**env})
     pid,fd=pty.fork()
     if pid==0:
         os.execve(TUI,[TUI,"--live","--sidecar",SC,"--","-w",repo,"-e","http://127.0.0.1:9","-m","m"],e)
-    fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",rows,cols,0,0))
-    raw=b""; end=time.time()+4
-    while time.time()<end:
-        r,_,_=select.select([fd],[],[],0.2)
-        if r:
-            try: raw+=os.read(fd,65536)
-            except OSError: break
-    def pump(seconds):
-        nonlocal raw
-        stop=time.time()+seconds
-        while time.time()<stop:
-            r,_,_=select.select([fd],[],[],0.1)
-            if r:
-                try: d=os.read(fd,65536)
-                except OSError: return
-                if not d: return
-                raw+=d
-    def exited():
-        try: p,_=os.waitpid(pid,os.WNOHANG)
-        except ChildProcessError: return True
-        return bool(p)
-    os.write(fd,b"\x03"); pump(3)
-    alive=not exited()
-    if alive:
-        os.write(fd,b"/exit\r"); pump(3)
-        alive=not exited()
-    if alive:
-        os.kill(pid,signal.SIGKILL); os.waitpid(pid,0)
-    pump(0.5)  # bytes written while the TUI restored the terminal
-    alive = bool(alive)
+    raw = bytearray()
+    closed = False
+    status = None
+
+    def pump(seconds, shutdown=False):
+        nonlocal closed, status
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if closed:
+                if not shutdown:
+                    return
+                # Slave closure can precede waitable exit. Keep the original
+                # deadline, even when every subsequent read would return EIO.
+                child, result = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    status = result
+                    return
+                if remaining <= 0:
+                    return
+                time.sleep(min(remaining, 0.01))
+                continue
+            if remaining <= 0:
+                break
+            if not select.select([fd], [], [], remaining)[0]:
+                break
+            try:
+                data = os.read(fd, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                data = b""
+            closed = not data
+            raw.extend(data)
+        if shutdown:
+            child, result = os.waitpid(pid, os.WNOHANG)
+            if child:
+                status = result
+
+    try:
+        fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",rows,cols,0,0))
+        pump(4)
+        for command in (b"\x03", b"/exit\r"):
+            if not closed:
+                os.write(fd, command)
+            pump(3, shutdown=True)
+            if status is not None:
+                break
+    finally:
+        try:
+            if status is None:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            pump(0.5)  # bytes written while the TUI restored the terminal
+        finally:
+            os.close(fd)
+    code = os.waitstatus_to_exitcode(status) if status is not None else None
     txt=raw.decode("utf8","replace")
     scr=Screen(cols,rows); scr.feed(txt)
     screen="\n".join("".join(r).rstrip() for r in scr.grid)
     kinds=classify_sgr(txt)
-    return {"size":f"{cols}x{rows}","alt_enter":"\x1b[?1049h" in txt,"alt_exit":"\x1b[?1049l" in txt,"exited":not alive,"has_text":bool(screen.strip()),"nexus_word":"Nexus" in txt or "nexus" in screen.lower(),"sgr":kinds,"bytes":len(raw)}
-res={}
-for pn,pe in PROFILES.items():
-    res[pn]=[run(c,r,pe) for c,r in SIZES]
+    return {"size":f"{cols}x{rows}","alt_enter":"\x1b[?1049h" in txt,"alt_exit":"\x1b[?1049l" in txt,"exited":code == 0,"exit_code":code,"has_text":bool(screen.strip()),"nexus_word":"Nexus" in txt or "nexus" in screen.lower(),"sgr":kinds,"bytes":len(raw)}
+res = {}
+with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as home0:
+    subprocess.run(["git","init","-q",repo],check=True,env=clean_env(home0))
+    for pn, pe in PROFILES.items():
+        res[pn] = []
+        for cols, rows in SIZES:
+            with tempfile.TemporaryDirectory() as home:
+                res[pn].append(run(cols, rows, pe, repo, home))
 print(json.dumps(res))
+sys.exit(int(any(not case["exited"] for cases in res.values() for case in cases)))

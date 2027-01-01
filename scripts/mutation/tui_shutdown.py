@@ -1,0 +1,72 @@
+"""Run with the full commit ID from a trusted checkout on Linux."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+DRIVER = "scripts/tui_installed_matrix.py"
+TEST = "scripts/mutation/tui_shutdown_test.py"
+ROWS = [
+    ("early-eof", "if remaining <= 0:\n                    return",
+     "if closed:\n                    return", "False is not true : PTY closure cut short the exit deadline"),
+    ("abnormal", '"exited":code == 0', '"exited":code is not None',
+     "True is not false : abnormal termination accepted"),
+    ("aggregate", 'not case["exited"]', 'False', "0 != 1 : failed matrix returned success"),
+]
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def check(why, condition):
+    if not condition:
+        raise RuntimeError(why)
+
+
+def exercise(root, expected=None):
+    result = subprocess.run([sys.executable, "-I", TEST], cwd=root, capture_output=True,
+                            timeout=70, text=True)
+    log = result.stderr
+    check("invalid run: " + log, not result.stdout and log.count("Ran 1 test in ") == 1)
+    if expected is None:
+        check("unhealthy baseline: " + log, result.returncode == 0 and log.endswith("\nOK\n"))
+    else:
+        check("unexpected outcome: " + log,
+              result.returncode == 1 and log.count("Traceback") == 1
+              and log.count("FAIL: test_shutdown (__main__.Shutdown.test_shutdown)") == 1
+              and log.count("\nAssertionError: " + expected + "\n") == 1
+              and log.endswith("\nFAILED (failures=1)\n"))
+
+
+def main(commit):
+    check("expected exact HEAD", git("rev-parse", "HEAD").decode().strip() == commit)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in [DRIVER, TEST, "cli/test/helpers/tui_pty_driver.py", "scripts/mutation/tui_shutdown.py"]:
+            content = git("show", commit + ":" + name)
+            check("uncommitted input " + name, content == Path(name).read_bytes())
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(content)
+        script = root / DRIVER
+        original = script.read_bytes()
+        exercise(root)
+        for name, before, after, expected in ROWS:
+            check("ambiguous mutation", original.count(before.encode()) == 1)
+            mutant = original.replace(before.encode(), after.encode())
+            try:
+                script.write_bytes(mutant)
+                exercise(root, expected)
+            finally:
+                script.write_bytes(original)
+                check("restore failed", script.read_bytes() == original)
+                exercise(root)
+            print(json.dumps(dict(source=commit, name=name, test="Shutdown.test_shutdown",
+                                  mutant=hashlib.sha256(mutant).hexdigest(), assertion=expected,
+                                  restored=True, result="KILLED")))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
