@@ -63,7 +63,7 @@ import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy, mcpGroupName, mcpGroupsTriggeredBy, mcpToolsNeedGroups, toolGroupOf } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
 import { credentialOriginOf, InferenceError, TokenCountError } from "./client.js";
-import { TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
+import { TurnNotificationError, TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
 import { HybridSearchEngine } from "./embeddings.js";
 import { comparableEndpoint, persistableEndpoint } from "./core/endpoint_identity.js";
 import { SynthesizerEngine } from "./synthesizer.js";
@@ -548,6 +548,8 @@ export class AutonomousAgent {
     step: number;
     currentTool?: string;
     cancelRequestedAt?: string;
+    /** A terminal result is visible, even if its synchronous observers have not returned. */
+    resultPublished?: boolean;
     /** Tool that was executing when the stop request arrived (cannot be force-stopped). */
     toolInFlightAtCancel?: string;
     onConfirm?: ConfirmHandler;
@@ -6908,11 +6910,11 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * dispatch is admitted for the active turn. A command already running is ended by the runner (its whole process
    * group, through the bridge's turn signal) and awaited until it settles; background processes earlier commands of
    * this session left running are ended too (REQ-AGT-109).
-   * Returns false when no turn is active or cancellation was already requested.
+   * Returns false when idle, after terminal publication, or when cancellation was already requested.
    */
   public requestCancel(reason: string = "operator"): boolean {
     const turn = this.activeTurn;
-    if (!turn || turn.cancelRequestedAt) return false;
+    if (!turn || turn.cancelRequestedAt || turn.resultPublished) return false;
     turn.cancelRequestedAt = new Date().toISOString();
     this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("stop", "session", { reason, phase: turn.phase, step: turn.step }));
     if (turn.phase === "tool") turn.toolInFlightAtCancel = turn.currentTool;
@@ -7266,6 +7268,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
       return result;
+    } catch (error) {
+      if (error instanceof TurnNotificationError) result = error.result;
+      throw error;
     } finally {
       if (result) {
         if (!cancelledBeforeAdmission) this.settlePendingTurn();
@@ -7534,6 +7539,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       } else {
         turnResult = await this.runTurn(taskPrompt, onConfirm, options);
       }
+    } catch (error) {
+      if (error instanceof TurnNotificationError) {
+        // A phase result cannot stand in for the unfinished TDD workflow.
+        if (this.config.tdd) throw new Error("TDD phase notification failed: " + error.message, { cause: error });
+        turnResult = error.result;
+      }
+      throw error;
     } finally {
       this.worktreeRunTurnAuthorized = false;
       if (this.activeWorktree?.kind === "named") {

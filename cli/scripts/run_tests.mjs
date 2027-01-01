@@ -120,6 +120,7 @@ function runSegment(segment) {
         }
         if (message.timeout && !result.timedOut) {
           result.timedOut = message.timeout;
+          result.position = message.position;
           const activeTest = message.activeTest
             ? `\nactive test: ${message.activeTest.name} (nesting ${message.activeTest.nesting})`
             : "";
@@ -148,8 +149,13 @@ while (remaining.length) {
   }
   if (!result.timedOut) { crashed = true; break; }
   timedOut.push(result.timedOut);
-  const at = remaining.findIndex((f) => path.resolve(cli, f) === result.timedOut);
-  remaining = at < 0 ? [] : remaining.slice(at + 1);
+  const at = result.position;
+  if (!Number.isSafeInteger(at) || at < 0 || at >= remaining.length ||
+      path.resolve(cli, remaining[at]) !== result.timedOut) {
+    crashed = true;
+    break;
+  }
+  remaining = remaining.slice(at + 1);
 }
 
 if (process.env.NEXUS_TEST_DURATIONS_OUT) {

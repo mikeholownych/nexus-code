@@ -76,6 +76,8 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
     close: async () => gw.down(),
   };
   const server = http.createServer((req, res) => {
+    // A real idle timeout must not inject an unscripted reset between virtual-clock replays.
+    res.setHeader("connection", "close");
     gw.authorizations.push(req.headers.authorization);
     if (req.url?.endsWith("/models")) {
       // Capability discovery also reads /models; only availability probes count as probes.

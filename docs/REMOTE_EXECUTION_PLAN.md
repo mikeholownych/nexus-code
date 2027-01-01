@@ -79,6 +79,13 @@ regression coverage, except where the implementation column names new tests.
 
 ## EC-1 agreement
 
+The [consumer conformance plan](EC1_CONSUMER_CONFORMANCE.md) records the
+offline fixture harness, compatibility matrix and cancellation ordering
+requirements. Its synthetic tests do not establish shared conformance.
+The [release-head report](NXE_RELEASE_QUALIFICATION_7473BC61.md) records
+exact evidence and remaining governance and interoperability blockers.
+
+
 The companion design describes EW-01 enrollment and read-only diagnostics.
 It does not establish a runner API. EW-02 through EW-08 remain separate work.
 No wire schema or fixture digest has been agreed for this client.
@@ -253,3 +260,17 @@ is Linux-only. The test now asserts the existing fail-closed behavior on
 unsupported hosts and retains all binary and deletion checks on Linux. The
 targeted test passed on Linux with Node 22.24.0 and 24.11.1, and TypeScript
 typechecking passed. The next hosted run must establish macOS behavior.
+
+## Offline EC-1 qualification continuation
+
+See the [qualification record](EC1_CONSUMER_QUALIFICATION.md) for the
+proposed contract inventory, consumer tests, mutation traceability and
+remaining provider-dependent gates. No runtime route or accepted wire pin
+is enabled by this work.
+
+## Offline EC-1 proposal reconciliation
+
+The [d598 proposal audit](EC1_PROPOSAL_D598_RECONCILIATION.md) records the
+independent inventory and schema checks and outstanding provider decisions.
+The proposal remains unaccepted. Remote routing and provider-dependent
+controls A10, E03 and E05 remain disabled or blocked.

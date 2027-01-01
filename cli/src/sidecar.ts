@@ -28,7 +28,7 @@ import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/comp
 import { isNexusDirPermissive } from "./doctor.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { redactForPersistence, redactPathForOutput, SensitivePersistenceError } from "./core/persistence_protection.js";
-import { TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn } from "./core/turn.js";
+import { TurnNotificationError, TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn } from "./core/turn.js";
 import { getGitInfo } from "./git.js";
 import { redactSecrets, redactSecretPatterns } from "./ui.js";
 import { approvalReview } from "./approval_review.js";
@@ -1290,12 +1290,14 @@ export class SidecarServer {
     agent.setProgressListener(() => this.saveSession(label));
     const droppedStart = agent.integratorEventsDropped();
     let turn: TurnResult;
+    let notificationFailed = false;
     let receipts: TurnUsageReceipt[];
     try {
       const measured = await UsageLedger.global().withTurnUsage(async () => {
         try {
           return await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
         } catch (err) {
+          notificationFailed = err instanceof TurnNotificationError;
           return failedTurnFromError(err, this.budget().max_steps, agent.hasUnverifiedChanges());
         }
       });
@@ -1340,6 +1342,7 @@ export class SidecarServer {
       ...(usage !== undefined ? { usage } : {}),
       ...(dropped > 0 ? { integrator_events_dropped: dropped } : {}),
     });
+    if (notificationFailed) this.emit({ type: "notice", text: "Turn notification failed." });
   }
 
   private requestApproval(

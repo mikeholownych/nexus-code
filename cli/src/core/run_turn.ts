@@ -17,7 +17,7 @@ import { calculateContextBudget, countTokens } from "../tokens.js";
 import { discoverVerifier } from "../tester.js";
 import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
-import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
+import { TurnNotificationError, TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
 import { withDurableSync } from "./durable_file.js";
 import {
   MAX_OVERFLOW_COMPACTION_RETRIES,
@@ -1641,17 +1641,25 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         result = this.buildTurnResult(resultInput);
       }
     }
+    turn.resultPublished = true;
     this.lastTurnResult = result;
-    if (this.flightRecorder) {
-      this.flightRecorder.recordSessionEnd(
-        `${summarizeTurn(result).heading}: ${summarizeTurn(result).line}`,
-        result.execution === "COMPLETED" && (result.outcome === "VERIFIED" || result.outcome === "NOT_REQUIRED"),
-        this.totalTokens
-      );
+    try {
+      if (this.flightRecorder) {
+        this.flightRecorder.recordSessionEnd(
+          `${summarizeTurn(result).heading}: ${summarizeTurn(result).line}`,
+          result.execution === "COMPLETED" && (result.outcome === "VERIFIED" || result.outcome === "NOT_REQUIRED"),
+          this.totalTokens
+        );
+      }
+      this.ui.turnSummary(result, this.completionSummary);
+    } catch (error) {
+      throw new TurnNotificationError(result, error);
     }
-    this.ui.turnSummary(result, this.completionSummary);
     return result;
   } catch (err: any) {
+    // A notification error must propagate without replacing the published
+    // result or checkpointing a second, contradictory terminal outcome.
+    if (turn.resultPublished) throw err;
     if (deadlineTimer) clearTimeout(deadlineTimer);
     tracker.finishTaskElapsedBudget(Date.now());
     turn.closing = true;
@@ -1710,15 +1718,20 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         result = this.buildTurnResult(resultInput);
       }
     }
+    turn.resultPublished = true;
     this.lastTurnResult = result;
-    if (this.flightRecorder) {
-      this.flightRecorder.recordSessionEnd(
-        `${summarizeTurn(result).heading}: ${summarizeTurn(result).line}`,
-        false,
-        this.totalTokens
-      );
+    try {
+      if (this.flightRecorder) {
+        this.flightRecorder.recordSessionEnd(
+          `${summarizeTurn(result).heading}: ${summarizeTurn(result).line}`,
+          false,
+          this.totalTokens
+        );
+      }
+      this.ui.turnSummary(result, this.completionSummary);
+    } catch (error) {
+      throw new TurnNotificationError(result, error);
     }
-    this.ui.turnSummary(result, this.completionSummary);
     return result;
   } finally {
     externalSignal?.removeEventListener("abort", onExternalAbort);
