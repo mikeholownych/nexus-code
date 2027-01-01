@@ -144,7 +144,8 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     const unsafe = launch("console.log('unexpected launch')");
     assert.equal(unsafe.error, undefined);
     assert.equal(unsafe.signal, null);
-    assert.ok(unsafe.status === 1, "external Git settings accepted");
+    assert.ok(!unsafe.stdout.includes("unexpected launch"), "external Git settings accepted");
+    assert.equal(unsafe.status, 1);
     assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
