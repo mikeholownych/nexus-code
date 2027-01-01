@@ -22,7 +22,7 @@ jobs:
       - &source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          ref: 4430d6bcbdd4c9c16e26226aabda9237e467a64a
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          test "$(git rev-parse HEAD)" = 4430d6bcbdd4c9c16e26226aabda9237e467a64a
           test "$(node -v)" = v22.22.1
           test "$(npm -v)" = 10.9.4
           node scripts/sync-version.mjs --check
@@ -139,8 +139,8 @@ jobs:
           export NEXUS_ACCEPTANCE_EVIDENCE_PATH="$HOME/acceptance-${sha256:0:12}.json"
           printf '%s  %s\n' "$sha256" "$NEXUS_PACKAGE_ARCHIVE" | shasum -a 256 -c
           tar -xzf "$NEXUS_PACKAGE_ARCHIVE" -C "$HOME"
-          test "$(git rev-parse HEAD)" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
-          test "$(jq -r .revision "$NEXUS_PACKAGE_ROOT/compatibility.json")" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          test "$(git rev-parse HEAD)" = 4430d6bcbdd4c9c16e26226aabda9237e467a64a
+          test "$(jq -r .revision "$NEXUS_PACKAGE_ROOT/compatibility.json")" = 4430d6bcbdd4c9c16e26226aabda9237e467a64a
           test "$(jq -r .version "$NEXUS_PACKAGE_ROOT/compatibility.json")" = "$(node -p 'require("./package.json").version')"
           node -v
           echo "Evaluating sha256=$sha256"
