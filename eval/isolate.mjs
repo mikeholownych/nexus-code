@@ -898,8 +898,12 @@ function protectedRuntimeRootProblem(root) {
 
 // The provisioned account permits sudo for Bubblewrap alone. Never put a
 // Node supervisor behind that account switch or expand the sudo allowlist.
-export function siblingRuntime(config, command, root) {
-  return !config.runAs && (config.agent ?? "nexus") === "nexus" && command === path.join(root, "bin/nexus") ? root : undefined;
+// T3 tasks start the installed sidecar through env instead of the launcher (createAgentLaunchPayload).
+export function siblingRuntime(config, command, argv, root) {
+  if (config.runAs || (config.agent ?? "nexus") !== "nexus") return undefined;
+  const launcher = command === path.join(root, "bin/nexus");
+  const sidecar = command === "/usr/bin/env" && argv[0] === "node" && argv[1] === path.join(root, "lib/cli/dist/sidecar.js");
+  return launcher || sidecar ? root : undefined;
 }
 
 // All worker arguments come from the evaluator before starting candidate code. Only

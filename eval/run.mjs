@@ -623,8 +623,8 @@ function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, 
     qualification: config.qualification === true,
   });
   if (corpusOverlap) throw new Error(corpusOverlap);
-  // Only the installed evaluator's own launcher and worker can use sibling transport.
-  const siblingRoot = siblingRuntime(config, cmd, ROOT);
+  // Only the installed evaluator's own launcher or sidecar, with its worker, can use sibling transport.
+  const siblingRoot = siblingRuntime(config, cmd, argv, ROOT);
   const sandbox = agentSandboxArgv({ siblingRoot, cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
   const wrapped = config.runAs ? asUserSpec(config.runAs, sandbox) : sandbox;
   return new Promise((resolve) => {
