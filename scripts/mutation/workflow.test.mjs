@@ -97,7 +97,7 @@ test("both required Linux gate jobs enforce evaluator worker and terminal shutdo
   const shutdown = '        run: python3 -I scripts/mutation/tui_shutdown.py "$GITHUB_SHA"\n';
   const weakened = {
     "terminal step skipped": [shutdown, shutdown + "        if: false\n"],
-    "terminal step unable to fail": [shutdown, shutdown.replace("\n", " || true\n")],
+    "terminal step unable to fail": [shutdown, shutdown.trimEnd() + " || true\n"],
     "skipped after its script": [command, command + "        if: false\n"],
     "skipped before its script": [name, name + "        if: false\n"],
     "excluded Node version": ["        node: [22, 24]\n", "        node: [22, 24]\n        exclude:\n          - node: 24\n"],
