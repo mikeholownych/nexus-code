@@ -1,6 +1,7 @@
 """Run with the full commit ID from a trusted checkout on Linux."""
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -27,12 +28,19 @@ def check(why, condition):
         raise RuntimeError(why)
 
 
+def host_identity():
+    """The network namespace and /home the isolated test must not share."""
+    home = os.stat("/home")
+    return json.dumps([os.readlink("/proc/self/ns/net"), [home.st_dev, home.st_ino]])
+
+
 def exercise(root, expected=None):
     # No host home, network, environment or writable code. --dev gives the test its own terminals.
     args = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
             "--dir", "/home/test", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-            "--setenv", "HOME", "/home/test", "--setenv", "NEXUS_SHUTDOWN_MUTATION", "1"]
+            "--setenv", "HOME", "/home/test", "--setenv", "NEXUS_SHUTDOWN_MUTATION", "1",
+            "--setenv", "NEXUS_SHUTDOWN_HOST", host_identity()]
     for item in ("/usr/bin", "/usr/lib", "/usr/share", "/lib64", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd",
                  "/etc/group"):
         if Path(item).exists():
