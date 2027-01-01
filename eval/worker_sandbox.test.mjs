@@ -25,6 +25,8 @@ try {
   assert.ok(!result.output.includes("git-writable"), "Git settings writable");
   assert.ok(!result.output.includes("proxy-visible"), "worker can see evaluator proxy");
   assert.ok(result.success && result.output.includes("isolated"), JSON.stringify(result));
+  const compilers = await bridge.executeTool("run_command", {command:"go version && rustc --version && cargo --version"});
+  assert.ok(compilers.success && ["go","rustc","cargo"].every(name => compilers.output.includes("pinned " + name)), "pinned compilers not found");
   const fs = await import("node:fs");
   const {setTimeout: delay} = await import("node:timers/promises");
   const active = bridge.executeTool("run_command",{command:"touch started; sleep 1; touch late"});
@@ -70,6 +72,12 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     fs.writeFileSync(path.join(dir, "ws/.git/config"), "");
     fs.writeFileSync(path.join(dir, "proxy/probe"), "marker");
     fs.writeFileSync(path.join(dir, "home/private"), "fixture");
+    // Stand-ins for the pinned compilers, mounted where the evaluator mounts the real ones.
+    const toolchains = { goRoot: path.join(dir, "go"), rustRoot: path.join(dir, "rust") };
+    for (const [toolchain, names] of [[toolchains.goRoot, ["go"]], [toolchains.rustRoot, ["rustc", "cargo"]]]) {
+      fs.mkdirSync(path.join(toolchain, "bin"), { recursive: true });
+      for (const name of names) fs.writeFileSync(path.join(toolchain, "bin", name), `#!/bin/sh\necho "pinned ${name}"\n`, { mode: 0o755 });
+    }
     const common = [
       "--unshare-user",
       "--unshare-pid",
@@ -88,7 +96,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "--ro-bind",
       "/usr/lib",
       "/usr/lib",
-      "--ro-bind",
+      "--ro-bind-try",
       "/lib64",
       "/lib64",
       "--symlink",
@@ -106,6 +114,12 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "/home/eval",
       "--tmpfs",
       "/run",
+      "--ro-bind",
+      toolchains.goRoot,
+      "/usr/local/go",
+      "--ro-bind",
+      toolchains.rustRoot,
+      "/usr/local/nexus-qual/rust",
     ];
     const agent = [
       ...common,
@@ -141,7 +155,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "/runner/agent_sandbox.mjs",
       "--worker-fds",
     ];
-    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist });
+    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains });
     const launch = (script) =>
       spawnSync(spec.cmd, spec.argv, {
         cwd: "/",
@@ -158,6 +172,26 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    // A stopped worker cannot act on a closed channel. The supervisor still ends it, and its commands, with the run.
+    const stopped = launch(`
+      import { RustCoreBridge } from "/cli/dist/tools.js";
+      import fs from "node:fs";
+      import { setTimeout as delay } from "node:timers/promises";
+      const bridge = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
+      void bridge.executeTool("run_command", { command: "(while :; do date +%s%N > beat; sleep 0.05; done) & touch stopping; kill -STOP $PPID; wait" });
+      const deadline = performance.now() + 4000;
+      while (!(fs.existsSync("stopping") && fs.existsSync("beat")) && performance.now() < deadline) await delay(10);
+      if (!fs.existsSync("beat")) throw new Error("command never started");
+      const answer = await Promise.race([bridge.executeTool("run_command", { command: "true" }), delay(500)]);
+      if (answer !== undefined) throw new Error("worker still answers");
+      console.log("worker stopped");
+      process.exit(0);
+    `);
+    assert.equal(stopped.status, 0, stopped.stderr || String(stopped.error));
+    assert.match(stopped.stdout, /worker stopped/);
+    const beat = fs.readFileSync(dir + "/ws/beat", "utf8");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    assert.equal(fs.readFileSync(dir + "/ws/beat", "utf8"), beat, "a stopped worker's command outlived the run");
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
     const unsafe = launch("console.log('unexpected launch')");
@@ -178,4 +212,25 @@ test("only the installed Nexus launcher may select sibling RPC without an accoun
   assert.equal(select({agent:"goose"}), undefined);
   assert.equal(select({agent:"nexus", runAs:"fixture"}), undefined);
   assert.equal(isolation.siblingRuntime({}, "/other/bin/nexus", "/package"), undefined);
+});
+
+test("the installed worker binary must lie in a validated runtime mount", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "worker-core-")));
+  try {
+    const installed = path.join(dir, "package");
+    const coreDir = path.join(installed, "lib/core");
+    const binary = path.join(coreDir, "harness-core");
+    fs.mkdirSync(coreDir, { recursive: true });
+    fs.writeFileSync(binary, "");
+    assert.equal(isolation.installedWorkerCore(installed, [coreDir]), binary);
+    assert.equal(isolation.installedWorkerCore(installed, [installed]), binary, "a mounted parent directory covers the worker");
+    const outside = /outside the validated runtime/;
+    assert.throws(() => isolation.installedWorkerCore(installed, []), outside);
+    assert.throws(() => isolation.installedWorkerCore(installed, [path.join(installed, "lib/co")]), outside, "a shared name prefix is not a parent");
+    fs.renameSync(binary, path.join(dir, "elsewhere"));
+    fs.symlinkSync(path.join(dir, "elsewhere"), binary);
+    assert.throws(() => isolation.installedWorkerCore(installed, [installed]), outside, "a link can lead out of the mount");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

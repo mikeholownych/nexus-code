@@ -1,6 +1,7 @@
 """Run with the full commit ID from a trusted checkout on Linux."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -36,7 +37,8 @@ def exercise(root, expected=None):
     else:
         check("unexpected outcome: " + log,
               result.returncode == 1 and log.count("Traceback") == 1
-              and log.count("FAIL: test_shutdown (__main__.Shutdown.test_shutdown)") == 1
+              # Python before 3.11 leaves the method out of the parentheses.
+              and len(re.findall(r"^FAIL: test_shutdown \(__main__\.Shutdown(?:\.test_shutdown)?\)$", log, re.M)) == 1
               and log.count("\nAssertionError: " + expected + "\n") == 1
               and log.endswith("\nFAILED (failures=1)\n"))
 
