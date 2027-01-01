@@ -7,7 +7,7 @@ import test from "node:test";
 import * as isolation from "./isolate.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
-const core = process.env.NEXUS_CORE_BIN;
+const core = process.env.NEXUS_CORE_BIN ?? path.join(root, "core/target/release/harness-core");
 const supervisor = path.join(root, "eval/agent_sandbox.mjs");
 const dist = path.join(root, "cli/dist");
 const candidate = `
@@ -42,7 +42,7 @@ try {
 } finally { bridge.shutdown(); }
 `;
 
-test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000 }, () => {
+test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000, skip: process.platform === "linux" ? false : "Linux Bubblewrap transport" }, () => {
   if (process.env.NEXUS_WORKER_MUTATION === "1") {
     assert.equal(process.env.MUTATION_PARENT_SENTINEL, undefined);
     assert.equal(os.homedir(), "/home/test");

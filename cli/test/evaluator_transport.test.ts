@@ -1,3 +1,5 @@
+// Collect the Linux evaluator checks in the normal CLI and release shard matrix.
+import "../../eval/worker_sandbox.test.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluatorPipes, sandboxStartupRefusal } from "../src/sandbox.js";
