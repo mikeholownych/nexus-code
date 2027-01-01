@@ -181,6 +181,8 @@ jobs:
           cargo build --locked --manifest-path core/Cargo.toml --bin harness-core
           export NEXUS_CORE_BIN="$GITHUB_WORKSPACE/core/target/debug/harness-core"
           python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA"
+      - name: Require terminal shutdown controls
+        run: python3 -I scripts/mutation/tui_shutdown.py "$GITHUB_SHA"
       - name: Terminal scope gate (the second half of `npm --prefix cli test`)
         run: npm --prefix cli run test:scope
 
