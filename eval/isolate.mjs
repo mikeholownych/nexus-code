@@ -896,7 +896,16 @@ function protectedRuntimeRootProblem(root) {
   return null;
 }
 
-export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
+// All worker arguments come from the evaluator before starting candidate code. Only
+// the reviewed system mounts and compiler masks are shared with the agent.
+export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist}) {
+  const worker = [...common, "--unshare-ipc", "--unshare-uts", "--new-session",
+    "--ro-bind", core, "/worker", "--chdir", "/workspace", "--clearenv",
+    "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
+  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist})]};
+}
+
+export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
   const mountSources = candidateSandboxHostMountSources({ cwd, home, proxyDirectory, readOnlyPaths, nodeRuntime: process.execPath, supervisorPath });
   const protectedOverlap = candidateMountOverlapProblem(mountSources, protectedCorpusPaths);
   if (protectedOverlap) throw new Error(protectedOverlap);
@@ -930,6 +939,8 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   for (const source of mountSources.systemFiles) args.push("--ro-bind", source, source);
   for (const source of mountSources.nodeBuiltinFiles) args.push("--ro-bind", source, source);
   for (const source of mountSources.systemEtcDirectories) args.push("--ro-bind", source, source);
+  const common = [...args, "--symlink", "usr/bin", "/bin", "--bind", workspace, "/workspace",
+    "--tmpfs", "/home", "--dir", "/home/eval", "--tmpfs", "/run", ...compilerExposureMaskArgs(compilerExposure)];
   const isolatedHome = mountSources.runtimeSources.home;
   args.push("--symlink", "usr/bin", "/bin", "--bind", workspace, "/workspace", "--tmpfs", "/home", "--dir", "/home/eval", "--bind", isolatedHome, "/home/eval", "--tmpfs", "/run");
   args.push("--dir", "/run/eval-proxy", "--ro-bind", mountSources.runtimeSources.proxyDirectory, "/run/eval-proxy");
@@ -953,6 +964,15 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   args.push("--ro-bind", mountSources.runtimeSources.supervisorPath, "/runner/agent_sandbox.mjs");
   args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--setenv", "CI", "1", "--");
   args.push("/runner/node", "/runner/agent_sandbox.mjs");
+  if (siblingRoot) {
+    const coreDir = path.join(siblingRoot, "lib/core");
+    const core = path.join(coreDir, "harness-core");
+    if (!mountSources.runtimeSources.readOnlyPaths.includes(coreDir) || fs.realpathSync(core) !== core || !fs.statSync(core).isFile()) {
+      throw new Error("installed evaluator worker is outside the validated runtime");
+    }
+    return evaluatorWorkerSpec({agent:[...args,"--worker-fds"], common, core, workspace,
+      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist")});
+  }
   return { cmd: BWRAP, argv: args };
 }
 

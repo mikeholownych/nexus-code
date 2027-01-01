@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import * as isolation from "./isolate.mjs";
+
+const root = path.resolve(import.meta.dirname, "..");
+const core = process.env.NEXUS_CORE_BIN;
+const supervisor = path.join(root, "eval/agent_sandbox.mjs");
+const dist = path.join(root, "cli/dist");
+const candidate = `
+import { sandboxStartupRefusal } from "/cli/dist/sandbox.js";
+import { RustCoreBridge } from "/cli/dist/tools.js";
+import assert from "node:assert/strict";
+assert.equal(sandboxStartupRefusal("bwrap"), undefined);
+assert.ok(sandboxStartupRefusal("docker", false));
+const bridge = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
+try {
+  assert.ok(bridge.workerLaunch(["call"], "files").refused, "one-shot fallback allowed");
+  const write = await bridge.executeTool("write_file", {path:"proof", content:"isolated"});
+  assert.ok(write.success, JSON.stringify(write));
+  const result = await bridge.executeTool("run_command", {command:"test -e .git/config && test ! -w .git/config && test ! -e /run/eval-proxy && test ! -e /home/eval/private && test -z \\"$LOCAL_LLM_API_KEY\\" && ! unshare -Ur true && cat proof"});
+  assert.ok(result.success && result.output.includes("isolated"), JSON.stringify(result));
+  console.log("isolated RPC completed");
+} finally { bridge.shutdown(); }
+`;
+
+test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000 }, () => {
+  assert.ok(core && fs.existsSync(core), "matching worker required");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workers-"));
+  try {
+    for (const part of ["ws", "ws/.git", "proxy", "home"]) fs.mkdirSync(path.join(dir, part));
+    fs.writeFileSync(path.join(dir, "ws/.git/config"), "");
+    fs.writeFileSync(path.join(dir, "home/private"), "fixture");
+    const common = [
+      "--unshare-user",
+      "--unshare-pid",
+      "--unshare-net",
+      "--disable-userns",
+      "--die-with-parent",
+      "--proc",
+      "/proc",
+      "--dev",
+      "/dev",
+      "--tmpfs",
+      "/tmp",
+      "--ro-bind",
+      "/usr/bin",
+      "/usr/bin",
+      "--ro-bind",
+      "/usr/lib",
+      "/usr/lib",
+      "--ro-bind",
+      "/lib64",
+      "/lib64",
+      "--symlink",
+      "usr/lib",
+      "/lib",
+      "--symlink",
+      "usr/bin",
+      "/bin",
+      "--bind",
+      dir + "/ws",
+      "/workspace",
+      "--tmpfs",
+      "/home",
+      "--dir",
+      "/home/eval",
+      "--tmpfs",
+      "/run",
+    ];
+    const agent = [
+      ...common,
+      "--bind",
+      dir + "/home",
+      "/home/eval",
+      "--ro-bind",
+      dir + "/proxy",
+      "/run/eval-proxy",
+      "--ro-bind",
+      supervisor,
+      "/runner/agent_sandbox.mjs",
+      "--ro-bind",
+      process.execPath,
+      "/runner/node",
+      "--ro-bind",
+      dist,
+      "/cli/dist",
+      "--ro-bind",
+      root + "/cli/node_modules",
+      "/cli/node_modules",
+      "--ro-bind",
+      root + "/cli/package.json",
+      "/cli/package.json",
+      "--ro-bind",
+      core,
+      "/core",
+      "--chdir",
+      "/workspace",
+      "--clearenv",
+      "--",
+      "/runner/node",
+      "/runner/agent_sandbox.mjs",
+      "--worker-fds",
+    ];
+    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist });
+    const child = spawnSync(spec.cmd, spec.argv, {
+      cwd: "/",
+      env: {},
+      encoding: "utf8",
+      timeout: 20000,
+      input: JSON.stringify({
+        command: "/runner/node",
+        argv: ["--input-type=module", "-e", candidate],
+        env: { HOME: "/home/eval", PATH: "/usr/bin:/bin", LOCAL_LLM_API_KEY: "fixture" },
+      }),
+    });
+    assert.equal(child.status, 0, child.stderr || String(child.error));
+    assert.match(child.stdout, /isolated RPC completed/);
+    assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

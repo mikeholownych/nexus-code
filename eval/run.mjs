@@ -623,7 +623,9 @@ function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, 
     qualification: config.qualification === true,
   });
   if (corpusOverlap) throw new Error(corpusOverlap);
-  const sandbox = agentSandboxArgv({ cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
+  // Only the installed evaluator's own launcher and worker can use sibling transport.
+  const siblingRoot = config.agent === "nexus" && cmd === path.join(ROOT, "bin/nexus") ? ROOT : undefined;
+  const sandbox = agentSandboxArgv({ siblingRoot, cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
   const wrapped = config.runAs ? asUserSpec(config.runAs, sandbox) : sandbox;
   return new Promise((resolve) => {
     const { child, containment } = spawnContained(wrapped, config.resources ?? null, { cwd: "/", env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
