@@ -21,6 +21,7 @@ ROWS = [
     ('git-include', SUPERVISOR, 'lock.readOnly.some(', 'false && lock.readOnly.some(', 'external Git settings accepted'),
     ('retirement', SUPERVISOR, 'for (const fd of workerFds) fs.closeSync(fd);', '', 'command survived relay retirement'),
     ('proxy', 'eval/isolate.mjs', '"--ro-bind", core, "/worker"', '"--ro-bind", agent[agent.indexOf("/run/eval-proxy") - 1], "/run/eval-proxy", "--ro-bind", core, "/worker"', 'worker can see evaluator proxy'),
+    ('compilers', 'eval/isolate.mjs', 'candidateAgentPath(undefined, toolchains)', '"/usr/bin:/bin"', 'pinned compilers not found'),
     ('one-shot', 'cli/src/tools.ts', 'workerArgs.length !== 1 || workerArgs[0] !== "rpc"', 'false', 'one-shot fallback allowed'),
 ]
 
@@ -61,10 +62,10 @@ def exercise(root, expected=None):
     result = subprocess.run(args, env={'MUTATION_PARENT_SENTINEL': 'test'}, cwd='/',
                             capture_output=True, timeout=45, text=True)
     log = result.stdout
-    require(not result.stderr and '# tests 2\n' in log and '# skipped 0\n' in log and '# cancelled 0\n' in log,
+    require(not result.stderr and '# tests 3\n' in log and '# skipped 0\n' in log and '# cancelled 0\n' in log,
             result.stderr + log)
     if not expected:
-        require(result.returncode == 0 and f'ok 1 - {NAME}\n' in log and '# pass 2\n' in log, log)
+        require(result.returncode == 0 and f'ok 1 - {NAME}\n' in log and '# pass 3\n' in log, log)
     else:
         require(result.returncode == 1 and f'not ok 1 - {NAME}\n' in log and '# fail 1\n' in log
                 and 'code: \'ERR_ASSERTION\'' in log and re.search(

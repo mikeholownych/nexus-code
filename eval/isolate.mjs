@@ -903,12 +903,24 @@ export function siblingRuntime(config, command, root) {
 }
 
 // All worker arguments come from the evaluator before starting candidate code. Only
-// the reviewed system mounts and compiler masks are shared with the agent.
-export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist}) {
+// the reviewed system mounts and compiler masks are shared with the agent. Commands run in
+// the worker, so its PATH names the pinned compilers that those mounts contain.
+export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains}) {
   const worker = [...common, "--unshare-ipc", "--unshare-uts", "--new-session",
     "--ro-bind", core, "/worker", "--chdir", "/workspace", "--clearenv",
-    "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
+    "--setenv", "PATH", candidateAgentPath(undefined, toolchains), "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
   return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist})]};
+}
+
+/** The installed worker binary, when a validated runtime mount holds its directory or a directory above it. */
+export function installedWorkerCore(siblingRoot, readOnlyPaths) {
+  const coreDir = path.join(siblingRoot, "lib/core");
+  const core = path.join(coreDir, "harness-core");
+  const mounted = readOnlyPaths.some((root) => coreDir === root || coreDir.startsWith(`${root}${path.sep}`));
+  if (!mounted || fs.realpathSync(core) !== core || !fs.statSync(core).isFile()) {
+    throw new Error("installed evaluator worker is outside the validated runtime");
+  }
+  return core;
 }
 
 export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
@@ -971,13 +983,9 @@ export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readO
   args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--setenv", "CI", "1", "--");
   args.push("/runner/node", "/runner/agent_sandbox.mjs");
   if (siblingRoot) {
-    const coreDir = path.join(siblingRoot, "lib/core");
-    const core = path.join(coreDir, "harness-core");
-    if (!mountSources.runtimeSources.readOnlyPaths.includes(coreDir) || fs.realpathSync(core) !== core || !fs.statSync(core).isFile()) {
-      throw new Error("installed evaluator worker is outside the validated runtime");
-    }
+    const core = installedWorkerCore(siblingRoot, mountSources.runtimeSources.readOnlyPaths);
     return evaluatorWorkerSpec({agent:[...args,"--worker-fds"], common, core, workspace,
-      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist")});
+      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist"), toolchains:mountSources.toolchainRoots});
   }
   return { cmd: BWRAP, argv: args };
 }
