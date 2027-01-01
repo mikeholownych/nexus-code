@@ -849,12 +849,56 @@ export function isSandboxAvailable(mode: SandboxMode = (process.platform === "da
   return sandboxModesForAuto().some((engine) => isSandboxAvailable(engine));
 }
 
+// The installed evaluator passes two already-confined RPC channels. An
+// environment variable alone must never authorize local process execution.
+function inheritedEvaluatorPipes(): boolean {
+  if (process.platform !== "linux" || process.env.NEXUS_EVALUATOR_PIPES !== "1" || process.cwd() !== "/workspace") return false;
+  try {
+    const parent = "/proc/" + process.ppid;
+    const argv = fs.readFileSync(parent + "/cmdline", "utf8").split("\0");
+    return argv.length === 4 && argv[0] === "/runner/node" && argv[1] === "/runner/agent_sandbox.mjs" && argv[2] === "--worker-fds"
+      && fs.readlinkSync(parent + "/exe") === "/runner/node"
+      && /^\s*\d+\s+\d+\s+1\s*$/.test(fs.readFileSync("/proc/self/uid_map", "utf8"))
+      && [3, 4, 5, 6].every(fd => fs.fstatSync(fd).isSocket());
+  } catch {
+    return false; // Missing process or descriptor evidence denies the transport.
+  }
+}
+
+// Capture descriptor identities before any relay can consume a pair. Never
+// re-attach after shutdown, even when the kernel has reused the FD numbers.
+const inheritedWorkers = inheritedEvaluatorPipes()
+  ? new Map([3, 4, 5, 6].map(fd => [fd, fs.fstatSync(fd).ino]))
+  : undefined;
+
+export function evaluatorPipes(): boolean {
+  return inheritedWorkers !== undefined;
+}
+
+export function evaluatorChannel(files: boolean): number[] | undefined {
+  if (!inheritedWorkers) return undefined;
+  const pair = files ? [5, 6] : [3, 4];
+  try {
+    return pair.every(fd => inheritedWorkers.has(fd) && fs.fstatSync(fd).ino === inheritedWorkers.get(fd)) ? pair : undefined;
+  } catch {
+    return undefined; // Closed descriptors cannot provide a worker.
+  }
+}
+
+export function releaseEvaluatorChannel(pair: number[]): void {
+  for (const fd of pair) {
+    if (!inheritedWorkers?.delete(fd)) throw new Error("Evaluator channel was already consumed");
+    fs.closeSync(fd);
+  }
+}
+
 /** A session cannot start without an enforcing engine unless the operator explicitly opted out. */
 export function sandboxStartupRefusal(requested: SandboxMode | boolean | string, available?: boolean): string | undefined {
   if (requested === "none") return undefined;
   const mode: SandboxMode = typeof requested === "string" && ["auto", "bwrap", "docker", "seatbelt"].includes(requested)
     ? requested as SandboxMode
     : "auto";
+  if ((mode === "auto" || mode === "bwrap") && evaluatorPipes()) return undefined;
   if (available ?? isSandboxAvailable(mode)) return undefined;
   return sandboxRefusalText(sandboxHelp(mode));
 }

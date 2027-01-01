@@ -68,3 +68,17 @@ test("dispatch validates workflow pins even when the selected ref predates the t
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("both required Linux gate jobs enforce installed evaluator worker controls", () => {
+  const gates = job(read("ci.yml"), "test-gates");
+  assert.match(gates, /node: \[22, 24\]/);
+  const lines = gates.split("\n");
+  const command = '          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA"';
+  const index = lines.indexOf(command);
+  assert.ok(index > 2, "evaluator transport controls absent");
+  assert.equal(lines[index - 1], '          export NEXUS_CORE_BIN="$GITHUB_WORKSPACE/core/target/debug/harness-core"');
+  assert.equal(lines[index - 2], '          cargo build --locked --manifest-path core/Cargo.toml --bin harness-core');
+  assert.equal(lines[index - 3], "        run: |");
+  assert.match(lines[index - 4], /^      - name: /);
+  assert.doesNotMatch(gates, /continue-on-error|^    if:/m);
+});
