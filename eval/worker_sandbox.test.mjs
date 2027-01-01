@@ -43,6 +43,13 @@ try {
 `;
 
 test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000 }, () => {
+  if (process.env.NEXUS_WORKER_MUTATION === "1") {
+    assert.equal(process.env.MUTATION_PARENT_SENTINEL, undefined);
+    assert.equal(os.homedir(), "/home/test");
+    assert.equal(fs.statfsSync("/tmp").type, 0x01021994);
+    assert.throws(() => fs.writeFileSync(path.join(root,"cli/dist/write-probe"), "no"), {code:"EROFS"});
+    assert.throws(() => fs.writeFileSync(path.join(root,"cli/node_modules/write-probe"), "no"), {code:"EROFS"});
+  }
   assert.ok(core && fs.existsSync(core), "matching worker required");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workers-"));
   try {
@@ -150,4 +157,13 @@ test("installed evaluator uses networkless sibling RPC without nested user names
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("only the installed Nexus launcher may select sibling RPC without an account switch", () => {
+  const select = config => isolation.siblingRuntime(config, "/package/bin/nexus", "/package");
+  assert.equal(select({}), "/package");
+  assert.equal(select({agent:"nexus"}), "/package");
+  assert.equal(select({agent:"goose"}), undefined);
+  assert.equal(select({agent:"nexus", runAs:"fixture"}), undefined);
+  assert.equal(isolation.siblingRuntime({}, "/other/bin/nexus", "/package"), undefined);
 });

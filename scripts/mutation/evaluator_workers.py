@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,13 +36,32 @@ def sha(data):
 
 
 def exercise(root, expected=None):
-    result = subprocess.run(['node', '--test', '--test-reporter=tap', TEST], cwd=root,
+    # No host home, network, socket directories, environment or writable code.
+    # This outer namespace must allow the two real nested Bubblewrap launches.
+    args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
+            '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home',
+            '--dir', '/home/test', '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
+            '--setenv', 'HOME', '/home/test', '--setenv', 'NEXUS_WORKER_MUTATION', '1',
+            '--setenv', 'NEXUS_CORE_BIN', '/worker-source']
+    for key in ('CONFIG', 'STATE', 'DATA', 'CACHE'):
+        args.extend(['--setenv', 'XDG_' + key + '_HOME', '/home/test/' + key.lower()])
+    for item in ('/usr/bin', '/usr/lib', '/lib64', '/etc/ld.so.cache', '/etc/passwd', '/etc/group'):
+        if Path(item).exists():
+            args.extend(['--ro-bind', item, item])
+    args.extend(['--symlink', 'usr/lib', '/lib', '--symlink', 'usr/bin', '/bin',
+                 '--ro-bind', str(Path(shutil.which('node')).resolve()), '/node',
+                 '--ro-bind', str(Path(os.environ['NEXUS_CORE_BIN']).resolve()), '/worker-source'])
+    for item in ('cli/package.json', 'cli/node_modules', 'cli/dist', TEST, SUPERVISOR,
+                 'eval/isolate.mjs', 'eval/resources.mjs', 'eval/toolchain-versions.json'):
+        args.extend(['--ro-bind', str((root/item).resolve()), '/src/' + item])
+    args.extend(['--remount-ro', '/', '--chdir', '/src', '--', '/node', '--test', '--test-reporter=tap', TEST])
+    result = subprocess.run(args, env={'MUTATION_PARENT_SENTINEL': 'test'}, cwd='/',
                             capture_output=True, timeout=45, text=True)
     log = result.stdout
-    require(not result.stderr and '# tests 1\n' in log and '# skipped 0\n' in log and '# cancelled 0\n' in log,
+    require(not result.stderr and '# tests 2\n' in log and '# skipped 0\n' in log and '# cancelled 0\n' in log,
             result.stderr + log)
     if not expected:
-        require(result.returncode == 0 and f'ok 1 - {NAME}\n' in log and '# pass 1\n' in log, log)
+        require(result.returncode == 0 and f'ok 1 - {NAME}\n' in log and '# pass 2\n' in log, log)
     else:
         require(result.returncode == 1 and f'not ok 1 - {NAME}\n' in log and '# fail 1\n' in log
                 and 'code: \'ERR_ASSERTION\'' in log and re.search(

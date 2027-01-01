@@ -896,6 +896,12 @@ function protectedRuntimeRootProblem(root) {
   return null;
 }
 
+// The provisioned account permits sudo for Bubblewrap alone. Never put a
+// Node supervisor behind that account switch or expand the sudo allowlist.
+export function siblingRuntime(config, command, root) {
+  return !config.runAs && (config.agent ?? "nexus") === "nexus" && command === path.join(root, "bin/nexus") ? root : undefined;
+}
+
 // All worker arguments come from the evaluator before starting candidate code. Only
 // the reviewed system mounts and compiler masks are shared with the agent.
 export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist}) {
