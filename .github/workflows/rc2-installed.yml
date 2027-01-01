@@ -86,7 +86,38 @@ jobs:
             grep -Fx preserved config/nexus/sentinel
             grep -Fx preserved state/nexus/sentinel
           done
-          python3 "$GITHUB_WORKSPACE/cli/test/fixtures/goal_tui_pty.py" "$root/lib/core/nexus-tui" "$(command -v node)"
+          script=$GITHUB_WORKSPACE/cli/test/fixtures/goal_tui_pty.py
+          if [[ $platform == macos-arm64 ]]; then
+            # The Linux fixture stops draining the PTY after sending Ctrl-C.
+            # Exercise the same inspector assertions and bound shutdown on Darwin.
+            python3 - "$script" <<'PY'
+          import pathlib, sys
+          source = pathlib.Path(sys.argv[1]).read_text()
+          anchor = '                time.sleep(0.1)'
+          assert source.count(anchor) == 1
+          source = source.replace(anchor, '''
+                          until = time.monotonic() + .1
+                          while time.monotonic() < until:
+                              if select.select([fd], [], [], .01)[0]:
+                                  try:
+                                      if not os.read(fd, 65536):
+                                          break
+                                  except OSError as err:
+                                      if err.errno != 5:
+                                          raise
+                                      break
+          ''')
+          before = '                os.kill(pid, signal.SIGTERM)\n                os.waitpid(pid, 0)'
+          assert source.count(before) == 1
+          pathlib.Path('darwin.py').write_text(source.replace(before,
+              '                if not os.waitpid(pid, os.WNOHANG)[0]:\n'
+              '                    os.kill(pid, signal.SIGKILL)\n'
+              '                    os.waitpid(pid, 0)\n'
+              '                    raise AssertionError("TUI failed to exit after interrupt")'))
+          PY
+            script=$HOME/darwin.py
+          fi
+          python3 -u "$script" "$root/lib/core/nexus-tui" "$(command -v node)"
     env:
       EXPECTED: linux-x86_64
 
@@ -98,7 +129,7 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24]
-        os: [ubuntu-22.04-arm, macos-latest]
+        os: [ubuntu-24.04-arm, macos-latest]
     env:
       EXPECTED: ${{ matrix.os == 'macos-latest' && 'macos-arm64' || 'linux-arm64' }}
     steps:
@@ -162,6 +193,7 @@ jobs:
         run: |
           set -euo pipefail
           export HOME="$RUNNER_TEMP/offline"
+          export PATH=/usr/bin:/bin:$PATH
           mkdir "$HOME"
           export XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
           file=nexus-linux-x86_64-v1.4.2-rc.2.tar.gz
@@ -173,6 +205,43 @@ jobs:
           sha256=afe6415410a18b639aa4b156f45386436b187b22a755ca89c953d85b1bae03bd
           printf '%s  %s\n' "$sha256" "$NEXUS_PACKAGE_ARCHIVE" | shasum -a 256 -c
           tar -xzf "$NEXUS_PACKAGE_ARCHIVE" -C "$HOME"
-          node --test eval/package_runtime.test.mjs
-          test -s "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
-          sha256sum "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+          # Preserve the first failure. Classify a separate diagnostic run
+          # without exposing task data, paths or raw error text in the log.
+          diagnose() {
+            mkdir "$HOME/diagnostic"
+            cd "$HOME/diagnostic"
+            cp -R "$GITHUB_WORKSPACE/eval/datasets/core-v1" dataset
+            if "$NEXUS_PACKAGE_ROOT/bin/nexus" eval --dataset "$PWD/dataset" --split benchmark --runs 1 --max-steps 1 --max-minutes 1 --output score.json >out 2>err; then
+              echo "Diagnostic scorer finished"
+            else
+              echo "Diagnostic scorer failed"
+            fi
+            python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('score.json.artifacts')
+          for line in (root / 'results.jsonl').read_text().splitlines():
+              record = json.loads(line)
+              print('task exit', record.get('exitCode'), 'turn', bool(record.get('turn')))
+              problem = record.get('error', '')
+              for item in ('compiler exposure', 'inventory find_stderr', 'candidate containment',
+                           'could not identify', 'protected candidate', 'overlaps protected',
+                           'Bubblewrap', 'EACCES', 'ENOENT', 'symlink', 'toolchain', 'git failed'):
+                  if item in problem:
+                      print('preflight category', item)
+          for log in root.glob('logs/*/agent.stderr.log'):
+              text = log.read_text()
+              for item in ('sandbox', 'Bubblewrap', 'permission denied', 'EACCES', 'ENOENT',
+                           'Cannot find', 'not found', 'not installed', 'unavailable', 'bwrap:'):
+                  if item in text:
+                      print('startup category', item)
+          PY
+          }
+          if node --test eval/package_runtime.test.mjs; then
+            test -s "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            sha256sum "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+          else
+            status=$?
+            export LOCAL_LLM_ENDPOINT=http://127.0.0.1:1/v1 LOCAL_LLM_MODEL=offline
+            diagnose
+            exit "$status"
+          fi
