@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathAllowingMissing } from "./core/socket_files.js";
 import { isPathWithin } from "./path_within.js";
-import { sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { evaluatorPipes, evaluatorChannel, releaseEvaluatorChannel, sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -949,6 +949,17 @@ function childMemoryRefusal(workspace: string, target: string): string | undefin
     ? "Child memory isolation: a delegate cannot use the workspace's .nexus directory; it works from its inherited snapshot." : undefined;
 }
 
+// Relay bytes only. Neither executable names nor arguments cross the boundary.
+// Use a child so existing RPC cancellation and shutdown own a per-channel PID.
+const evaluatorRelay = `
+const net = require("node:net");
+const input = new net.Socket({fd:3,readable:false,writable:true});
+const output = new net.Socket({fd:4,readable:true,writable:false});
+process.stdin.pipe(input);
+output.pipe(process.stdout);
+output.on("end",()=>process.stdin.destroy());
+`;
+
 export class RustCoreBridge {
   private static activeBridges: Set<RustCoreBridge> = new Set();
   private workspace: string;
@@ -1075,7 +1086,16 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { evaluatorFds?: number[]; command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
+    if (evaluatorPipes() || process.env.NEXUS_EVALUATOR_PIPES === "1") {
+      const evaluatorFds = evaluatorChannel(role === "files");
+      if (!evaluatorFds || this.workspace !== "/workspace" || this.readOnly || this.requireSandbox ||
+          hasChildMemoryContext() || !["bwrap", "auto", true].includes(this.sandbox ?? false) ||
+          workerArgs.length !== 1 || workerArgs[0] !== "rpc") {
+        return { refused: "Evaluator RPC requires its original isolated workspace and worker channels." };
+      }
+      return { command: process.execPath, args: ["-e", evaluatorRelay], sandboxed: true, engine: "bwrap", evaluatorFds };
+    }
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const hideChildMemory = hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined;
@@ -1188,8 +1208,12 @@ export class RustCoreBridge {
         // The engine's commands inherit its environment: keep the operator's credentials out of it (command_env.ts).
         env: { ...buildCommandEnvironment(), ...launch.hostProxyEnvironment },
         detached: process.platform !== "win32",
-        stdio: launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
+        stdio: launch.evaluatorFds ? ["pipe", "pipe", "pipe", ...launch.evaluatorFds] :
+          launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
+      // Transfer the only client endpoints. A killed relay must give the
+      // actual worker EOF so it retires any running commands.
+      if (launch.evaluatorFds) releaseEvaluatorChannel(launch.evaluatorFds);
       channel.process = child;
       channel.gitSettings = launch.sandboxed ? gitSettings : undefined;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
