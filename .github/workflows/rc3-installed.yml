@@ -1,0 +1,197 @@
+name: RC.3 evaluator rehearsal
+on:
+  pull_request:
+    branches: [release/v1.4.2]
+    paths: [.github/workflows/rc3-installed.yml]
+permissions:
+  contents: read
+concurrency:
+  group: installed-rc3-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    if: github.head_ref == 'codex/rc3-installed-native' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      NEXUS_BUILD_CONTAINER_IMAGE: rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb
+    steps:
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.22.1
+      - name: Install digest-pinned release tools
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.2/cargo-about-0.9.2-x86_64-unknown-linux-musl.tar.gz -o about.tgz
+          curl -fsSL https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.9/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz -o cdx.txz
+          curl -fsSL https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64 -o cyclonedx
+          sha256sum -c <<'CHECK'
+          9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af  about.tgz
+          9bd3e599314f50810c9d98b8b68a617ff9d3cc20873968d90b29d121f6b226ff  cdx.txz
+          bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746  cyclonedx
+          CHECK
+          tar -xzf about.tgz
+          tar -xJf cdx.txz
+          mkdir tools
+          mv cargo-about-0.9.2-x86_64-unknown-linux-musl/cargo-about cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx cyclonedx tools/
+          chmod +x tools/cyclonedx
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Rehearse Linux release packaging on the evaluator fix
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          test "$(node -v)" = v22.22.1
+          test "$(npm -v)" = 10.9.4
+          node scripts/sync-version.mjs --check
+          tag=v$(node -p 'require("./package.json").version')
+          bash scripts/package-linux.sh "$tag" "$RUNNER_TEMP/rehearsal"
+          cd "$RUNNER_TEMP/rehearsal"
+          sha256sum -c SHA256SUMS
+          digest=$(sha256sum "nexus-linux-x86_64-$tag.tar.gz" | cut -d' ' -f1)
+          echo "digest=$digest" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: evaluator-rehearsal
+          path: ${{ runner.temp }}/rehearsal/*.tar.gz
+          if-no-files-found: error
+
+  evaluator:
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - *source
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: evaluator-rehearsal
+          path: ${{ runner.temp }}/rehearsal
+      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev zsh fish python3-pytest
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Install pinned evaluator toolchains
+        run: bash scripts/install-evaluator-toolchains.sh
+      - run: bash scripts/ensure-ci-bubblewrap.sh
+      - run: bash scripts/ensure-ci-user-cgroups.sh
+      - name: Mount a dedicated capped tmpfs for evaluator resource fixtures
+        run: |
+          root=/mnt/nexus-eval-ci
+          sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
+          echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
+          runtime_root=/opt/nexus-eval-ci-runtime
+          sudo install -d -o "$USER" -g "$USER" -m 0711 "$runtime_root"
+          echo "NEXUS_EVAL_TEST_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
+      - name: Install selected Node runtime for isolated evaluation commands
+        run: |
+          node_runtime="$(readlink -f "$(command -v node)")"
+          npm_cli="$(readlink -f "$(command -v npm)")"
+          npm_root="$(dirname "$(dirname "$npm_cli")")"
+          case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
+          test -f "$npm_root/package.json"
+          sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
+          sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
+          sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
+          sudo chown -hR root:root /usr/lib/nexus-ci/npm
+          sudo chmod 0755 /usr/lib/nexus-ci/npm/bin/npm-cli.js
+          sudo ln -sfn /usr/lib/nexus-ci/npm/bin/npm-cli.js /usr/bin/npm
+          test "$(/usr/bin/node --version)" = "$(node --version)"
+          test "$(env PATH=/usr/bin:/bin /usr/bin/npm --version)" = "$(npm --version)"
+      - name: Exercise the installed package against the scripted loopback provider
+        env:
+          REHEARSAL_DIGEST: ${{ needs.linux.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/offline"
+          export PATH=/usr/bin:/bin:$PATH
+          mkdir "$HOME"
+          export XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
+          file=nexus-linux-x86_64-v$(node -p 'require("./package.json").version').tar.gz
+          sha256=$REHEARSAL_DIGEST
+          [[ $sha256 =~ ^[0-9a-f]{64}$ ]]
+          export NEXUS_PACKAGE_ARCHIVE="$RUNNER_TEMP/rehearsal/$file"
+          export NEXUS_PACKAGE_ROOT="$HOME/nexus"
+          export NEXUS_PACKAGE_INSTALL_ROOT="$HOME/acceptance"
+          export NEXUS_ACCEPTANCE_EVIDENCE_PATH="$HOME/acceptance-${sha256:0:12}.json"
+          printf '%s  %s\n' "$sha256" "$NEXUS_PACKAGE_ARCHIVE" | shasum -a 256 -c
+          tar -xzf "$NEXUS_PACKAGE_ARCHIVE" -C "$HOME"
+          test "$(git rev-parse HEAD)" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          test "$(jq -r .revision "$NEXUS_PACKAGE_ROOT/compatibility.json")" = fad480bff2c554dda8191268ceb6bdd2b5e5de36
+          test "$(jq -r .version "$NEXUS_PACKAGE_ROOT/compatibility.json")" = "$(node -p 'require("./package.json").version')"
+          node -v
+          echo "Evaluating sha256=$sha256"
+          # Preserve the first failure. Classify a separate diagnostic run
+          # without exposing task data, paths or raw error text in the log.
+          diagnose() {
+            mkdir "$HOME/diagnostic"
+            cd "$HOME/diagnostic"
+            cp -R "$GITHUB_WORKSPACE/eval/datasets/core-v1" dataset
+            if "$NEXUS_PACKAGE_ROOT/bin/nexus" eval --dataset "$PWD/dataset" --split benchmark --runs 1 --max-steps 1 --max-minutes 1 --output score.json >out 2>err; then
+              echo "Diagnostic scorer finished"
+            else
+              echo "Diagnostic scorer failed"
+            fi
+            python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('score.json.artifacts')
+          for line in (root / 'results.jsonl').read_text().splitlines():
+              record = json.loads(line)
+              print('task exit', record.get('exitCode'), 'turn', bool(record.get('turn')))
+              problem = record.get('error', '')
+              for item in ('compiler exposure', 'inventory find_stderr', 'candidate containment',
+                           'could not identify', 'protected candidate', 'overlaps protected',
+                           'Bubblewrap', 'EACCES', 'ENOENT', 'symlink', 'toolchain', 'git failed'):
+                  if item in problem:
+                      print('preflight category', item)
+          for log in root.glob('logs/*/agent.stderr.log'):
+              text = log.read_text()
+              for item in ('sandbox', 'Bubblewrap', 'permission denied', 'EACCES', 'ENOENT',
+                           'Cannot find', 'not found', 'not installed', 'unavailable', 'bwrap:',
+                           'worker readiness timeout', 'worker unavailable', 'wrong worker role',
+                           'installed evaluator worker', 'ERR_MODULE_NOT_FOUND', 'TypeError',
+                           'Evaluator RPC', 'worker isolation', 'ENOEXEC', 'EMFILE', 'EPERM'):
+                  if item in text:
+                      print('startup category', item)
+          PY
+          }
+          if node --test eval/package_runtime.test.mjs; then
+            test -s "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            sha256sum "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            jq -e --arg digest "$sha256" '
+              .candidate.packageArchiveSha256 == $digest and
+              .provider.kind == "loopback-deterministic-fake" and
+              .provider.capturedRequests == 6 and
+              .missingTaskIds == [] and .skippedTaskIds == [] and
+              (.results | length) == 6
+            ' "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            jq '{candidate, provider}' "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+          else
+            status=$?
+            export LOCAL_LLM_ENDPOINT=http://127.0.0.1:1/v1 LOCAL_LLM_MODEL=offline
+            diagnose
+            exit "$status"
+          fi
