@@ -45,6 +45,62 @@ fn await_reap(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
     true
 }
 
+fn first_term(
+    input: &mut impl Write,
+    cancel: &Value,
+    replies: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+    mut observed: impl FnMut() -> bool,
+) -> Vec<std::io::Result<String>> {
+    let mut pending = Vec::new();
+    writeln!(input, "{cancel}").unwrap();
+    // The shell can publish ready between spawn and registry::start. Only
+    // resend after an explicit refusal, never on silence or after completion.
+    wait_for("the first TERM", || {
+        if observed() {
+            return true;
+        }
+        if pending.is_empty() {
+            match replies.try_recv() {
+                Ok(line) => {
+                    let reply: Value = serde_json::from_str(line.as_ref().unwrap()).unwrap();
+                    if reply == json!({"id":2,"result":{"cancelled":false}}) {
+                        eprintln!("startup cancellation rejected before TERM, resending");
+                        writeln!(input, "{cancel}").unwrap();
+                    } else {
+                        pending.push(line);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                Err(err) => panic!("worker disconnected before TERM: {err}"),
+            }
+        }
+        false
+    });
+    pending
+}
+
+#[test]
+fn startup_retries_only_rejected_cancel() {
+    let cancel = json!({"id":2,"method":"cancel","params":{"request_id":1}});
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rejected = json!({"id":2,"result":{"cancelled":false}});
+    let completed = json!({"id":1,"result":{"cancelled":true}});
+    tx.send(Ok(rejected.to_string())).unwrap();
+    tx.send(Ok(completed.to_string())).unwrap();
+    let mut input = Vec::new();
+    let mut polls = 0;
+    let pending = first_term(&mut input, &cancel, &rx, || {
+        polls += 1;
+        polls == 3
+    });
+    assert!(
+        input == format!("{cancel}\n{cancel}\n").as_bytes(),
+        "startup cancellation was not retried exactly once"
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].as_ref().unwrap(), &completed.to_string());
+}
+
 fn cancel_starting_service(disconnect: bool) {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -86,16 +142,28 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         fs::metadata(dir.join("ready")).is_ok_and(|m| m.len() > 0)
     });
     let cancel = |id| json!({"id":id,"method":"cancel","params":{"request_id":1}});
-    writeln!(input, "{}", cancel(2)).unwrap();
-    wait_for("the first TERM", || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in output.lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = first_term(&mut input, &cancel(2), &rx, || {
         fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0)
     });
     // Let the worker finish escalation and reap the service before any reply
     // assertion can unwind the fixture and kill the worker.
-    let mut lines = Vec::new();
     if !disconnect {
         writeln!(input, "{}", cancel(3)).unwrap();
-        lines.extend(output.lines().take(3));
+        let start = Instant::now();
+        while lines.len() < 3 {
+            lines.push(
+                rx.recv_timeout(WAIT.saturating_sub(start.elapsed()))
+                    .unwrap(),
+            );
+        }
     }
     let pid: libc::pid_t = fs::read_to_string(dir.join("ready"))
         .unwrap()
@@ -125,6 +193,7 @@ for second in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done
         cleanup.worker.try_wait().unwrap().is_some()
     });
     assert!(cleanup.worker.wait().unwrap().success());
+    reader.join().unwrap();
     // Signal zero only checks existence. Never signal a PID read from disk.
     // On EOF the worker can exit after SIGKILL but before the kernel's
     // reaper collects the dead shell. A live fixture runs for twelve seconds.
