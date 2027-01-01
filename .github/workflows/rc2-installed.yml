@@ -87,37 +87,57 @@ jobs:
             grep -Fx preserved state/nexus/sentinel
           done
           script=$GITHUB_WORKSPACE/cli/test/fixtures/goal_tui_pty.py
-          if [[ $platform == macos-arm64 ]]; then
-            # The Linux fixture stops draining the PTY after sending Ctrl-C.
-            # Exercise the same inspector assertions and bound shutdown on Darwin.
-            python3 - "$script" <<'PY'
+          # Keep the tagged display assertions. Drain output during shutdown
+          # so the terminal cannot block exit, and require normal status zero.
+          python3 - "$script" <<'PY'
           import pathlib, sys
           source = pathlib.Path(sys.argv[1]).read_text()
-          anchor = '                time.sleep(0.1)'
-          assert source.count(anchor) == 1
-          source = source.replace(anchor, '''
-                          until = time.monotonic() + .1
-                          while time.monotonic() < until:
-                              if select.select([fd], [], [], .01)[0]:
+          start = source.index('            for _ in range(30):')
+          end = source.index('        print(f"GOAL3 PTY', start)
+          assert 'os.kill(pid, signal.SIGTERM)' in source[start:end]
+          pathlib.Path('inspector.py').write_text(source[:start] + """
+                      deadline = time.monotonic() + 3
+                      try:
+                          while True:
+                              done, status = os.waitpid(pid, os.WNOHANG)
+                              if done:
+                                  break
+                              if time.monotonic() >= deadline:
+                                  os.kill(pid, signal.SIGKILL)
+                                  os.waitpid(pid, 0)
+                                  raise AssertionError("TUI failed to exit after interrupt")
+                              if select.select([fd], [], [], .02)[0]:
                                   try:
                                       if not os.read(fd, 65536):
-                                          break
+                                          time.sleep(.005)
                                   except OSError as err:
                                       if err.errno != 5:
                                           raise
-                                      break
-          ''')
-          before = '                os.kill(pid, signal.SIGTERM)\n                os.waitpid(pid, 0)'
-          assert source.count(before) == 1
-          pathlib.Path('darwin.py').write_text(source.replace(before,
-              '                if not os.waitpid(pid, os.WNOHANG)[0]:\n'
-              '                    os.kill(pid, signal.SIGKILL)\n'
-              '                    os.waitpid(pid, 0)\n'
-              '                    raise AssertionError("TUI failed to exit after interrupt")'))
+                                      time.sleep(.005)
+                          if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                              raise AssertionError(f"TUI abnormal exit, wait status {status}")
+                      finally:
+                          os.close(fd)
+          """ + source[end:])
           PY
-            script=$HOME/darwin.py
+          python3 -u inspector.py "$root/lib/core/nexus-tui" "$(command -v node)"
+          # A peer that draws the right screen but exits 43 must fail.
+          cat >exit43 <<'PY'
+          #!/usr/bin/env python3
+          import os, tty
+          tty.setraw(0)
+          if os.read(0, 1) != b'\x02':
+              os._exit(1)
+          os.write(1, b'Goal Checks Review Tokens')
+          os.read(0, 1)
+          os._exit(43)
+          PY
+          chmod 700 exit43
+          if python3 inspector.py "$PWD/exit43" "$(command -v node)" >negative 2>&1; then
+            echo 'abnormal exit accepted' >&2
+            exit 1
           fi
-          python3 -u "$script" "$root/lib/core/nexus-tui" "$(command -v node)"
+          grep -Fx 'AssertionError: TUI abnormal exit, wait status 11008' negative
     env:
       EXPECTED: linux-x86_64
 
