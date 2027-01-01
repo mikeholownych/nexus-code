@@ -16,8 +16,8 @@ ROWS = [
     ('git-lock', SUPERVISOR, '"--ro-bind-fd"', '"--bind-fd"', 'Git settings writable'),
     ('git-include', SUPERVISOR, 'lock.readOnly.some(', 'false && lock.readOnly.some(', 'external Git settings accepted'),
     ('retirement', SUPERVISOR, 'for (const fd of workerFds) fs.closeSync(fd);', '', 'command survived relay retirement'),
-    ('proxy', 'eval/isolate.mjs', '"--ro-bind", core, "/worker"', '"--dir", "/run/eval-proxy", "--ro-bind", core, "/worker"', 'worker can see evaluator proxy'),
-    ('one-shot', 'cli/src/tools.ts', 'workerArgs[0] !== "rpc"', 'false', 'one-shot fallback allowed'),
+    ('proxy', 'eval/isolate.mjs', '"--ro-bind", core, "/worker"', '"--ro-bind", agent[agent.indexOf("/run/eval-proxy") - 1], "/run/eval-proxy", "--ro-bind", core, "/worker"', 'worker can see evaluator proxy'),
+    ('one-shot', 'cli/src/tools.ts', 'workerArgs.length !== 1 || workerArgs[0] !== "rpc"', 'false', 'one-shot fallback allowed'),
 ]
 
 
@@ -52,7 +52,7 @@ def exercise(root, expected=None):
 
 def main(commit):
     require(git('rev-parse', 'HEAD').decode().strip() == commit, 'expected exact HEAD')
-    require(git('show', commit + ':' + 'scripts/mutation/evaluator_workers.py') == Path(__file__).read_bytes(), 'driver mismatch')
+    require(git('show', commit + ':scripts/mutation/evaluator_workers.py') == Path(__file__).read_bytes(), 'driver mismatch')
     core = Path(os.environ['NEXUS_CORE_BIN']).resolve(strict=True)
     print(json.dumps(dict(commit=commit, worker=sha(core.read_bytes()), registry=sha(json.dumps(ROWS).encode()))), flush=True)
     with tempfile.TemporaryDirectory() as directory:

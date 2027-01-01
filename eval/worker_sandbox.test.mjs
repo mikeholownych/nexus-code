@@ -18,10 +18,10 @@ assert.equal(sandboxStartupRefusal("bwrap"), undefined, "confined evaluator admi
 assert.ok(sandboxStartupRefusal("docker", false));
 const bridge = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
 try {
-  assert.ok(bridge.workerLaunch(["call"], "files").refused, "one-shot fallback allowed");
+  assert.ok(bridge.workerLaunch(["call","--tool","write_file","--args","{}"], "files").refused, "one-shot fallback allowed");
   const write = await bridge.executeTool("write_file", {path:"proof", content:"isolated"});
   assert.ok(write.success, JSON.stringify(write));
-  const result = await bridge.executeTool("run_command", {command:"if test -w .git/config; then echo git-''writable; fi; if test -e /run/eval-proxy; then echo proxy-''visible; fi; test -e .git/config && test ! -e /home/eval/private && test -z \\"$LOCAL_LLM_API_KEY\\" && ! unshare -Ur true && cat proof"});
+  const result = await bridge.executeTool("run_command", {command:"if test -w .git/config; then echo git-''writable; fi; if grep -qx marker /run/eval-proxy/probe 2>/dev/null; then echo proxy-''visible; fi; test -e .git/config && test ! -e /home/eval/private && test -z \\"$LOCAL_LLM_API_KEY\\" && ! unshare -Ur true && cat proof"});
   assert.ok(!result.output.includes("git-writable"), "Git settings writable");
   assert.ok(!result.output.includes("proxy-visible"), "worker can see evaluator proxy");
   assert.ok(result.success && result.output.includes("isolated"), JSON.stringify(result));
@@ -49,6 +49,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     for (const part of ["ws", "ws/.git", "proxy", "home"]) fs.mkdirSync(path.join(dir, part));
     fs.writeFileSync(path.join(dir, "ws/.git/HEAD"), "ref: refs/heads/main\n");
     fs.writeFileSync(path.join(dir, "ws/.git/config"), "");
+    fs.writeFileSync(path.join(dir, "proxy/probe"), "marker");
     fs.writeFileSync(path.join(dir, "home/private"), "fixture");
     const common = [
       "--unshare-user",
@@ -141,7 +142,9 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
     const unsafe = launch("console.log('unexpected launch')");
-    assert.notEqual(unsafe.status, 0, "external Git settings accepted");
+    assert.equal(unsafe.error, undefined);
+    assert.equal(unsafe.signal, null);
+    assert.equal(unsafe.status, 1, "external Git settings accepted");
     assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
