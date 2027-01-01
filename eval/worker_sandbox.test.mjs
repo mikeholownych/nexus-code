@@ -14,15 +14,30 @@ const candidate = `
 import { sandboxStartupRefusal } from "/cli/dist/sandbox.js";
 import { RustCoreBridge } from "/cli/dist/tools.js";
 import assert from "node:assert/strict";
-assert.equal(sandboxStartupRefusal("bwrap"), undefined);
+assert.equal(sandboxStartupRefusal("bwrap"), undefined, "confined evaluator admission refused");
 assert.ok(sandboxStartupRefusal("docker", false));
 const bridge = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
 try {
   assert.ok(bridge.workerLaunch(["call"], "files").refused, "one-shot fallback allowed");
   const write = await bridge.executeTool("write_file", {path:"proof", content:"isolated"});
   assert.ok(write.success, JSON.stringify(write));
-  const result = await bridge.executeTool("run_command", {command:"test -e .git/config && test ! -w .git/config && test ! -e /run/eval-proxy && test ! -e /home/eval/private && test -z \\"$LOCAL_LLM_API_KEY\\" && ! unshare -Ur true && cat proof"});
+  const result = await bridge.executeTool("run_command", {command:"if test -w .git/config; then echo git-''writable; fi; if test -e /run/eval-proxy; then echo proxy-''visible; fi; test -e .git/config && test ! -e /home/eval/private && test -z \\"$LOCAL_LLM_API_KEY\\" && ! unshare -Ur true && cat proof"});
+  assert.ok(!result.output.includes("git-writable"), "Git settings writable");
+  assert.ok(!result.output.includes("proxy-visible"), "worker can see evaluator proxy");
   assert.ok(result.success && result.output.includes("isolated"), JSON.stringify(result));
+  const fs = await import("node:fs");
+  const {setTimeout: delay} = await import("node:timers/promises");
+  const active = bridge.executeTool("run_command",{command:"touch started; sleep 1; touch late"});
+  const deadline = performance.now() + 4000;
+  while (!fs.existsSync("started") && performance.now() < deadline) await delay(10);
+  assert.ok(fs.existsSync("started"),"command never started");
+  await bridge.shutdown();
+  await active;
+  await delay(1400);
+  assert.equal(fs.existsSync("late"), false, "command survived relay retirement");
+  const other = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
+  assert.ok(other.workerLaunch(["rpc"],"commands").refused,"channel reused after retirement");
+  await other.shutdown();
   console.log("isolated RPC completed");
 } finally { bridge.shutdown(); }
 `;
@@ -32,6 +47,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workers-"));
   try {
     for (const part of ["ws", "ws/.git", "proxy", "home"]) fs.mkdirSync(path.join(dir, part));
+    fs.writeFileSync(path.join(dir, "ws/.git/HEAD"), "ref: refs/heads/main\n");
     fs.writeFileSync(path.join(dir, "ws/.git/config"), "");
     fs.writeFileSync(path.join(dir, "home/private"), "fixture");
     const common = [
@@ -106,20 +122,27 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "--worker-fds",
     ];
     const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist });
-    const child = spawnSync(spec.cmd, spec.argv, {
-      cwd: "/",
-      env: {},
-      encoding: "utf8",
-      timeout: 20000,
-      input: JSON.stringify({
-        command: "/runner/node",
-        argv: ["--input-type=module", "-e", candidate],
-        env: { HOME: "/home/eval", PATH: "/usr/bin:/bin", LOCAL_LLM_API_KEY: "fixture" },
-      }),
-    });
+    const launch = (script) =>
+      spawnSync(spec.cmd, spec.argv, {
+        cwd: "/",
+        env: {},
+        encoding: "utf8",
+        timeout: 20000,
+        input: JSON.stringify({
+          command: "/runner/node",
+          argv: ["--input-type=module", "-e", script],
+          env: { HOME: "/home/eval", PATH: "/usr/bin:/bin", LOCAL_LLM_API_KEY: "fixture" },
+        }),
+      });
+    const child = launch(candidate);
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
+    fs.writeFileSync(dir + "/ws/included.cfg", "");
+    const unsafe = launch("console.log('unexpected launch')");
+    assert.notEqual(unsafe.status, 0, "external Git settings accepted");
+    assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

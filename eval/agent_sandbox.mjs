@@ -1,6 +1,7 @@
 // Runs one evaluation candidate behind a namespace-local TCP endpoint and a host-side Unix-socket proxy.
 // The candidate sees only the run-scoped local token; the upstream gateway credential stays in run.mjs.
 import http from "node:http";
+import * as fs from "node:fs";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
@@ -13,7 +14,6 @@ if (process.argv[2] === "--siblings") {
 }
 
 async function supervise({ agent, worker, workspace, dist }) {
-  const fs = await import("node:fs");
   const { pathToFileURL } = await import("node:url");
   const { createSeccompFilterFd } = await import(pathToFileURL(dist + "/seccomp.js").href);
   const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch];
@@ -24,12 +24,26 @@ async function supervise({ agent, worker, workspace, dist }) {
   let git;
   try {
     // Pin the directory itself. Never resolve a workspace-supplied gitfile or symlink on the host.
-    try {
-      git = fs.openSync(workspace + "/.git", fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-      worker.push("--ro-bind-fd", "4", "/workspace/.git");
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+    const gitDir = workspace + "/.git";
+    git = fs.openSync(gitDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    process.env.PATH = "/usr/bin:/bin";
+    const { gitSettingsLock } = await import(pathToFileURL(dist + "/core/git_settings_lock.js").href);
+    const lock = gitSettingsLock(workspace, { wholeGitDirectory: true });
+    // Includes can resolve differently under /workspace. The evaluator stages
+    // self-contained repositories, so decline any indirect configuration.
+    if (
+      lock.refusal ||
+      !lock.readOnly.includes(gitDir) ||
+      lock.readOnly.some(
+        (file) =>
+          file !== gitDir &&
+          (!file.startsWith(gitDir + "/") ||
+            (/\/config(?:\.worktree)?$/.test(file) && /\[\s*include/i.test(fs.readFileSync(file, "utf8")))),
+      )
+    ) {
+      throw new Error("cannot pin evaluator Git settings");
     }
+    worker.push("--ro-bind-fd", "4", "/workspace/.git");
     for (const files of [false, true]) {
       const filter = createSeccompFilterFd(arch);
       try {
@@ -130,6 +144,7 @@ async function serve() {
     env,
     stdio: [payload.protocol ? "pipe" : "ignore", "inherit", "inherit", ...workerFds],
   });
+  for (const fd of workerFds) fs.closeSync(fd);
   if (payload.protocol) {
     agent.stdin.on("error", () => {});
     process.stdin.pipe(agent.stdin);

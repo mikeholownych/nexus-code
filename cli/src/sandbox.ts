@@ -851,7 +851,7 @@ export function isSandboxAvailable(mode: SandboxMode = (process.platform === "da
 
 // The installed evaluator passes two already-confined RPC channels. An
 // environment variable alone must never authorize local process execution.
-export function evaluatorPipes(): boolean {
+function inheritedEvaluatorPipes(): boolean {
   if (process.platform !== "linux" || process.env.NEXUS_EVALUATOR_PIPES !== "1" || process.cwd() !== "/workspace") return false;
   try {
     const parent = "/proc/" + process.ppid;
@@ -862,6 +862,33 @@ export function evaluatorPipes(): boolean {
       && [3, 4, 5, 6].every(fd => fs.fstatSync(fd).isSocket());
   } catch {
     return false; // Missing process or descriptor evidence denies the transport.
+  }
+}
+
+// Capture descriptor identities before any relay can consume a pair. Never
+// re-attach after shutdown, even when the kernel has reused the FD numbers.
+const inheritedWorkers = inheritedEvaluatorPipes()
+  ? new Map([3, 4, 5, 6].map(fd => [fd, fs.fstatSync(fd).ino]))
+  : undefined;
+
+export function evaluatorPipes(): boolean {
+  return inheritedWorkers !== undefined;
+}
+
+export function evaluatorChannel(files: boolean): number[] | undefined {
+  if (!inheritedWorkers) return undefined;
+  const pair = files ? [5, 6] : [3, 4];
+  try {
+    return pair.every(fd => inheritedWorkers.has(fd) && fs.fstatSync(fd).ino === inheritedWorkers.get(fd)) ? pair : undefined;
+  } catch {
+    return undefined; // Closed descriptors cannot provide a worker.
+  }
+}
+
+export function releaseEvaluatorChannel(pair: number[]): void {
+  for (const fd of pair) {
+    if (!inheritedWorkers?.delete(fd)) throw new Error("Evaluator channel was already consumed");
+    fs.closeSync(fd);
   }
 }
 

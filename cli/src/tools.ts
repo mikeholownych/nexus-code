@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathAllowingMissing } from "./core/socket_files.js";
 import { isPathWithin } from "./path_within.js";
-import { evaluatorPipes, sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { evaluatorPipes, evaluatorChannel, releaseEvaluatorChannel, sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -1087,13 +1087,14 @@ export class RustCoreBridge {
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
   private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { evaluatorFds?: number[]; command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
-    if (process.env.NEXUS_EVALUATOR_PIPES === "1") {
-      if (!evaluatorPipes() || this.workspace !== "/workspace" || this.readOnly || this.requireSandbox ||
+    if (evaluatorPipes() || process.env.NEXUS_EVALUATOR_PIPES === "1") {
+      const evaluatorFds = evaluatorChannel(role === "files");
+      if (!evaluatorFds || this.workspace !== "/workspace" || this.readOnly || this.requireSandbox ||
           hasChildMemoryContext() || !["bwrap", "auto", true].includes(this.sandbox ?? false) ||
           workerArgs.length !== 1 || workerArgs[0] !== "rpc") {
         return { refused: "Evaluator RPC requires its original isolated workspace and worker channels." };
       }
-      return { command: process.execPath, args: ["-e", evaluatorRelay], sandboxed: true, engine: "bwrap", evaluatorFds: role === "files" ? [5, 6] : [3, 4] };
+      return { command: process.execPath, args: ["-e", evaluatorRelay], sandboxed: true, engine: "bwrap", evaluatorFds };
     }
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
@@ -1210,6 +1211,9 @@ export class RustCoreBridge {
         stdio: launch.evaluatorFds ? ["pipe", "pipe", "pipe", ...launch.evaluatorFds] :
           launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
+      // Transfer the only client endpoints. A killed relay must give the
+      // actual worker EOF so it retires any running commands.
+      if (launch.evaluatorFds) releaseEvaluatorChannel(launch.evaluatorFds);
       channel.process = child;
       channel.gitSettings = launch.sandboxed ? gitSettings : undefined;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
