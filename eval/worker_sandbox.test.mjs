@@ -54,6 +54,18 @@ test("installed evaluator uses networkless sibling RPC without nested user names
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workers-"));
   try {
     for (const part of ["ws", "ws/.git", "proxy", "home"]) fs.mkdirSync(path.join(dir, part));
+    // Descriptor admission is captured at import. Start a new process without worker channels.
+    const forged = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { evaluatorPipes, sandboxStartupRefusal } from "./sandbox.js";
+      console.log(JSON.stringify([evaluatorPipes(), Boolean(sandboxStartupRefusal("bwrap", false))]));
+    `], {
+      cwd: dist, encoding: "utf8", timeout: 5000,
+      env: { HOME: path.join(dir, "home"), NEXUS_EVALUATOR_PIPES: "1" },
+    });
+    assert.ifError(forged.error);
+    assert.equal(forged.status, 0, forged.stderr);
+    const [admitted, refused] = JSON.parse(forged.stdout);
+    assert.ok(admitted === false && refused === true, "forged startup accepted");
     fs.writeFileSync(path.join(dir, "ws/.git/HEAD"), "ref: refs/heads/main\n");
     fs.writeFileSync(path.join(dir, "ws/.git/config"), "");
     fs.writeFileSync(path.join(dir, "proxy/probe"), "marker");

@@ -13,6 +13,9 @@ SUPERVISOR = 'eval/agent_sandbox.mjs'
 TEST = 'eval/worker_sandbox.test.mjs'
 NAME = 'installed evaluator uses networkless sibling RPC without nested user namespaces'
 ROWS = [
+    ('forged-startup', 'cli/src/sandbox.ts', 'fs.fstatSync(fd).ino]))\n  : undefined;',
+     'fs.fstatSync(fd).ino]))\n  : process.env.NEXUS_EVALUATOR_PIPES === "1" ? new Map<number, number>() : undefined;',
+     'forged startup accepted'),
     ('admission', SUPERVISOR, 'env.NEXUS_EVALUATOR_PIPES = "1"', 'env.NEXUS_EVALUATOR_PIPES = "0"', 'confined evaluator admission refused'),
     ('git-lock', SUPERVISOR, '"--ro-bind-fd"', '"--bind-fd"', 'Git settings writable'),
     ('git-include', SUPERVISOR, 'lock.readOnly.some(', 'false && lock.readOnly.some(', 'external Git settings accepted'),
