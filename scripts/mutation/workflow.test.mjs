@@ -69,9 +69,9 @@ test("dispatch validates workflow pins even when the selected ref predates the t
   }
 });
 
-test("both required Linux gate jobs enforce installed evaluator worker controls", () => {
-  const gates = job(read("ci.yml"), "test-gates");
-  assert.match(gates, /node: \[22, 24\]/);
+function assertEvaluatorControls(gates) {
+  assert.match(gates, /^        node: \[22, 24\]$/m);
+  assert.doesNotMatch(gates, /^ +(?:exclude|include):/m, "the matrix must keep both Node versions");
   const lines = gates.split("\n");
   const command = '          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA"';
   const index = lines.indexOf(command);
@@ -80,5 +80,24 @@ test("both required Linux gate jobs enforce installed evaluator worker controls"
   assert.equal(lines[index - 2], '          cargo build --locked --manifest-path core/Cargo.toml --bin harness-core');
   assert.equal(lines[index - 3], "        run: |");
   assert.match(lines[index - 4], /^      - name: /);
+  // YAML allows the other keys of the step after its script too.
+  const following = lines.slice(index + 1).find(line => line.trim());
+  assert.ok(following === undefined || following.startsWith("      - "), "the evaluator step has another key");
   assert.doesNotMatch(gates, /continue-on-error|^    if:/m);
+}
+
+test("both required Linux gate jobs enforce installed evaluator worker controls", () => {
+  const gates = job(read("ci.yml"), "test-gates");
+  assertEvaluatorControls(gates);
+  const command = '          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA"\n';
+  const name = "      - name: Require evaluator transport controls with the matching worker\n";
+  const weakened = {
+    "skipped after its script": [command, command + "        if: false\n"],
+    "skipped before its script": [name, name + "        if: false\n"],
+    "excluded Node version": ["        node: [22, 24]\n", "        node: [22, 24]\n        exclude:\n          - node: 24\n"],
+  };
+  for (const [what, [from, to]] of Object.entries(weakened)) {
+    assert.ok(gates.includes(from), what);
+    assert.throws(() => assertEvaluatorControls(gates.replace(from, () => to)), { name: "AssertionError" }, what);
+  }
 });
