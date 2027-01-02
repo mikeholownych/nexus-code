@@ -44,23 +44,30 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
     });
     return child;
   };
-  const stopSandbox = (child) => {
-    if (child.exitCode !== null || child.signalCode) return;
-    if (!runAs) return void child.kill("SIGKILL");
-    child.stopped ??= child.sandboxPid.then((pid) => {
-      if (!pid || child.exitCode !== null || child.signalCode) return;
+  const killSandbox = async (child) => {
+    const pid = await child.sandboxPid;
+    if (!pid) return;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+      if (child.exitCode !== null || child.signalCode) return;
       // The first process in the sandbox's namespace: everything inside ends with it.
       const kill = ["--ro-bind", "/", "/", "--", "/bin/sh", "-c", 'kill -KILL "$0"', pid];
       const spec = asUser(runAs, "/usr/bin/bwrap", kill);
       const killer = spawn(spec.cmd, spec.argv, { env: {}, stdio: ["ignore", "ignore", "inherit"] });
-      return new Promise((resolve) => {
-        killer.once("close", resolve);
-        killer.once("error", (error) => {
-          process.stderr.write(`could not stop a sandbox: ${error.message}\n`);
-          resolve();
-        });
+      const sent = await new Promise((resolve) => {
+        killer.once("close", (code) => resolve(code === 0));
+        killer.once("error", () => resolve(false));
       });
-    });
+      if (sent) return;
+    }
+    // Waiting for this sandbox could take forever. Ending with an error fails the run instead.
+    if (child.exitCode === null && !child.signalCode) throw new Error("could not stop a sandbox of the evaluator account");
+  };
+  const stopSandbox = (child) => {
+    if (child.exitCode !== null || child.signalCode) return;
+    if (!runAs) return void child.kill("SIGKILL");
+    child.stopped ??= killSandbox(child);
+    child.stopped.catch(() => {}); // reported when the supervisor waits for it below
     done.push(child.stopped); // this process must not end, or stop waiting, before the signal is sent
   };
   // The agent's sandbox mounts this directory read-only. A socket left by a killed attempt that used it is replaced.
