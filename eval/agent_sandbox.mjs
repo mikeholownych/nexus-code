@@ -80,6 +80,7 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
       server.once("error", reject);
       server.listen(socketPath, resolve);
     });
+    if (runAs) fs.chmodSync(socketPath, 0o660); // whatever the umask, the group bits let the evaluator account's ACL connect
     return server;
   };
   try {
