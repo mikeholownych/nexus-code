@@ -1,0 +1,272 @@
+name: RC.3 installed qualification
+on:
+  pull_request:
+    branches: [release/v1.4.2]
+    paths: [.github/workflows/rc3-installed.yml]
+permissions:
+  contents: read
+concurrency:
+  group: installed-rc3-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    if: github.head_ref == 'claude/project-thread-p2cc10' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 259a0328191d23ce80d7ebd0f9abacd53e2069c4
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+      - &install
+        name: Verify published bytes and exercise native install
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 259a0328191d23ce80d7ebd0f9abacd53e2069c4
+          export HOME="$RUNNER_TEMP/isolated"
+          export XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
+          mkdir -p "$HOME/config/nexus" "$HOME/state/nexus"
+          echo preserved > "$HOME/config/nexus/sentinel"
+          echo preserved > "$HOME/state/nexus/sentinel"
+          cd "$HOME"
+          node -v
+          uname -sm
+          case "$(uname -sm)" in
+            'Linux x86_64') platform=linux-x86_64 ;;
+            'Linux aarch64') platform=linux-arm64 ;;
+            'Darwin arm64') platform=macos-arm64 ;;
+            *) exit 1 ;;
+          esac
+          test "$platform" = "$EXPECTED"
+          prefix=$HOME/prefix
+          for tag in v1.4.2-rc.3 v1.4.1 v1.4.2-rc.3 v1.4.2-rc.2 v1.4.2-rc.3; do
+            file=nexus-code-$tag-$platform.tar.gz
+            if [[ $platform == linux-x86_64 ]]; then file=nexus-linux-x86_64-$tag.tar.gz; fi
+            case "$file" in
+              nexus-linux-x86_64-v1.4.1.tar.gz) sha256=c1e54309974a10f745d14b6d2b3ea72565ef2204361d10cce3342c0319d2c498 ;;
+              nexus-linux-x86_64-v1.4.2-rc.2.tar.gz) sha256=afe6415410a18b639aa4b156f45386436b187b22a755ca89c953d85b1bae03bd ;;
+              nexus-code-v1.4.2-rc.2-linux-arm64.tar.gz) sha256=534d78a20a416127835dc5ac45cd3bc18e78f5714550ae94ea3190f4278678d1 ;;
+              nexus-code-v1.4.2-rc.2-macos-arm64.tar.gz) sha256=77ca2f69e9ae3c6d842125c3d5a0659acb6b0a3197a6e883ebb04d2fea5c3ea7 ;;
+              nexus-code-v1.4.1-linux-arm64.tar.gz) sha256=272812f062b1c0ef031bdf3ec7da735f75158d151149ea1d3367ebcc97752863 ;;
+              nexus-code-v1.4.1-macos-arm64.tar.gz) sha256=6d9be1305fc3c8fdcc0550e3f10ae188f7765338e7be51e9c6c5f7b65fecde47 ;;
+              nexus-linux-x86_64-v1.4.2-rc.3.tar.gz) sha256=9195f9fa7630b4f6d29e561a608fd82a2283260ad4836dfb41f817124c16f708 ;;
+              nexus-code-v1.4.2-rc.3-linux-arm64.tar.gz) sha256=399184ec702b2dbcdcfa864ae8529f7139541693a486edae604cc0f655f4ab34 ;;
+              nexus-code-v1.4.2-rc.3-macos-arm64.tar.gz) sha256=6da5aea4c3aac4437c1657fbcb09f17f49b2de419e4f350e5a4c5b407c283749 ;;
+              *) exit 1 ;;
+            esac
+            if [[ ! -e $file ]]; then
+              curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/mikeholownych/nexus-code/releases/download/$tag/$file" -o "$file"
+            fi
+            printf '%s  %s\n' "$sha256" "$file" >SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+            sh "$GITHUB_WORKSPACE/install.sh" --binary "$HOME/$file" --prefix "$prefix" --version "$tag" --no-modify-path
+            root=$prefix/lib/nexus/$tag
+            test "$(cat "$root/VERSION")" = "$tag"
+            version=$("$prefix/bin/nexus" --version)
+            test "${version%% *}" = "${tag#v}"
+            for bin in harness-core nexus-tui; do
+              native=$("$root/lib/core/$bin" --version)
+              test "${native##* }" = "${tag#v}"
+            done
+            if [[ ! -e first ]]; then
+              "$prefix/bin/nexus" uninstall
+              test ! -e "$prefix/bin/nexus"
+              test ! -L "$prefix/bin/nexus"
+              test ! -e "$root"
+              touch first
+            fi
+            grep -Fx preserved config/nexus/sentinel
+            grep -Fx preserved state/nexus/sentinel
+          done
+          script=$GITHUB_WORKSPACE/cli/test/fixtures/goal_tui_pty.py
+          # Keep the tagged display assertions. Drain output during shutdown
+          # so the terminal cannot block exit, and require normal status zero.
+          python3 - "$script" <<'PY'
+          import pathlib, sys
+          source = pathlib.Path(sys.argv[1]).read_text()
+          start = source.index('            for _ in range(30):')
+          end = source.index('        print(f"GOAL3 PTY', start)
+          assert 'os.kill(pid, signal.SIGTERM)' in source[start:end]
+          pathlib.Path('inspector.py').write_text(source[:start] + """
+                      deadline = time.monotonic() + 3
+                      try:
+                          while True:
+                              done, status = os.waitpid(pid, os.WNOHANG)
+                              if done:
+                                  break
+                              if time.monotonic() >= deadline:
+                                  os.kill(pid, signal.SIGKILL)
+                                  os.waitpid(pid, 0)
+                                  raise AssertionError("TUI failed to exit after interrupt")
+                              if select.select([fd], [], [], .02)[0]:
+                                  try:
+                                      if not os.read(fd, 65536):
+                                          time.sleep(.005)
+                                  except OSError as err:
+                                      if err.errno != 5:
+                                          raise
+                                      time.sleep(.005)
+                          if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                              raise AssertionError(f"TUI abnormal exit, wait status {status}")
+                      finally:
+                          os.close(fd)
+          """ + source[end:])
+          PY
+          python3 -u inspector.py "$root/lib/core/nexus-tui" "$(command -v node)"
+          # A peer that draws the right screen but exits 43 must fail.
+          cat >exit43 <<'PY'
+          #!/usr/bin/env python3
+          import os, tty
+          tty.setraw(0)
+          if os.read(0, 1) != b'\x02':
+              os._exit(1)
+          os.write(1, b'Goal Checks Review Tokens')
+          os.read(0, 1)
+          os._exit(43)
+          PY
+          chmod 700 exit43
+          if python3 inspector.py "$PWD/exit43" "$(command -v node)" >negative 2>&1; then
+            echo 'abnormal exit accepted' >&2
+            exit 1
+          fi
+          grep -Fx 'AssertionError: TUI abnormal exit, wait status 11008' negative
+    env:
+      EXPECTED: linux-x86_64
+
+  arm:
+    needs: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+        os: [ubuntu-24.04-arm, macos-latest]
+    env:
+      EXPECTED: ${{ matrix.os == 'macos-latest' && 'macos-arm64' || 'linux-arm64' }}
+    steps:
+      - *source
+      - *node
+      - if: runner.os == 'macOS'
+        env:
+          RUNNER_LABEL: macos-latest
+        run: node scripts/ci/macos_policy.mjs assert-platform
+      - *install
+
+  evaluator:
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - *source
+      - *node
+      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev zsh fish python3-pytest
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Install pinned evaluator toolchains
+        run: bash scripts/install-evaluator-toolchains.sh
+      - run: bash scripts/ensure-ci-bubblewrap.sh
+      - run: bash scripts/ensure-ci-user-cgroups.sh
+      - name: Mount a dedicated capped tmpfs for evaluator resource fixtures
+        run: |
+          root=/mnt/nexus-eval-ci
+          sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
+          echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
+          runtime_root=/opt/nexus-eval-ci-runtime
+          sudo install -d -o "$USER" -g "$USER" -m 0711 "$runtime_root"
+          echo "NEXUS_EVAL_TEST_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
+      - name: Install selected Node runtime for isolated evaluation commands
+        run: |
+          node_runtime="$(readlink -f "$(command -v node)")"
+          npm_cli="$(readlink -f "$(command -v npm)")"
+          npm_root="$(dirname "$(dirname "$npm_cli")")"
+          case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
+          test -f "$npm_root/package.json"
+          sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
+          sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
+          sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
+          sudo chown -hR root:root /usr/lib/nexus-ci/npm
+          sudo chmod 0755 /usr/lib/nexus-ci/npm/bin/npm-cli.js
+          sudo ln -sfn /usr/lib/nexus-ci/npm/bin/npm-cli.js /usr/bin/npm
+          test "$(/usr/bin/node --version)" = "$(node --version)"
+          test "$(env PATH=/usr/bin:/bin /usr/bin/npm --version)" = "$(npm --version)"
+      - name: Exercise the installed package against the scripted loopback provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/offline"
+          export PATH=/usr/bin:/bin:$PATH
+          mkdir "$HOME"
+          export XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
+          file=nexus-linux-x86_64-v1.4.2-rc.3.tar.gz
+          export NEXUS_PACKAGE_ARCHIVE="$HOME/$file"
+          export NEXUS_PACKAGE_ROOT="$HOME/nexus"
+          export NEXUS_PACKAGE_INSTALL_ROOT="$HOME/acceptance"
+          export NEXUS_ACCEPTANCE_EVIDENCE_PATH="$HOME/acceptance-9195f9fa7630.json"
+          curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/mikeholownych/nexus-code/releases/download/v1.4.2-rc.3/$file" -o "$NEXUS_PACKAGE_ARCHIVE"
+          sha256=9195f9fa7630b4f6d29e561a608fd82a2283260ad4836dfb41f817124c16f708
+          printf '%s  %s\n' "$sha256" "$NEXUS_PACKAGE_ARCHIVE" | shasum -a 256 -c
+          tar -xzf "$NEXUS_PACKAGE_ARCHIVE" -C "$HOME"
+          # Preserve the first failure. Classify a separate diagnostic run
+          # without exposing task data, paths or raw error text in the log.
+          diagnose() {
+            mkdir "$HOME/diagnostic"
+            cd "$HOME/diagnostic"
+            cp -R "$GITHUB_WORKSPACE/eval/datasets/core-v1" dataset
+            if "$NEXUS_PACKAGE_ROOT/bin/nexus" eval --dataset "$PWD/dataset" --split benchmark --runs 1 --max-steps 1 --max-minutes 1 --output score.json >out 2>err; then
+              echo "Diagnostic scorer finished"
+            else
+              echo "Diagnostic scorer failed"
+            fi
+            python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('score.json.artifacts')
+          for line in (root / 'results.jsonl').read_text().splitlines():
+              record = json.loads(line)
+              print('task exit', record.get('exitCode'), 'turn', bool(record.get('turn')))
+              problem = record.get('error', '')
+              for item in ('compiler exposure', 'inventory find_stderr', 'candidate containment',
+                           'could not identify', 'protected candidate', 'overlaps protected',
+                           'Bubblewrap', 'EACCES', 'ENOENT', 'symlink', 'toolchain', 'git failed'):
+                  if item in problem:
+                      print('preflight category', item)
+          for log in root.glob('logs/*/agent.stderr.log'):
+              text = log.read_text()
+              for item in ('sandbox', 'Bubblewrap', 'permission denied', 'EACCES', 'ENOENT',
+                           'Cannot find', 'not found', 'not installed', 'unavailable', 'bwrap:'):
+                  if item in text:
+                      print('startup category', item)
+          PY
+          }
+          if node --test eval/package_runtime.test.mjs; then
+            test -s "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            sha256sum "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            jq -e '.provider.capturedRequests == 6 and .missingTaskIds == [] and .skippedTaskIds == [] and (.results | length) == 6' "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+            jq '{candidate, provider}' "$NEXUS_ACCEPTANCE_EVIDENCE_PATH"
+          else
+            status=$?
+            export LOCAL_LLM_ENDPOINT=http://127.0.0.1:1/v1 LOCAL_LLM_MODEL=offline
+            diagnose
+            exit "$status"
+          fi
