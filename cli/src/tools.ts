@@ -959,6 +959,15 @@ process.stdin.pipe(input);
 output.pipe(process.stdout);
 output.on("end",()=>process.stdin.destroy());
 `;
+// A read-only bridge gets a files-only worker of its own from the evaluator, which mounts the workspace read-only and
+// hides .nexus. Only the evaluator's agent sandbox has this socket; a connection carries RPC bytes and no options.
+const evaluatorHelperRelay = `
+const socket = require("node:net").connect("/run/eval-proxy/helper.sock");
+socket.on("error",()=>process.exit(1));
+process.stdin.pipe(socket);
+socket.pipe(process.stdout);
+socket.on("close",()=>process.stdin.destroy());
+`;
 
 export class RustCoreBridge {
   private static activeBridges: Set<RustCoreBridge> = new Set();
@@ -1088,13 +1097,14 @@ export class RustCoreBridge {
    */
   private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { evaluatorFds?: number[]; command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
     if (evaluatorPipes() || process.env.NEXUS_EVALUATOR_PIPES === "1") {
-      const evaluatorFds = evaluatorChannel(role === "files");
-      if (!evaluatorFds || this.workspace !== "/workspace" || this.readOnly || this.requireSandbox ||
-          hasChildMemoryContext() || !["bwrap", "auto", true].includes(this.sandbox ?? false) ||
+      const evaluatorFds = this.readOnly ? undefined : evaluatorChannel(role === "files");
+      const available = evaluatorPipes() && (this.readOnly ? role === "files" : evaluatorFds && !hasChildMemoryContext());
+      if (!available || this.workspace !== "/workspace" || this.requireSandbox ||
+          !["bwrap", "auto", true].includes(this.sandbox ?? false) ||
           workerArgs.length !== 1 || workerArgs[0] !== "rpc") {
         return { refused: "Evaluator RPC requires its original isolated workspace and worker channels." };
       }
-      return { command: process.execPath, args: ["-e", evaluatorRelay], sandboxed: true, engine: "bwrap", evaluatorFds };
+      return { command: process.execPath, args: ["-e", evaluatorFds ? evaluatorRelay : evaluatorHelperRelay], sandboxed: true, engine: "bwrap", evaluatorFds };
     }
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();

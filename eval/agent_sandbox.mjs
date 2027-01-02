@@ -1,6 +1,7 @@
 // Runs one evaluation candidate behind a namespace-local TCP endpoint and a host-side Unix-socket proxy.
 // The candidate sees only the run-scoped local token; the upstream gateway credential stays in run.mjs.
 import http from "node:http";
+import net from "node:net";
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -13,7 +14,7 @@ if (process.argv[2] === "--siblings") {
   await serve();
 }
 
-async function supervise({ agent, worker, workspace, dist }) {
+async function supervise({ agent, worker, workspace, dist, proxyDirectory }) {
   const { pathToFileURL } = await import("node:url");
   const { createSeccompFilterFd } = await import(pathToFileURL(dist + "/seccomp.js").href);
   const arch = { x64: "x86_64", arm64: "aarch64" }[process.arch];
@@ -22,6 +23,7 @@ async function supervise({ agent, worker, workspace, dist }) {
   const done = [];
   const pipes = [];
   let git;
+  let helpers;
   try {
     // Pin the directory itself. Never resolve a workspace-supplied gitfile or symlink on the host.
     const gitDir = workspace + "/.git";
@@ -43,50 +45,83 @@ async function supervise({ agent, worker, workspace, dist }) {
     ) {
       throw new Error("cannot pin evaluator Git settings");
     }
-    worker.push("--ro-bind-fd", "4", "/workspace/.git");
-    for (const files of [false, true]) {
+    const gitMount = ["--ro-bind-fd", "4", "/workspace/.git"];
+    const startWorker = (mounts, files) => {
       const filter = createSeccompFilterFd(arch);
       try {
         const child = spawn(
           "/usr/bin/bwrap",
-          [...worker, "--", "/worker", "--workspace", "/workspace", ...(files ? ["--files-only"] : []), "rpc"],
-          { env: {}, stdio: ["pipe", "pipe", "inherit", filter.fd, ...(git === undefined ? [] : [git])] },
+          [...worker, ...mounts, "--", "/worker", "--workspace", "/workspace", ...(files ? ["--files-only"] : []), "rpc"],
+          { env: {}, stdio: ["pipe", "pipe", "inherit", filter.fd, git] },
         );
         children.push(child);
         done.push(new Promise((resolve) => child.once("close", resolve)));
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("worker readiness timeout")), 5000);
-          const fail = () => {
-            clearTimeout(timer);
-            reject(new Error("worker unavailable"));
-          };
-          child.once("error", fail);
-          child.once("exit", fail);
-          child.stdin.once("error", fail);
-          let line = "";
-          function readHello(bytes) {
-            line += bytes.toString("utf8");
-            if (line.length > 4096) return fail();
-            if (!line.includes("\n")) return;
-            child.stdout.off("data", readHello);
-            clearTimeout(timer);
-            child.stdout.pause();
-            try {
-              const reply = JSON.parse(line);
-              if (reply.id !== 0 || reply.result?.files_only !== files) throw new Error("wrong worker role");
-              resolve();
-            } catch (error) {
-              reject(error);
-            }
-          }
-          child.stdout.on("data", readHello);
-          child.stdin.write('{"id":0,"method":"hello","params":{}}\n');
-        });
-        pipes.push(child.stdin, child.stdout);
+        return child;
       } finally {
         filter.close();
       }
+    };
+    for (const files of [false, true]) {
+      const child = startWorker(gitMount, files);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("worker readiness timeout")), 5000);
+        const fail = () => {
+          clearTimeout(timer);
+          reject(new Error("worker unavailable"));
+        };
+        child.once("error", fail);
+        child.once("exit", fail);
+        child.stdin.once("error", fail);
+        let line = "";
+        function readHello(bytes) {
+          line += bytes.toString("utf8");
+          if (line.length > 4096) return fail();
+          if (!line.includes("\n")) return;
+          child.stdout.off("data", readHello);
+          clearTimeout(timer);
+          child.stdout.pause();
+          try {
+            const reply = JSON.parse(line);
+            if (reply.id !== 0 || reply.result?.files_only !== files) throw new Error("wrong worker role");
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        }
+        child.stdout.on("data", readHello);
+        child.stdin.write('{"id":0,"method":"hello","params":{}}\n');
+      });
+      pipes.push(child.stdin, child.stdout);
     }
+    // Each connection gets its own files-only worker for one read-only helper. The caller chooses nothing: the workspace
+    // is read-only and its .nexus directory is hidden whatever it sends. Only the candidate's sandbox mounts this socket.
+    const helperSocket = proxyDirectory + "/helper.sock";
+    fs.rmSync(helperSocket, { force: true }); // left by a killed attempt that used the same directory
+    helpers = net.createServer((socket) => {
+      socket.on("error", () => {}); // "close" follows and ends the worker
+      try {
+        const state = fs.lstatSync(workspace + "/.nexus", { throwIfNoEntry: false });
+        if (state && !state.isDirectory()) throw new Error(".nexus is not a directory");
+        const child = startWorker(
+          ["--remount-ro", "/workspace", ...gitMount, ...(state ? ["--tmpfs", "/workspace/.nexus"] : [])],
+          true,
+        );
+        child.once("error", () => socket.destroy());
+        child.once("close", () => socket.destroy());
+        child.stdin.on("error", () => {}); // the worker exited; "close" follows
+        socket.once("close", () => child.kill("SIGKILL"));
+        socket.pipe(child.stdin);
+        child.stdout.pipe(socket);
+      } catch (error) {
+        process.stderr.write(`helper worker refused: ${error.message}\n`);
+        socket.destroy();
+      }
+    });
+    helpers.maxConnections = 16; // the largest number of helpers one parent can be allowed
+    await new Promise((resolve, reject) => {
+      helpers.once("error", reject);
+      helpers.listen(helperSocket, resolve);
+    });
     const candidate = spawn("/usr/bin/bwrap", agent, { env: {}, stdio: ["inherit", "inherit", "inherit", ...pipes] });
     for (const stream of pipes) stream.destroy();
     process.exitCode = await new Promise((resolve, reject) => {
@@ -94,6 +129,7 @@ async function supervise({ agent, worker, workspace, dist }) {
       candidate.once("exit", (code) => resolve(code ?? 1));
     });
   } finally {
+    helpers?.close();
     if (git !== undefined) fs.closeSync(git);
     for (const child of children) if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
     await Promise.all(done);
