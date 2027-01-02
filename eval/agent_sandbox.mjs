@@ -4,6 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
+import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
 // This branch runs inside the resource contract, before any candidate process.
@@ -12,6 +13,11 @@ if (process.argv[2] === "--siblings") {
   await supervise(JSON.parse(process.argv[3]));
 } else {
   await serve();
+}
+
+/** The exit code of a runner that passed this signal on to its agent. */
+function signalExitCode(signal) {
+  return 128 + constants.signals[signal];
 }
 
 async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs }) {
@@ -78,10 +84,13 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
     const pid = await child.sandboxPid;
     const script = 'read -r pids < "/proc/$0/task/$0/children"; kill -s $1 $pids';
     if (pid && (await signalSandbox(script, pid, signal.slice(3)))) {
-      interruption = signal;
       const deadline = Date.now() + 3000; // the resource contract allows five seconds for all of this
       while (child.exitCode === null && !child.signalCode && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    } else process.stderr.write(`could not pass ${signal} on to the agent\n`);
+      // An agent that ended by itself just before the signal was not interrupted: its runner then exits with the agent's code.
+      const ended = child.exitCode ?? child.signalCode;
+      if (ended === null || ended === signalExitCode(signal)) interruption = signal;
+    }
+    if (!interruption) process.stderr.write(`${signal} did not reach the agent\n`);
     stopSandbox(child);
     await child.stopped;
   };
@@ -280,10 +289,10 @@ async function serve() {
     process.stdin.pipe(agent.stdin);
     process.stdin.resume();
   }
-  let stopping = false;
+  let stopping;
   const stop = (signal) => {
-    if (stopping) return;
-    stopping = true;
+    if (stopping || agent.exitCode !== null || agent.signalCode !== null) return; // it ended by itself: nothing to pass on
+    stopping = signal;
     try {
       process.kill(-agent.pid, signal);
     } catch {
@@ -297,7 +306,7 @@ async function serve() {
     closeBridge(127);
   });
   agent.on("close", (code, signal) => {
-    closeBridge(code ?? (signal ? 128 : 1));
+    closeBridge(stopping ? signalExitCode(stopping) : code ?? (signal ? 128 : 1));
   });
 
   function connectWorker(name) {

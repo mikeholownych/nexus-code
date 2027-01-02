@@ -42,8 +42,9 @@ ACCOUNT_ROWS = [
      'a worker that cannot be stopped blocked the end of the run'),
     ('account-interrupt', SUPERVISOR, 'stopSandbox(child);\n    await child.stopped;', '', 'an interrupted run did not end'),
     ('account-interrupt-signal', SUPERVISOR, 'Date.now() + 3000', 'Date.now()', 'the agent did not get the signal and time to finish'),
-    ('account-interrupt-unreached', SUPERVISOR, '} else process.stderr', '} else interruption = signal, process.stderr',
+    ('account-interrupt-unreached', SUPERVISOR, 'if (!interruption) process.stderr', 'if (!interruption) interruption = signal, process.stderr',
      'an undelivered signal was reported as delivered'),
+    ('account-interrupt-late', SUPERVISOR, 'if (ended === null || ended === signalExitCode(signal)) ', '', 'an agent that ended by itself was reported as interrupted'),
     ('account-interrupt-give-up', SUPERVISOR, 'candidate.interrupted.catch(reject);', 'candidate.interrupted.catch(() => {});',
      'an interrupted run did not report a failed stop'),
 ]

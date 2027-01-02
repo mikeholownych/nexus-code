@@ -341,13 +341,13 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
       assert.equal(abandoned.status, 1);
       assert.match(errors, /could not stop a sandbox of the evaluator account/);
       // The same while the agent still runs: an interruption that cannot stop it, or reach it, has to say so.
-      const interrupt = async ({ cmd, argv }) => {
+      const interrupt = async ({ cmd, argv }, launched = agentBeat(true)) => {
         const again = fs.openSync(log, "w");
         fs.rmSync(dir + "/ws/agent-beat");
         const run = spawn(cmd, argv, { cwd: "/", env: {}, stdio: ["pipe", "ignore", again] });
         fs.closeSync(again);
         const exited = once(run, "exit");
-        run.stdin.end(agentBeat(true));
+        run.stdin.end(launched);
         await agentStarted();
         run.kill("SIGTERM");
         const exit = await Promise.race([exited, delay(8000, undefined, { ref: false })]);
@@ -364,7 +364,16 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
       const unreached = await interrupt(failing(`'kill -KILL "$0"'`, "exit 1"));
       assert.ok(unreached.exit, "an undelivered signal blocked the end of the run");
       assert.ok(unreached.exit[1] === null, "an undelivered signal was reported as delivered");
-      assert.match(unreached.errors, /could not pass SIGTERM on to the agent/);
+      assert.match(unreached.errors, /SIGTERM did not reach the agent/);
+      // Its runner can still be there for a signal that comes as the agent ends by itself. This copy's signal goes nowhere.
+      const late = await interrupt(failing(`'kill -KILL "$0"'`, ":"), JSON.stringify({
+        command: "/runner/node",
+        argv: ["-e", 'require("node:fs").writeFileSync("agent-beat", ""); setTimeout(() => process.exit(7), 1000)'],
+        env: { HOME: "/home/eval", PATH: "/usr/bin:/bin" },
+      }));
+      assert.ok(late.exit?.[1] !== "SIGTERM", "an agent that ended by itself was reported as interrupted");
+      assert.deepEqual(late.exit, [7, null]);
+      assert.match(late.errors, /SIGTERM did not reach the agent/);
     }
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
