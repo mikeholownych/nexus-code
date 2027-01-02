@@ -1,8 +1,8 @@
 """Linux evaluator transport controls. Run with a clean full HEAD and matching NEXUS_CORE_BIN.
 
 With an evaluator account as the second argument it checks how sandboxes of that account are stopped instead. That needs
-the account and sudo rule of eval/host/provision.sh, so those runs are not inside the outer namespace. Nothing else may
-run as that account: each run ends by killing all of its processes and checking that none is left."""
+the account and sudo rule of eval/host/provision.sh. Sudo cannot switch accounts inside a user namespace, so root makes
+the outer namespaces of those runs, and the caller needs passwordless sudo."""
 import hashlib
 import json
 import os
@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 SUPERVISOR = 'eval/agent_sandbox.mjs'
 TEST = 'eval/worker_sandbox.test.mjs'
@@ -78,39 +77,55 @@ def exercise(root, expected=None, account=None):
     return sha(log.encode())
 
 
+# Root runs this as the first process of new mount, PID, IPC and network namespaces. Only the given paths stay visible
+# under the hidden directories, and everything from the host is read-only. When this shell ends, the kernel kills what is
+# left in the PID namespace, so no sandbox of a mutated supervisor survives.
+ACCOUNT_NAMESPACE = r"""
+set -eu
+user=$1 cwd=$2 node=$3 core=$4 account=$5 modules=$6
+set -- "$cwd" "$core" "$modules" "$node"
+mount --make-rprivate /
+mount -t tmpfs -o mode=700 none /mnt
+i=0
+for path; do
+  i=$((i + 1))
+  if [ -d "$path" ]; then mkdir "/mnt/$i"; else : > "/mnt/$i"; fi
+  mount --bind "$path" "/mnt/$i"
+done
+findmnt -rno TARGET | while read -r target; do
+  case $target in /proc|/proc/*|/dev|/dev/*|/mnt|/mnt/*) ;; *) mount -o remount,bind,ro "$target" ;; esac
+done
+for hidden in /home /root /run; do mount -t tmpfs -o mode=755 none "$hidden"; done
+for hidden in /tmp /var/tmp /dev/shm; do mount -t tmpfs -o mode=1777 none "$hidden"; done
+i=0
+for path; do
+  i=$((i + 1))
+  if [ -d "$path" ]; then :; elif [ -d "/mnt/$i" ]; then mkdir -p "$path"
+  elif [ ! -e "$path" ]; then mkdir -p "$(dirname "$path")"; : > "$path"; fi
+  mount --bind "/mnt/$i" "$path"
+  mount -o remount,bind,ro "$path"
+  umount "/mnt/$i"
+done
+home=$(mktemp -d)
+chown "$user:" "$home"
+cd "$cwd"
+code=0
+setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups env -i PATH=/usr/bin:/bin HOME="$home" \
+  XDG_CONFIG_HOME="$home/config" XDG_STATE_HOME="$home/state" XDG_DATA_HOME="$home/data" XDG_CACHE_HOME="$home/cache" \
+  NEXUS_CORE_BIN="$core" NEXUS_EVAL_TEST_ACCOUNT="$account" \
+  "$node" --test --test-reporter=tap eval/worker_sandbox.test.mjs || code=$?
+exit "$code"
+"""
+
+
 def run_as_account(root, account):
-    with tempfile.TemporaryDirectory() as home:
-        env = dict(PATH='/usr/bin:/bin', HOME=home, NEXUS_CORE_BIN=str(Path(os.environ['NEXUS_CORE_BIN']).resolve()),
-                   NEXUS_EVAL_TEST_ACCOUNT=account)
-        for key in ('CONFIG', 'STATE', 'DATA', 'CACHE'):
-            env['XDG_' + key + '_HOME'] = home + '/' + key.lower()
-        try:
-            return subprocess.run([shutil.which('node'), '--test', '--test-reporter=tap', TEST], env=env, cwd=root,
-                                  capture_output=True, timeout=150, text=True)
-        finally:
-            # A mutated supervisor leaves sandboxes behind. This also ends the shell that sends the signal.
-            subprocess.run(['sudo', '-n', '-u', account, '--', '/usr/bin/bwrap', '--ro-bind', '/', '/', '--',
-                            '/bin/sh', '-c', 'kill -KILL -1'], capture_output=True, timeout=30)
-            require_no_processes(account)
-
-
-def require_no_processes(account):
-    uid = str(pwd.getpwnam(account).pw_uid)
-    deadline = time.monotonic() + 10
-    while True:
-        left = []
-        for entry in Path('/proc').glob('[0-9]*/status'):
-            try:
-                status = entry.read_text()
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # it ended
-            # A zombie has ended too and only waits for its parent.
-            if re.search(rf'^Uid:\t(?:\d+\t)?{uid}\t', status, re.M) and not re.search(r'^State:\tZ', status, re.M):
-                left.append(entry.parent.name)
-        if not left:
-            return
-        require(time.monotonic() < deadline, f'processes of {account} survived cleanup: {left}')
-        time.sleep(0.1)
+    # The time limit is inside sudo, because this process may not signal one of root.
+    return subprocess.run(['sudo', '-n', '/usr/bin/timeout', '--signal=KILL', '150', '/usr/bin/unshare', '--mount', '--pid',
+                           '--ipc', '--net', '--fork', '--kill-child', '--mount-proc', '/bin/sh', '-c', ACCOUNT_NAMESPACE,
+                           'account-namespace', pwd.getpwuid(os.getuid()).pw_name, str(root.resolve()),
+                           str(Path(shutil.which('node')).resolve()), str(Path(os.environ['NEXUS_CORE_BIN']).resolve()),
+                           account, str((root/'cli/node_modules').resolve())],
+                          cwd='/', capture_output=True, text=True)
 
 
 def run_isolated(root):
