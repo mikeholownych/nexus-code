@@ -46,9 +46,36 @@ Run on the same archive, unpacked outside a checkout.
 - A T3 launch runs a command and returns its output. A `researcher` helper reads a file and its result reaches the agent. The same helper is refused `run_command`.
 - `eval/package_runtime.test.mjs`: the first three attempts failed because the evaluator refuses to run when it cannot read every directory it scans for compilers, and the container has two private platform directories under `/usr/lib` and `/opt`. With those two directories hidden in a private mount namespace, 5 of 5 tests pass. Nothing in the package was changed.
 
+## CLI test suite on the published code
+
+[Run 53263291024](https://github.com/mikeholownych/nexus-code/actions/runs/53263291024), from commit `a36ef4f9042a059b1048e5694aae2cbcf87851ed` in [#1720](https://github.com/mikeholownych/nexus-code/pull/1720), ran all 814 test files on Linux x86-64 with Node 22 and with Node 24. Tests import `cli/src/*.ts`. A Node load hook gave them the published `cli/dist/*.js` file of the same name instead, and the published `harness-core` and `nexus-tui` stood in for a build. No import fell back to the source file. Test dependencies came from `npm ci`, not from the archive.
+
+| Result, the same on both Node versions | Tests |
+|---|---|
+| Passed | 11,212 |
+| Failed | 17, in 5 files |
+| Skipped by the tests themselves | 16 |
+
+All eight jobs are red. Six contain the failures below. The two `2 of 4` jobs had no failing test: the last command of the job's own summary script found nothing to list and returned 1.
+
+| File | Failed | Cause | Check after the run, Node 22 and 24 |
+|---|---|---|---|
+| `sidecar_socket.test.ts` | 7 | The load hook | 13 of 13 pass |
+| `sidecar.test.ts` | 7 | The load hook | 73 of 73 pass |
+| `workspace_continuation.test.ts` | 1 | The load hook | 2 of 2 pass |
+| `examples.test.ts` | 1 | The load hook | 9 of 9 pass |
+| `lib_entry.test.ts` | 1 | The test looks for `.ts` file names | 8 of 9 pass, see below |
+
+The sidecar starts only when the launched file is its own file. The hook loaded `sidecar.js` while the command line still named `sidecar.ts`, so it did not start. The later checks ran in the Linux container with a hook that also corrects that name. `lib_entry.test.ts` lists the source files that `lib.ts` loads, so it cannot pass on JavaScript files. Importing the published `lib.js` directly loads the same five modules and only Node built-ins (Node 22 and 24).
+
+An earlier pass in the Linux container covered 803 files on Node 22: 737 passed and 66 did not, with npm, Cargo and the resource-control service missing there. The GitHub run above replaces it.
+
+One defect was found: `--continue` with `--resume` is refused with status 1, but the command prints a Node stack trace instead of a plain error.
+
 ## Not covered
 
 - An evaluation under a separate account (`runAs`). Qualification requires it and Nexus cannot start its command sandbox there.
 - Live models, Windows, WSL2 and system keyrings.
-- The full G01–G10, R01–R10 and 13 priority scenarios on this installed candidate.
-- Per-ID installed evidence for the 513 entries in DEFECTS.csv.
+- The CLI test suite on Linux ARM64 and macOS with the published code.
+- A mapping from the suite to each of G01–G10, R01–R10 and the 13 priority scenarios, and any live scenario among them.
+- A mapping from the suite to each of the 513 entries in DEFECTS.csv.
