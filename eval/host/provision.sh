@@ -127,9 +127,11 @@ if has "pending account $ACCOUNT"; then confirm "$(account_line)"; drop "pending
 chmod 0700 "$ACCOUNT_HOME"
 
 # 3. The only privilege: the operator may run Bubblewrap as the evaluator account, without a password. The harness
-#    invokes exactly `sudo -n -u nexus-eval -- /usr/bin/bwrap …` (eval/validate.mjs asUser).
+#    invokes exactly `sudo -n [-C <count>] -u nexus-eval -- /usr/bin/bwrap …` (eval/validate.mjs asUser).
+#    closefrom_override permits -C, which hands Bubblewrap the worker sandboxes' seccomp filter and pinned Git
+#    directory as open descriptors. It applies only to commands run as the evaluator account.
 tmp="$(mktemp)"
-printf '%s\n%s ALL=(%s) !ALL\n%s ALL=(%s) NOPASSWD: /usr/bin/bwrap\n' "$MARKER" "$OPERATOR" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" > "$tmp"
+printf '%s\nDefaults>%s closefrom_override\n%s ALL=(%s) !ALL\n%s ALL=(%s) NOPASSWD: /usr/bin/bwrap\n' "$MARKER" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" > "$tmp"
 visudo -cqf "$tmp"
 pending "file $SUDOERS"
 install -o root -g root -m 0440 "$tmp" "$SUDOERS"

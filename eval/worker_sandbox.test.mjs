@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { normalizeRunAsPermissions } from "./cleanup.mjs";
 import * as isolation from "./isolate.mjs";
+import { containmentProblem, spawnContained } from "./resources.mjs";
+import { asUserSpec } from "./validate.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const core = process.env.NEXUS_CORE_BIN ?? path.join(root, "core/target/release/harness-core");
@@ -44,7 +49,12 @@ try {
 } finally { bridge.shutdown(); }
 `;
 
-test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000, skip: process.platform === "linux" ? false : "Linux Bubblewrap transport" }, () => {
+// The evaluator account needs the sudo rule from eval/host/provision.sh, so that run is opt-in.
+const evaluatorAccount = process.env.NEXUS_EVAL_TEST_ACCOUNT;
+for (const runAs of [undefined, evaluatorAccount ?? "nexus-eval"]) {
+const skip = process.platform !== "linux" ? "Linux Bubblewrap transport"
+  : runAs && !evaluatorAccount ? "set NEXUS_EVAL_TEST_ACCOUNT to a provisioned evaluator account" : false;
+test(`installed evaluator uses networkless sibling RPC without nested user namespaces${runAs ? " as the evaluator account" : ""}`, { timeout: 30000, skip }, async () => {
   if (process.env.NEXUS_WORKER_MUTATION === "1") {
     assert.equal(process.env.MUTATION_PARENT_SENTINEL, undefined);
     assert.equal(os.homedir(), "/home/test");
@@ -155,7 +165,11 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "/runner/agent_sandbox.mjs",
       "--worker-fds",
     ];
-    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains, proxyDirectory: dir + "/proxy" });
+    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains, proxyDirectory: dir + "/proxy", runAs });
+    if (runAs) {
+      fs.chmodSync(dir, 0o711);
+      isolation.grantRunAsAccess(runAs, ["ws", "home", "proxy"].map((name) => path.join(dir, name)));
+    }
     const launch = (script) =>
       spawnSync(spec.cmd, spec.argv, {
         cwd: "/",
@@ -172,6 +186,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    if (runAs) assert.notEqual(fs.statSync(dir + "/ws/proof").uid, process.getuid(), "the worker ran as the operator");
     // A read-only helper gets its own files-only worker. The mounts hold even for a caller that skips the CLI's checks.
     const helpers = launch(`
       import { RustCoreBridge } from "/cli/dist/tools.js";
@@ -239,6 +254,35 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     const beat = fs.readFileSync(dir + "/ws/beat", "utf8");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     assert.equal(fs.readFileSync(dir + "/ws/beat", "utf8"), beat, "a stopped worker's command outlived the run");
+    // The operator cannot signal the account's processes: interrupting the supervisor has to end them and say so. With a
+    // systemd user manager the same holds inside the resource contract, which delivers T4's SIGTERM to what it can signal.
+    const limits = { cpuPercent: 200, memoryBytes: 2 ** 31, tasks: 512 };
+    for (const resources of runAs ? [null, ...(process.env.XDG_RUNTIME_DIR ? [limits] : [])] : []) {
+      fs.rmSync(dir + "/ws/agent-beat", { force: true });
+      const { child: interrupted, containment } = spawnContained(spec, resources, { cwd: "/", stdio: ["pipe", "ignore", "inherit"] });
+      const ended = once(interrupted, "close");
+      interrupted.stdin.end(JSON.stringify({ command: "/runner/node", argv: ["-e", `
+        const fs = require("node:fs");
+        setInterval(() => fs.writeFileSync("agent-beat", String(Date.now())), 50);
+      `], env: { HOME: "/home/eval", PATH: "/usr/bin:/bin" } }));
+      const deadline = performance.now() + 8000;
+      while (!fs.existsSync(dir + "/ws/agent-beat") && performance.now() < deadline) await delay(20);
+      if (containment) {
+        containment.signal("SIGTERM", 5000);
+        await ended;
+        const final = await containment.final;
+        assert.equal(containmentProblem(final), null);
+        assert.equal(final.signal, "SIGTERM");
+        assert.ok(final.signals[0].delivered > 0);
+        assert.equal(final.signals[0].forced, false, "the grace period ran out");
+      } else {
+        interrupted.kill("SIGTERM");
+        assert.deepEqual(await ended, [null, "SIGTERM"]);
+      }
+      const last = fs.readFileSync(dir + "/ws/agent-beat", "utf8");
+      await delay(300);
+      assert.equal(fs.readFileSync(dir + "/ws/agent-beat", "utf8"), last, "the agent outlived its interrupted supervisor");
+    }
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
     const unsafe = launch("console.log('unexpected launch')");
@@ -248,20 +292,23 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(unsafe.status, 1);
     assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
+    if (runAs) for (const name of ["ws", "home"]) await normalizeRunAsPermissions(runAs, path.join(dir, name), asUserSpec);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("only the installed Nexus launcher or sidecar may select sibling RPC without an account switch", () => {
+}
+
+test("only the installed Nexus launcher or sidecar may select sibling RPC", () => {
   const launcher = (config, command = "/package/bin/nexus") => isolation.siblingRuntime(config, command, ["run"], "/package");
   assert.equal(launcher({}), "/package");
   assert.equal(launcher({agent:"nexus"}), "/package");
   assert.equal(launcher({agent:"goose"}), undefined);
-  assert.equal(launcher({agent:"nexus", runAs:"fixture"}), undefined);
+  assert.equal(launcher({agent:"nexus", runAs:"fixture"}), "/package");
   assert.equal(launcher({}, "/other/bin/nexus"), undefined);
   const env = (config, ...argv) => isolation.siblingRuntime(config, "/usr/bin/env", argv, "/package");
   assert.equal(env({}, "node", "/package/lib/cli/dist/sidecar.js", "--yes"), "/package");
-  assert.equal(env({runAs:"fixture"}, "node", "/package/lib/cli/dist/sidecar.js"), undefined);
+  assert.equal(env({runAs:"fixture"}, "node", "/package/lib/cli/dist/sidecar.js"), "/package");
   assert.equal(env({}, "node", "/other/lib/cli/dist/sidecar.js"), undefined);
   assert.equal(env({}, "node", "/package/lib/cli/dist/index.js"), undefined);
   assert.equal(env({}, "NODE_OPTIONS=--import=/workspace/x.mjs", "node", "/package/lib/cli/dist/sidecar.js"), undefined);

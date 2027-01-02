@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { isolatedArgv, grantRunAsAccess, sandboxAvailable } from "../isolate.mjs";
 import { normalizeRunAsPermissions } from "../cleanup.mjs";
 import { resourceConfigProblem, resourceProbeProblem, spawnContained } from "../resources.mjs";
-import { asUser, asUserSpec, hiddenTestIsolationProblem } from "../validate.mjs";
+import { accountSwitchProblem, asUser, asUserSpec, hiddenTestIsolationProblem } from "../validate.mjs";
 import { bubblewrapVersionProblem } from "./bubblewrap.mjs";
 import { prlimitProblem } from "./prlimit.mjs";
 import { operatorAccountHome } from "./operator_home.mjs";
@@ -45,6 +45,8 @@ await check("sudo allows only Bubblewrap as the evaluator, in exactly the form t
   // The production invocation: eval/validate.mjs asUser, not a hand-written command.
   const harness = asUser(ACCOUNT, "/usr/bin/bwrap", ["--version"]);
   must(run(harness.cmd, harness.argv).status === 0, `the harness's own sudo invocation is refused: ${harness.cmd} ${harness.argv.join(" ")}`);
+  const problem = accountSwitchProblem(ACCOUNT);
+  must(!problem, problem);
   for (const forbidden of [["/usr/bin/id"], ["/usr/bin/env", "id"], ["/bin/sh", "-c", "id"]]) {
     must(run("/usr/bin/sudo", ["-n", "-u", ACCOUNT, "--", ...forbidden]).status !== 0, `sudo also allows ${forbidden.join(" ")}`);
   }
@@ -171,7 +173,7 @@ report.revision = {
   dirty: Boolean(spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: ROOT, encoding: "utf8" }).stdout.trim()),
   profileSha256: createHash("sha256").update(fs.readFileSync(path.join(ROOT, "eval/host/resource-profile.json"))).digest("hex"),
   manifestSha256: "50895b84a604fbfd45ed82e29cbef4ba795d7fffbe6611af23bfbc9851f3e89b",
-  sourceDigests: ["eval/host/validate.mjs", "eval/host/operator_home.mjs", "eval/host/bubblewrap.mjs", "eval/host/prlimit.mjs", "eval/host/provision.sh", "eval/host/rollback.sh", "eval/host/resource-profile.json", "eval/resources.mjs", "eval/cgroup_supervisor.mjs", "eval/isolate.mjs", "eval/validate.mjs", "eval/run.mjs", "eval/hardened_check.mjs", "eval/hide_oracle.cjs", "eval/hide_oracle.py", "eval/unlink_then_exec.sh", "eval/workspace.mjs"].map((file) => ({ file, sha256: createHash("sha256").update(fs.readFileSync(path.join(ROOT, file))).digest("hex") })),
+  sourceDigests: ["eval/host/validate.mjs", "eval/host/operator_home.mjs", "eval/host/bubblewrap.mjs", "eval/host/prlimit.mjs", "eval/host/provision.sh", "eval/host/rollback.sh", "eval/host/resource-profile.json", "eval/resources.mjs", "eval/cgroup_supervisor.mjs", "eval/isolate.mjs", "eval/agent_sandbox.mjs", "eval/validate.mjs", "eval/run.mjs", "eval/hardened_check.mjs", "eval/hide_oracle.cjs", "eval/hide_oracle.py", "eval/unlink_then_exec.sh", "eval/workspace.mjs"].map((file) => ({ file, sha256: createHash("sha256").update(fs.readFileSync(path.join(ROOT, file))).digest("hex") })),
 };
 const out = process.argv.indexOf("--json");
 if (out > 0) fs.writeFileSync(process.argv[out + 1], `${JSON.stringify(report, null, 2)}\n`);

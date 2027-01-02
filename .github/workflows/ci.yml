@@ -220,6 +220,11 @@ jobs:
           runtime_root=/opt/nexus-eval-ci-runtime
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$runtime_root"
           echo "NEXUS_EVAL_TEST_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
+      - name: Provision the separate evaluator account
+        # Only this job does it: its runners are always GitHub's and disposable, and this adds an account and a sudo rule.
+        run: |
+          sudo OPERATOR="$USER" bash eval/host/provision.sh
+          echo "NEXUS_EVAL_TEST_ACCOUNT=nexus-eval" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}

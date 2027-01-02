@@ -897,10 +897,11 @@ function protectedRuntimeRootProblem(root) {
 }
 
 // The provisioned account permits sudo for Bubblewrap alone. Never put a
-// Node supervisor behind that account switch or expand the sudo allowlist.
+// Node supervisor behind that account switch or expand the sudo allowlist:
+// with runAs the supervisor stays the operator's and starts each sandbox through sudo.
 // T3 tasks start the installed sidecar through env instead of the launcher (createAgentLaunchPayload).
 export function siblingRuntime(config, command, argv, root) {
-  if (config.runAs || (config.agent ?? "nexus") !== "nexus") return undefined;
+  if ((config.agent ?? "nexus") !== "nexus") return undefined;
   const launcher = command === path.join(root, "bin/nexus");
   const sidecar = command === "/usr/bin/env" && argv[0] === "node" && argv[1] === path.join(root, "lib/cli/dist/sidecar.js");
   return launcher || sidecar ? root : undefined;
@@ -909,11 +910,11 @@ export function siblingRuntime(config, command, argv, root) {
 // All worker arguments come from the evaluator before starting candidate code. Only
 // the reviewed system mounts and compiler masks are shared with the agent. Commands run in
 // the worker, so its PATH names the pinned compilers that those mounts contain.
-export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains, proxyDirectory}) {
+export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains, proxyDirectory, runAs}) {
   const worker = [...common, "--unshare-ipc", "--unshare-uts", "--new-session",
     "--ro-bind", core, "/worker", "--chdir", "/workspace", "--clearenv",
     "--setenv", "PATH", candidateAgentPath(undefined, toolchains), "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
-  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist, proxyDirectory})]};
+  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist, proxyDirectory, runAs})]};
 }
 
 /** The installed worker binary, when a validated runtime mount holds its directory or a directory above it. */
@@ -927,7 +928,7 @@ export function installedWorkerCore(siblingRoot, readOnlyPaths) {
   return core;
 }
 
-export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
+export function agentSandboxArgv({ siblingRoot, runAs, cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
   const mountSources = candidateSandboxHostMountSources({ cwd, home, proxyDirectory, readOnlyPaths, nodeRuntime: process.execPath, supervisorPath });
   const protectedOverlap = candidateMountOverlapProblem(mountSources, protectedCorpusPaths);
   if (protectedOverlap) throw new Error(protectedOverlap);
@@ -990,7 +991,7 @@ export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readO
     const core = installedWorkerCore(siblingRoot, mountSources.runtimeSources.readOnlyPaths);
     return evaluatorWorkerSpec({agent:[...args,"--worker-fds"], common, core, workspace,
       supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist"), toolchains:mountSources.toolchainRoots,
-      proxyDirectory:mountSources.runtimeSources.proxyDirectory});
+      proxyDirectory:mountSources.runtimeSources.proxyDirectory, runAs});
   }
   return { cmd: BWRAP, argv: args };
 }
