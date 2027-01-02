@@ -83,15 +83,21 @@ function assertEvaluatorControls(gates) {
   // YAML allows the other keys of the step after its script too.
   const following = lines.slice(index + 1).find(line => line.trim());
   assert.ok(following === undefined || following.startsWith("      - "), "the evaluator step has another key");
+  // The whole step, up to the next one, so that no condition can be added to it.
+  const shutdown = '      - name: Require terminal shutdown controls\n        run: python3 -I scripts/mutation/tui_shutdown.py "$GITHUB_SHA"\n      - ';
+  assert.ok(gates.includes(shutdown), "terminal shutdown controls absent or changed");
   assert.doesNotMatch(gates, /continue-on-error|^    if:/m);
 }
 
-test("both required Linux gate jobs enforce installed evaluator worker controls", () => {
+test("both required Linux gate jobs enforce evaluator worker and terminal shutdown controls", () => {
   const gates = job(read("ci.yml"), "test-gates");
   assertEvaluatorControls(gates);
   const command = '          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA"\n';
   const name = "      - name: Require evaluator transport controls with the matching worker\n";
+  const shutdown = '        run: python3 -I scripts/mutation/tui_shutdown.py "$GITHUB_SHA"\n';
   const weakened = {
+    "terminal step skipped": [shutdown, shutdown + "        if: false\n"],
+    "terminal step unable to fail": [shutdown, shutdown.trimEnd() + " || true\n"],
     "skipped after its script": [command, command + "        if: false\n"],
     "skipped before its script": [name, name + "        if: false\n"],
     "excluded Node version": ["        node: [22, 24]\n", "        node: [22, 24]\n        exclude:\n          - node: 24\n"],

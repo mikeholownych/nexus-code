@@ -1,5 +1,6 @@
 """Exercise the actual matrix with a PTY peer whose slave closes before exit."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import signal
@@ -22,7 +23,18 @@ os._exit(0)
 
 
 class Shutdown(unittest.TestCase):
+    def check_isolation(self):
+        self.assertNotIn("MUTATION_PARENT_SENTINEL", os.environ, "parent environment visible")
+        host_network, host_home = json.loads(os.environ["NEXUS_SHUTDOWN_HOST"])
+        home = os.stat("/home")
+        self.assertNotEqual([home.st_dev, home.st_ino], host_home, "host home visible")
+        self.assertNotEqual(os.readlink("/proc/self/ns/net"), host_network, "host network visible")
+        with self.assertRaises(OSError, msg="test sources writable"):
+            (DRIVER.parent / "write-probe").write_text("no")
+
     def test_shutdown(self):
+        if os.environ.get("NEXUS_SHUTDOWN_MUTATION") == "1":
+            self.check_isolation()
         with tempfile.TemporaryDirectory() as root:
             peer = Path(root) / "lib/core/nexus-tui"
             peer.parent.mkdir(parents=True)

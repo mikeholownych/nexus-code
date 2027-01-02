@@ -330,3 +330,27 @@ test("toolOutputMaskTokens (CX-4 measurement) reaches the Nexus agent as the mas
   for (const bad of [0, -5, 1.5, "2000", null]) assert.throws(() => launch({ toolOutputMaskTokens: bad }), /positive integer/, String(bad));
   assert.throws(() => launch({ env: { NEXUS_TOOL_OUTPUT_MASK_TOKENS: "2000" } }), /credential-like environment key/, "the env filter still applies to config.env");
 });
+
+test("the T3 launch of an installed package selects the sibling workers", async () => {
+  const { createAgentLaunchPayload } = await import("./runner_api.mjs");
+  const { siblingRuntime } = await import("./isolate.mjs");
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-launch-")));
+  try {
+    for (const file of ["bin/nexus", "lib/cli/dist/sidecar.js"]) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), "");
+    }
+    const config = { model: "m", sandboxRuntimeRoots: [dir] };
+    const launch = createAgentLaunchPayload({
+      task: { id: "t", objective: "o", tier: "T3" },
+      config,
+      agentIdentity: { command: path.join(dir, "bin/nexus"), argsPrefix: [] },
+      budget: { steps: 60, minutes: 1 },
+      home: dir,
+      localToken: "LOCAL_PROXY_TOKEN_FOR_TEST",
+    });
+    assert.equal(siblingRuntime(config, launch.command, launch.argv, dir), dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

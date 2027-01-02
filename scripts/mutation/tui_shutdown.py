@@ -1,6 +1,7 @@
 """Run with the full commit ID from a trusted checkout on Linux."""
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -27,9 +28,27 @@ def check(why, condition):
         raise RuntimeError(why)
 
 
+def host_identity():
+    """The network namespace and /home the isolated test must not share."""
+    home = os.stat("/home")
+    return json.dumps([os.readlink("/proc/self/ns/net"), [home.st_dev, home.st_ino]])
+
+
 def exercise(root, expected=None):
-    result = subprocess.run([sys.executable, "-I", TEST], cwd=root, capture_output=True,
-                            timeout=70, text=True)
+    # No host home, network, environment or writable code. --dev gives the test its own terminals.
+    args = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
+            "--dir", "/home/test", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "HOME", "/home/test", "--setenv", "NEXUS_SHUTDOWN_MUTATION", "1",
+            "--setenv", "NEXUS_SHUTDOWN_HOST", host_identity()]
+    for item in ("/usr/bin", "/usr/lib", "/usr/share", "/lib64", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd",
+                 "/etc/group"):
+        if Path(item).exists():
+            args.extend(["--ro-bind", item, item])
+    args.extend(["--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
+                 "--ro-bind", str(root), "/src", "--remount-ro", "/", "--chdir", "/src",
+                 "--", "/usr/bin/python3", "-I", TEST])
+    result = subprocess.run(args, env={"MUTATION_PARENT_SENTINEL": "test"}, cwd="/", capture_output=True, timeout=70, text=True)
     log = result.stderr
     check("invalid run: " + log, not result.stdout and log.count("Ran 1 test in ") == 1)
     if expected is None:

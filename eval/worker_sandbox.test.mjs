@@ -205,13 +205,20 @@ test("installed evaluator uses networkless sibling RPC without nested user names
   }
 });
 
-test("only the installed Nexus launcher may select sibling RPC without an account switch", () => {
-  const select = config => isolation.siblingRuntime(config, "/package/bin/nexus", "/package");
-  assert.equal(select({}), "/package");
-  assert.equal(select({agent:"nexus"}), "/package");
-  assert.equal(select({agent:"goose"}), undefined);
-  assert.equal(select({agent:"nexus", runAs:"fixture"}), undefined);
-  assert.equal(isolation.siblingRuntime({}, "/other/bin/nexus", "/package"), undefined);
+test("only the installed Nexus launcher or sidecar may select sibling RPC without an account switch", () => {
+  const launcher = (config, command = "/package/bin/nexus") => isolation.siblingRuntime(config, command, ["run"], "/package");
+  assert.equal(launcher({}), "/package");
+  assert.equal(launcher({agent:"nexus"}), "/package");
+  assert.equal(launcher({agent:"goose"}), undefined);
+  assert.equal(launcher({agent:"nexus", runAs:"fixture"}), undefined);
+  assert.equal(launcher({}, "/other/bin/nexus"), undefined);
+  const env = (config, ...argv) => isolation.siblingRuntime(config, "/usr/bin/env", argv, "/package");
+  assert.equal(env({}, "node", "/package/lib/cli/dist/sidecar.js", "--yes"), "/package");
+  assert.equal(env({runAs:"fixture"}, "node", "/package/lib/cli/dist/sidecar.js"), undefined);
+  assert.equal(env({}, "node", "/other/lib/cli/dist/sidecar.js"), undefined);
+  assert.equal(env({}, "node", "/package/lib/cli/dist/index.js"), undefined);
+  assert.equal(env({}, "NODE_OPTIONS=--import=/workspace/x.mjs", "node", "/package/lib/cli/dist/sidecar.js"), undefined);
+  assert.equal(env({}), undefined);
 });
 
 test("the installed worker binary must lie in a validated runtime mount", () => {
