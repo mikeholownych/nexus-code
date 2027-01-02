@@ -625,8 +625,9 @@ function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, 
   if (corpusOverlap) throw new Error(corpusOverlap);
   // Only the installed evaluator's own launcher or sidecar, with its worker, can use sibling transport.
   const siblingRoot = siblingRuntime(config, cmd, argv, ROOT);
-  const sandbox = agentSandboxArgv({ siblingRoot, cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
-  const wrapped = config.runAs ? asUserSpec(config.runAs, sandbox) : sandbox;
+  const sandbox = agentSandboxArgv({ siblingRoot, runAs: config.runAs, cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
+  // The sibling supervisor switches accounts itself, once for each sandbox.
+  const wrapped = config.runAs && !siblingRoot ? asUserSpec(config.runAs, sandbox) : sandbox;
   return new Promise((resolve) => {
     const { child, containment } = spawnContained(wrapped, config.resources ?? null, { cwd: "/", env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
     // T3: the payload is the first line and the sidecar protocol follows on the same stdin (eval/agent_sandbox.mjs).

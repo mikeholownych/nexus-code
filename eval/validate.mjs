@@ -3,6 +3,7 @@
 // the agent's reach when the agent runs as its own user.
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { assertNoSymlinks, candidateSandboxHostMountSources, confinedPath, runtimeMountProblem, sandboxAvailable } from "./isolate.mjs";
@@ -267,6 +268,8 @@ export function hiddenTestIsolationProblem(config, tasksDir) {
   if (!account) return `qualification evaluator account '${config.runAs}' is unavailable`;
   if (Number(account[2]) === process.getuid()) return "qualification evaluator account must differ from the harness uid";
   if (!fs.existsSync("/usr/bin/setfacl")) return "setfacl is unavailable; refusing unsafe workspace permission changes";
+  const switchProblem = (config.agent ?? "nexus") === "nexus" ? accountSwitchProblem(config.runAs) : null;
+  if (switchProblem) return switchProblem;
   if (!Array.isArray(config.sandboxRuntimePaths) || config.sandboxRuntimePaths.some((item) => typeof item !== "string" || !path.isAbsolute(item))) {
     return "qualification requires explicit absolute sandboxRuntimePaths for the agent runtime";
   }
@@ -430,10 +433,21 @@ export function corpusManifestProblem(config, tasksDir, ids, frozenRows = null) 
  * Run `cmd` as the evaluator account, in exactly the form eval/host/provision.sh's sudoers rule permits
  * (`<operator> ALL=(nexus-eval) NOPASSWD: /usr/bin/bwrap`). sudo resets the environment (env_reset) and every caller
  * passes Bubblewrap, which clears it again (--clearenv); an `env` wrapper would need a rule allowing any command.
+ * `descriptors` is how many the command gets when that is more than the usual three: sudo closes the others unless the
+ * host's sudoers file has closefrom_override for the account, which provision.sh also sets.
  */
-export function asUser(user, cmd, argv) {
+export function asUser(user, cmd, argv, { descriptors = 3 } = {}) {
   if (!path.isAbsolute(cmd)) throw new Error("evaluator-account commands must be absolute paths");
-  return { cmd: "/usr/bin/sudo", argv: ["-n", "-u", user, "--", cmd, ...argv] };
+  return { cmd: "/usr/bin/sudo", argv: ["-n", ...(descriptors > 3 ? ["-C", String(descriptors)] : []), "-u", user, "--", cmd, ...argv] };
+}
+
+/** Nexus's worker sandboxes receive a seccomp filter and the workspace's Git directory as open descriptors. */
+export function accountSwitchProblem(user) {
+  const { cmd, argv } = asUser(user, "/usr/bin/bwrap", ["--version"], { descriptors: 6 });
+  const result = spawnSync(cmd, argv, { encoding: "utf8", env: {}, timeout: 10_000 });
+  if (result.status === 0) return null;
+  const reason = (result.stderr || result.error?.message || `exit ${result.status}`).trim().slice(0, 200);
+  return `cannot start sandboxes as '${user}' with sudo (${reason}); run eval/host/provision.sh on this host, again if it was set up for an earlier release`;
 }
 
 /** Run a process spec as `user` while retaining its timeout and other execution metadata. */

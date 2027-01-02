@@ -1,0 +1,514 @@
+ID,Evidence,TestFiles
+D01,CLI tests named in DEFECTS.csv,checkpoint_prune.test.ts retention.test.ts
+D02,CLI tests named in DEFECTS.csv,checkpoint_prune.test.ts retention.test.ts
+D03,CLI tests named in DEFECTS.csv,schedule_examples.test.ts
+D04,Rust tests from source,core/
+D05,Rust tests from source,core/
+D06,CLI tests named in DEFECTS.csv,eval_integrity.test.ts
+D07,Rust tests from source,core/
+D08,Rust tests from source,core/
+D09,CLI tests named in DEFECTS.csv,prompt_cache.test.ts provider_limits.test.ts
+D10,CLI tests named in DEFECTS.csv,prompt_cache.test.ts provider_limits.test.ts
+D11,CLI tests named in DEFECTS.csv,schedule.test.ts
+D12,CLI tests named in DEFECTS.csv,trigger_examples.test.ts
+D13,CLI tests named in DEFECTS.csv,schedule_examples.test.ts trigger_examples.test.ts
+D14,CLI tests named in DEFECTS.csv,session_diff_review.test.ts
+D15,CLI tests named in DEFECTS.csv,session_diff_review.test.ts
+D16,CLI tests named in DEFECTS.csv,git_commit.test.ts
+D17,CLI tests named in DEFECTS.csv,git_commit.test.ts
+D18,CLI tests named in DEFECTS.csv,examples.test.ts verify_action.test.ts
+D19,CLI tests named in DEFECTS.csv,examples.test.ts verify_action.test.ts
+D20,CLI tests named in DEFECTS.csv,session_diff_review.test.ts
+D21,CLI tests named in DEFECTS.csv,git_commit.test.ts session_diff_review.test.ts
+D22,Rust tests from source,core/
+D23,Rust tests from source,core/
+D24,Rust tests from source,core/
+D25,Rust tests from source,core/
+D26,Rust tests from source,core/
+D27,Rust tests from source,core/
+D28,Rust tests from source,core/
+D29,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D30,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D31,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D32,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D33,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D34,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D35,CLI tests named in DEFECTS.csv,eval_cli.test.ts evaluator.test.ts
+D36,CLI tests in the fix commit,cloud_providers.test.ts gemini_protocol.test.ts provider_fixes.test.ts refusal_terminal.test.ts
+D37,CLI tests in the fix commit,cloud_providers.test.ts gemini_protocol.test.ts provider_fixes.test.ts refusal_terminal.test.ts
+D38,CLI tests in the fix commit,cloud_providers.test.ts provider_fixes.test.ts
+D39,CLI tests named in DEFECTS.csv,flake_report.test.ts
+D40,CLI tests named in DEFECTS.csv,test_shards.test.ts
+D41,CLI tests named in DEFECTS.csv,provider_recovery.test.ts provider_recovery_agent.test.ts
+D42,CLI tests named in DEFECTS.csv,session_diff_review.test.ts
+D43,CLI tests named in DEFECTS.csv,session_diff_review.test.ts
+D44,CLI tests named in DEFECTS.csv,session_diff_hunk_payload.test.ts session_diff_review.test.ts
+D45,CLI tests named in DEFECTS.csv,session_diff_hunk_payload.test.ts session_diff_review.test.ts
+D46,CLI tests named in DEFECTS.csv,install_durability.test.ts install_policy.test.ts
+D47,CLI tests named in DEFECTS.csv,install_policy.test.ts
+D48,CLI tests named in DEFECTS.csv,install_durability.test.ts install_policy.test.ts
+D49,CLI tests named in DEFECTS.csv,install_durability.test.ts install_policy.test.ts
+D50,CLI tests named in DEFECTS.csv,install_policy.test.ts upgrade.test.ts upgrade_safety.test.ts upgrade_transaction_recovery.test.ts
+D51,CLI tests named in DEFECTS.csv,uninstall.test.ts
+D52,CLI tests named in DEFECTS.csv,install_policy.test.ts
+D53,CLI tests named in DEFECTS.csv,uninstall.test.ts
+D54,CLI tests named in DEFECTS.csv,install_policy.test.ts upgrade.test.ts upgrade_safety.test.ts upgrade_transaction_recovery.test.ts
+D55,CLI tests named in DEFECTS.csv,upgrade.test.ts upgrade_semver.test.ts
+D56,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D57,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D58,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D59,CLI tests named in DEFECTS.csv,multiplatform_packaging.test.ts
+D60,CLI tests named in DEFECTS.csv,multiplatform_packaging.test.ts
+D61,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D62,CLI tests named in DEFECTS.csv,nexus_client_turns.test.ts sidecar_client.test.ts
+D63,CLI tests named in DEFECTS.csv,nexus_client_turns.test.ts sidecar_client.test.ts
+D64,CLI tests in the fix commit,nexus_client_turns.test.ts
+D65,CLI tests in the fix commit,nexus_client_turns.test.ts
+D66,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D67,CLI tests named in DEFECTS.csv,nexus_client_turns.test.ts sdk_gate_bypass.test.ts sidecar_client.test.ts
+D68,CLI tests named in DEFECTS.csv,nexus_client_turns.test.ts sdk_gate_bypass.test.ts sidecar_client.test.ts
+D69,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D70,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D71,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D72,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D73,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D74,CLI tests in the fix commit,runner_lifecycle.test.ts
+D75,CLI tests in the fix commit,runner_lifecycle.test.ts
+D76,CLI tests named in DEFECTS.csv,job_receipt_schema.test.ts
+D77,CLI tests named in DEFECTS.csv,job_receipt_schema.test.ts
+D78,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D79,CLI tests in the fix commit,schedule_cli.test.ts schedule_engine.test.ts schedule_store.test.ts
+D80,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D81,CLI tests in the fix commit,schedule_cli.test.ts schedule_engine.test.ts schedule_store.test.ts
+D82,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D83,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D84,CLI tests named in DEFECTS.csv,mcp_http_delivery.test.ts
+D85,CLI tests named in DEFECTS.csv,mcp_http_delivery.test.ts
+D86,CLI tests named in DEFECTS.csv,mcp_http_delivery.test.ts
+D87,CLI tests named in DEFECTS.csv,mcp.test.ts
+D88,CLI tests named in DEFECTS.csv,mcp.test.ts
+D89,CLI tests named in DEFECTS.csv,mcp.test.ts
+D90,CLI tests named in DEFECTS.csv,mcp.test.ts
+D91,CLI tests named in DEFECTS.csv,mcp.test.ts
+D92,CLI tests named in DEFECTS.csv,mcp.test.ts mcp_tool_through_spine.test.ts
+D93,CLI tests named in DEFECTS.csv,mcp.test.ts mcp_tool_through_spine.test.ts
+D94,CLI tests named in DEFECTS.csv,mcp.test.ts
+D95,CLI tests named in DEFECTS.csv,mcp.test.ts
+D96,CLI tests named in DEFECTS.csv,acp_review_fixes.test.ts acp_stdio.test.ts acp_verify_followups.test.ts
+D97,CLI tests named in DEFECTS.csv,acp_review_fixes.test.ts acp_stdio.test.ts acp_verify_followups.test.ts
+D98,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D99,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D100,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D101,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D102,CLI tests named in DEFECTS.csv,mcp.test.ts
+D103,CLI tests named in DEFECTS.csv,mcp_http_delivery.test.ts
+D104,CLI tests named in DEFECTS.csv,delete_preview.test.ts
+D105,CLI tests named in DEFECTS.csv,delete_preview.test.ts
+D106,Rust tests from source,core/
+D107,Rust tests from source,core/
+D108,Rust tests from source,core/
+D109,Rust tests from source,core/
+D110,CLI tests named in DEFECTS.csv,p10_process_crash_recovery.test.ts
+D111,CLI tests named in DEFECTS.csv,p10_process_crash_recovery.test.ts
+D112,Rust tests from source,core/
+D113,Rust tests from source,core/
+D114,Rust tests from source,core/
+D115,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D116,Rust tests from source,core/
+D117,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D118,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D119,CLI tests named in DEFECTS.csv,doctor.test.ts execution_tracking.test.ts
+D120,CLI tests named in DEFECTS.csv,doctor.test.ts execution_tracking.test.ts
+D121,CLI tests named in DEFECTS.csv,doctor.test.ts execution_tracking.test.ts
+D122,CLI tests named in DEFECTS.csv,process_bounds_and_services.test.ts
+D123,CLI tests named in DEFECTS.csv,process_bounds_and_services.test.ts
+D124,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D125,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D126,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D127,CLI tests named in DEFECTS.csv,convergence_invariants.test.ts verification_binding.test.ts
+D128,CLI tests named in DEFECTS.csv,convergence_invariants.test.ts verification_binding.test.ts
+D129,CLI tests named in DEFECTS.csv,verification_binding.test.ts
+D130,CLI tests named in DEFECTS.csv,verification_binding.test.ts
+D131,CLI tests named in DEFECTS.csv,verification_binding.test.ts
+D132,CLI tests named in DEFECTS.csv,tester_discovery.test.ts
+D133,CLI tests named in DEFECTS.csv,tester_discovery.test.ts
+D134,CLI tests named in DEFECTS.csv,cs4_shell_audit.test.ts verifier_timeout.test.ts
+D135,CLI tests named in DEFECTS.csv,cs4_shell_audit.test.ts verifier_timeout.test.ts
+D136,CLI tests named in DEFECTS.csv,cs4_shell_audit.test.ts verifier_timeout.test.ts
+D137,CLI tests named in DEFECTS.csv,verifier_evidence_adapter.test.ts
+D138,CLI tests named in DEFECTS.csv,verifier_evidence_adapter.test.ts
+D139,CLI tests named in DEFECTS.csv,verifier_evidence_adapter.test.ts
+D140,CLI tests named in DEFECTS.csv,verifier_evidence_adapter.test.ts
+D141,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D142,CLI tests named in DEFECTS.csv,vc6_typecheck_gaps.test.ts
+D143,CLI tests named in DEFECTS.csv,tui_multiline_e2e.test.ts
+D144,CLI tests named in DEFECTS.csv,tui_multiline_e2e.test.ts
+D145,CLI tests named in DEFECTS.csv,tui_startup_e2e.test.ts
+D146,CLI tests named in DEFECTS.csv,tui_startup_e2e.test.ts
+D147,CLI tests named in DEFECTS.csv,tui_startup_e2e.test.ts
+D148,Rust tests from source,core/
+D149,Rust tests from source,core/
+D150,CLI tests named in DEFECTS.csv,tui_multiline_e2e.test.ts
+D151,CLI tests named in DEFECTS.csv,tui_multiline_e2e.test.ts
+D152,CLI tests named in DEFECTS.csv,sidecar_steering_diff.test.ts
+D153,CLI tests named in DEFECTS.csv,sidecar_steering_diff.test.ts
+D154,CLI tests named in DEFECTS.csv,sidecar_steering_diff.test.ts
+D155,CLI tests named in DEFECTS.csv,tui_surface_e2e.test.ts
+D156,CLI tests named in DEFECTS.csv,tui_surface_e2e.test.ts
+D157,CLI tests named in DEFECTS.csv,tui_surface_e2e.test.ts
+D158,CLI tests named in DEFECTS.csv,tui_diff_e2e.test.ts
+D159,CLI tests named in DEFECTS.csv,tui_diff_e2e.test.ts
+D160,Rust tests from source,core/
+D161,CLI tests named in DEFECTS.csv,app.test.ts
+D162,CLI tests named in DEFECTS.csv,app.test.ts
+D163,CLI tests named in DEFECTS.csv,app.test.ts
+D164,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D165,Rust tests from source,core/
+D166,Rust tests from source,core/
+D167,Rust tests from source,core/
+D168,CLI tests named in DEFECTS.csv,worktree_advance_flag.test.ts worktree_destination_binding.test.ts
+D169,CLI tests named in DEFECTS.csv,worktree_advance_flag.test.ts worktree_destination_binding.test.ts
+D170,CLI tests named in DEFECTS.csv,worktree_advance_flag.test.ts worktree_destination_binding.test.ts
+D171,CLI tests named in DEFECTS.csv,worktree_destination_binding.test.ts
+D172,CLI tests named in DEFECTS.csv,worktree_destination_binding.test.ts
+D173,CLI tests named in DEFECTS.csv,candidate.test.ts
+D174,CLI tests named in DEFECTS.csv,candidate.test.ts
+D175,CLI tests named in DEFECTS.csv,candidate.test.ts
+D176,CLI tests named in DEFECTS.csv,candidate.test.ts
+D177,CLI tests named in DEFECTS.csv,worktrunk_review.test.ts
+D178,CLI tests named in DEFECTS.csv,worktrunk_review.test.ts
+D179,CLI tests named in DEFECTS.csv,session_fork.test.ts
+D180,CLI tests named in DEFECTS.csv,session_fork.test.ts
+D181,CLI tests named in DEFECTS.csv,session_fork.test.ts
+D182,CLI tests named in DEFECTS.csv,session_fork.test.ts session_fork_start.test.ts
+D183,CLI tests named in DEFECTS.csv,session_fork.test.ts session_fork_start.test.ts
+D184,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_review.test.ts
+D185,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_review.test.ts
+D186,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_review.test.ts
+D187,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_review.test.ts
+D188,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_review.test.ts
+D189,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_receipt.test.ts
+D190,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_receipt.test.ts
+D191,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_receipt.test.ts
+D192,CLI tests named in DEFECTS.csv,worktrunk_merge.test.ts worktrunk_receipt.test.ts
+D193,CLI tests named in DEFECTS.csv,worktrunk_core.test.ts worktrunk_review.test.ts
+D194,CLI tests named in DEFECTS.csv,worktrunk_core.test.ts worktrunk_review.test.ts
+D195,CLI tests named in DEFECTS.csv,worktrunk_copy.test.ts
+D196,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D197,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D198,CLI tests in the fix commit,session_durable_fields.test.ts
+D199,CLI tests in the fix commit,session_durable_fields.test.ts
+D200,CLI tests in the fix commit,session_durable_fields.test.ts
+D201,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D202,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D203,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D204,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D205,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D206,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D207,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D208,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D209,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D210,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D211,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D212,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D213,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D214,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D215,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D216,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D217,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D218,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D219,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D220,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D221,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D222,CLI tests named in DEFECTS.csv,retention.test.ts retention_ack.test.ts retention_report.test.ts retention_scope.test.ts
+D223,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D224,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D225,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D226,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D227,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D228,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D229,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D230,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D231,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D232,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D233,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D234,CLI tests named in DEFECTS.csv,app.test.ts audit_export.test.ts flight_sanitization.test.ts persistence_protection.test.ts
+D235,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts
+D236,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts
+D237,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts
+D238,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts
+D239,CLI tests named in DEFECTS.csv,checkpoint_restore.test.ts
+D240,CLI tests named in DEFECTS.csv,checkpoint_restore.test.ts
+D241,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts slash_router.test.ts
+D242,CLI tests named in DEFECTS.csv,checkpoint_identity.test.ts checkpoint_restore.test.ts slash_router.test.ts
+D243,CLI tests named in DEFECTS.csv,checkpoint_snapshot_confinement.test.ts
+D244,CLI tests named in DEFECTS.csv,checkpoint_git_hook.test.ts checkpoint_prune.test.ts checkpoint_snapshot_confinement.test.ts
+D245,CLI tests named in DEFECTS.csv,checkpoint_git_hook.test.ts checkpoint_prune.test.ts checkpoint_snapshot_confinement.test.ts
+D246,CLI tests named in DEFECTS.csv,checkpoint_git_hook.test.ts checkpoint_prune.test.ts checkpoint_snapshot_confinement.test.ts
+D247,CLI tests named in DEFECTS.csv,checkpoint_git_hook.test.ts checkpoint_prune.test.ts checkpoint_snapshot_confinement.test.ts
+D248,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D249,CLI tests named in DEFECTS.csv,batch_plan_execution.test.ts
+D250,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D251,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D252,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D253,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D254,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D255,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D256,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D257,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D258,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts repl_readonly_commands.test.ts
+D259,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D260,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D261,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D262,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D263,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D264,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D265,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D266,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D267,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D268,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D269,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D270,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D271,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D272,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D273,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D274,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D275,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D276,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D277,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D278,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D279,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D280,CLI tests named in DEFECTS.csv,goal_qualification.test.ts
+D281,CLI tests named in DEFECTS.csv,goal_lifecycle.test.ts
+D282,CLI tests named in DEFECTS.csv,operation_cli_policy.test.ts
+D283,CLI tests named in DEFECTS.csv,goal_qualification.test.ts
+D284,CLI tests named in DEFECTS.csv,goal_qualification.test.ts
+D285,CLI tests named in DEFECTS.csv,goal_verification.test.ts
+D286,CLI tests named in DEFECTS.csv,goal_qualification.test.ts
+D287,CLI tests named in DEFECTS.csv,engine_handshake.test.ts
+D288,CLI tests named in DEFECTS.csv,engine_handshake.test.ts
+D289,CLI tests named in DEFECTS.csv,engine_handshake.test.ts rpc_worker_timeout.test.ts
+D290,CLI tests named in DEFECTS.csv,engine_handshake.test.ts rpc_worker_timeout.test.ts
+D291,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D292,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D293,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D294,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D295,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D296,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D297,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D298,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D299,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts
+D300,CLI tests named in DEFECTS.csv,collaboration_concurrency.test.ts engine_handshake.test.ts
+D301,CLI tests named in DEFECTS.csv,observation_identity.test.ts
+D302,CLI tests named in DEFECTS.csv,observation_identity.test.ts
+D303,CLI tests named in DEFECTS.csv,observation_identity.test.ts
+D304,CLI tests named in DEFECTS.csv,observation_identity.test.ts
+D305,Rust tests from source,core/
+D306,CLI tests named in DEFECTS.csv,repeated_calls.test.ts
+D307,CLI tests named in DEFECTS.csv,repeated_calls.test.ts
+D308,CLI tests named in DEFECTS.csv,repeated_calls.test.ts
+D309,CLI tests named in DEFECTS.csv,observation_identity.test.ts repeated_calls.test.ts
+D310,CLI tests named in DEFECTS.csv,observation_identity.test.ts repeated_calls.test.ts
+D311,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D312,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D313,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D314,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D315,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D316,CLI tests named in DEFECTS.csv,install_durability.test.ts install_policy.test.ts
+D317,CLI tests named in DEFECTS.csv,install_durability.test.ts install_policy.test.ts
+D318,CLI tests named in DEFECTS.csv,version_only_diff.test.ts
+D319,CLI tests named in DEFECTS.csv,version_only_diff.test.ts
+D320,CLI tests named in DEFECTS.csv,version_only_diff.test.ts
+D321,CLI tests named in DEFECTS.csv,version_only_diff.test.ts
+D322,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D323,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D324,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D325,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D326,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D327,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D328,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D329,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D330,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D331,CLI tests named in DEFECTS.csv,security_gates.test.ts
+D332,CLI tests named in DEFECTS.csv,security_gates.test.ts
+D333,CLI tests named in DEFECTS.csv,security_gates.test.ts
+D334,CLI tests named in DEFECTS.csv,security_gates.test.ts
+D335,CLI tests in the fix commit,app.test.ts build_identity.test.ts check_doc_versions.test.ts compatibility_components.test.ts execution_tracking.test.ts harness.test.ts install_policy.test.ts multiplatform_packaging.test.ts nonprogress_recovery.test.ts observation_identity.test.ts process_bounds_and_services.test.ts repeated_calls.test.ts repro_identity.test.ts sidecar_diff_limit_regression.test.ts turn_verdict_evidence.test.ts update_plan_turn_result.test.ts upgrade_acceptance.test.ts upgrade_safety.test.ts upgrade_tui.test.ts worker_isolation.test.ts
+D336,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D337,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D338,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D339,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D340,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D341,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D342,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D343,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D344,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D345,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D346,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D347,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D348,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D349,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D350,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D351,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D352,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D353,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D354,CLI tests named in DEFECTS.csv,acp_mapping.test.ts acp_stdio.test.ts lsp_honesty.test.ts lsp_progress.test.ts
+D355,CLI tests in the fix commit,cloud_providers.test.ts
+D356,CLI tests in the fix commit,cloud_providers.test.ts
+D357,CLI tests in the fix commit,cloud_providers.test.ts
+D358,CLI tests in the fix commit,cloud_providers.test.ts
+D359,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D360,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D361,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D362,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D363,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D364,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D365,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D366,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D367,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D368,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D369,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D370,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D371,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D372,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D373,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D374,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D375,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D376,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D377,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D378,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D379,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D380,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D381,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D382,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D383,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D384,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D385,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D386,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D387,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D388,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D389,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D390,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D391,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D392,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D393,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D394,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D395,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D396,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D397,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D398,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D399,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D400,CLI tests named in DEFECTS.csv,cloud_providers.test.ts doctor.test.ts doctor_providers.test.ts doctor_state_scan.test.ts
+D401,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D402,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D403,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D404,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D405,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D406,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D407,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D408,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D409,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D410,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D411,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D412,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D413,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D414,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D415,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D416,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D417,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D418,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D419,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D420,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D421,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D422,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D423,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D424,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D425,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D426,CLI tests named in DEFECTS.csv,trigger_trust.test.ts triggers_cli.test.ts
+D427,CLI tests named in DEFECTS.csv,trigger_trust.test.ts triggers_cli.test.ts
+D428,CLI tests named in DEFECTS.csv,trigger_firer.test.ts trigger_rate_limit.test.ts
+D429,CLI tests named in DEFECTS.csv,trigger_firer.test.ts trigger_rate_limit.test.ts
+D430,CLI tests named in DEFECTS.csv,trigger_firer.test.ts
+D431,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D432,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D433,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D434,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D435,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D436,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D437,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D438,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D439,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D440,CLI tests named in DEFECTS.csv,background_cli.test.ts job_receipt_schema.test.ts p10_job_admission_crash_recovery.test.ts p10_job_stop_crash_recovery.test.ts
+D441,CLI tests named in DEFECTS.csv,operation_git.test.ts
+D442,CLI tests named in DEFECTS.csv,operation_git.test.ts
+D443,CLI tests named in DEFECTS.csv,operation_git.test.ts
+D444,CLI tests named in DEFECTS.csv,operation_git.test.ts
+D445,CLI tests in the fix commit,operation_git.test.ts
+D446,CLI tests in the fix commit,operation_git.test.ts
+D447,CLI tests in the fix commit,operation_cli_validate.test.ts operation_git.test.ts
+D448,CLI tests in the fix commit,operation_cli_validate.test.ts operation_git.test.ts
+D449,CLI tests in the fix commit,operation_git.test.ts
+D450,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D451,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D452,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D453,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D454,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D455,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D456,CLI tests named in DEFECTS.csv,quality_gate.test.ts
+D457,CLI tests named in DEFECTS.csv,batch_plan_execution.test.ts
+D458,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D459,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D460,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D461,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D462,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D463,CLI tests named in DEFECTS.csv,batch_lifecycle.test.ts batch_plan_command.test.ts batch_plan_execution.test.ts batch_spec.test.ts
+D464,CLI tests named in DEFECTS.csv,durable_private_writers.test.ts
+D465,CLI tests named in DEFECTS.csv,durable_private_writers.test.ts
+D466,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D467,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D468,CLI tests named in DEFECTS.csv,audit_flight_health.test.ts audit_window_omission.test.ts
+D469,CLI tests named in DEFECTS.csv,audit_flight_health.test.ts audit_window_omission.test.ts
+D470,CLI tests named in DEFECTS.csv,audit_receipt_validation.test.ts
+D471,CLI tests named in DEFECTS.csv,audit_receipt_validation.test.ts
+D472,CLI tests named in DEFECTS.csv,audit_bundle.test.ts audit_command.test.ts audit_export.test.ts audit_publication_durability.test.ts
+D473,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D474,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D475,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D476,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D477,CLI tests named in DEFECTS.csv,audit_export.test.ts durable_private_writers.test.ts git_exclude.test.ts session_export_escaping.test.ts
+D478,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D479,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D480,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D481,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D482,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D483,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D484,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D485,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D486,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D487,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D488,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D489,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D490,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D491,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D492,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D493,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D494,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D495,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D496,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D497,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D498,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D499,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D500,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D501,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D502,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D503,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D504,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D505,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D506,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D507,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D508,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D509,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D510,CLI tests in the fix commit,cg4_typecheck_evidence.test.ts objective_continuation.test.ts regression_obligations.test.ts sandbox_profiles.test.ts si4_invariants.test.ts slash_router.test.ts spine.test.ts tool_dispatch_characterization.test.ts vc6_typecheck_gaps.test.ts vc7_run_tests_convergence.test.ts verified_task_completion.test.ts
+D511,CLI tests named in DEFECTS.csv,si3_steering_conflict.test.ts
+D512,CLI tests named in DEFECTS.csv,si3_steering_conflict.test.ts
+D513,CLI tests named in DEFECTS.csv,si3_steering_conflict.test.ts

@@ -31,5 +31,6 @@ test("GOAL3 REPL and sidecar reject conflicting continuation flags", () => {
     assert.equal(result.error, undefined);
     assert.notEqual(result.status, 0);
     assert.match(result.stdout + result.stderr, /--continue and --resume are mutually exclusive/);
+    assert.doesNotMatch(result.stdout + result.stderr, /^\s+at /m, "a usage error prints no stack trace");
   }
 });

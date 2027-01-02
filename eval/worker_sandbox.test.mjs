@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import * as isolation from "./isolate.mjs";
+import { containmentProblem, spawnContained } from "./resources.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const core = process.env.NEXUS_CORE_BIN ?? path.join(root, "core/target/release/harness-core");
@@ -44,10 +47,23 @@ try {
 } finally { bridge.shutdown(); }
 `;
 
-test("installed evaluator uses networkless sibling RPC without nested user namespaces", { timeout: 30000, skip: process.platform === "linux" ? false : "Linux Bubblewrap transport" }, () => {
-  if (process.env.NEXUS_WORKER_MUTATION === "1") {
+// The evaluator account needs the sudo rule from eval/host/provision.sh, so that run is opt-in.
+const evaluatorAccount = process.env.NEXUS_EVAL_TEST_ACCOUNT;
+for (const runAs of [undefined, evaluatorAccount ?? "nexus-eval"]) {
+const skip = process.platform !== "linux" ? "Linux Bubblewrap transport"
+  : runAs && !evaluatorAccount ? "set NEXUS_EVAL_TEST_ACCOUNT to a provisioned evaluator account" : false;
+test(`installed evaluator uses networkless sibling RPC without nested user namespaces${runAs ? " as the evaluator account" : ""}`, { timeout: runAs ? 60000 : 30000, skip }, async () => {
+  const mutation = process.env.NEXUS_WORKER_MUTATION;
+  if (mutation) {
     assert.equal(process.env.MUTATION_PARENT_SENTINEL, undefined);
-    assert.equal(os.homedir(), "/home/test");
+    if (mutation === "1") assert.equal(os.homedir(), "/home/test");
+    if (mutation === "account" && !runAs) {
+      // The driver made this file in the host's home, and the host always has something in /run.
+      assert.equal(path.isAbsolute(process.env.NEXUS_HOST_FIXTURE), true);
+      assert.equal(fs.existsSync(process.env.NEXUS_HOST_FIXTURE), false, "host home visible");
+      assert.deepEqual(fs.readdirSync("/run"), [], "host runtime directory visible");
+      assert.deepEqual(Object.keys(os.networkInterfaces()).filter((name) => name !== "lo"), [], "host network visible");
+    }
     assert.equal(fs.statfsSync("/tmp").type, 0x01021994);
     assert.throws(() => fs.writeFileSync(path.join(root,"cli/dist/write-probe"), "no"), {code:"EROFS"});
     assert.throws(() => fs.writeFileSync(path.join(root,"cli/node_modules/write-probe"), "no"), {code:"EROFS"});
@@ -155,13 +171,19 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "/runner/agent_sandbox.mjs",
       "--worker-fds",
     ];
-    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains, proxyDirectory: dir + "/proxy" });
-    const launch = (script) =>
-      spawnSync(spec.cmd, spec.argv, {
+    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains, proxyDirectory: dir + "/proxy", runAs });
+    if (runAs) {
+      fs.chmodSync(dir, 0o711);
+      isolation.grantRunAsAccess(runAs, ["ws", "home", "proxy"].map((name) => path.join(dir, name)));
+    }
+    const launch = (script, { cmd, argv } = spec, stderr = "pipe") =>
+      spawnSync(cmd, argv, {
         cwd: "/",
         env: {},
         encoding: "utf8",
         timeout: 20000,
+        killSignal: "SIGKILL", // a supervisor that waits forever also outlives SIGTERM
+        stdio: ["pipe", "pipe", stderr],
         input: JSON.stringify({
           command: "/runner/node",
           argv: ["--input-type=module", "-e", script],
@@ -172,6 +194,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    if (runAs) assert.notEqual(fs.statSync(dir + "/ws/proof").uid, process.getuid(), "the worker ran as the operator");
     // A read-only helper gets its own files-only worker. The mounts hold even for a caller that skips the CLI's checks.
     const helpers = launch(`
       import { RustCoreBridge } from "/cli/dist/tools.js";
@@ -220,25 +243,115 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.match(helpers.stdout, /helpers confined/);
     assert.ok(!fs.existsSync(dir + "/proxy/helper.sock"), "helper socket outlived the run");
     // A stopped worker cannot act on a closed channel. The supervisor still ends it, and its commands, with the run.
-    const stopped = launch(`
+    const stopItsWorker = `
       import { RustCoreBridge } from "/cli/dist/tools.js";
       import fs from "node:fs";
       import { setTimeout as delay } from "node:timers/promises";
+      for (const file of ["stopping", "beat"]) fs.rmSync(file, { force: true }); // from an earlier launch
       const bridge = new RustCoreBridge("/workspace", "/bin/sh", "/core", false, false, "bwrap");
       void bridge.executeTool("run_command", { command: "(while :; do date +%s%N > beat; sleep 0.05; done) & touch stopping; kill -STOP $PPID; wait" });
       const deadline = performance.now() + 4000;
       while (!(fs.existsSync("stopping") && fs.existsSync("beat")) && performance.now() < deadline) await delay(10);
       if (!fs.existsSync("beat")) throw new Error("command never started");
-      const answer = await Promise.race([bridge.executeTool("run_command", { command: "true" }), delay(500)]);
+      let answer;
+      do answer = await Promise.race([bridge.executeTool("run_command", { command: "true" }), delay(500)]);
+      while (answer !== undefined && performance.now() < deadline); // the signal follows the file
       if (answer !== undefined) throw new Error("worker still answers");
       console.log("worker stopped");
       process.exit(0);
-    `);
+    `;
+    const stopped = launch(stopItsWorker);
+    assert.ok(!stopped.error, "a stopped worker blocked the end of the run");
     assert.equal(stopped.status, 0, stopped.stderr || String(stopped.error));
     assert.match(stopped.stdout, /worker stopped/);
     const beat = fs.readFileSync(dir + "/ws/beat", "utf8");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     assert.equal(fs.readFileSync(dir + "/ws/beat", "utf8"), beat, "a stopped worker's command outlived the run");
+    const agentBeat = JSON.stringify({ command: "/runner/node", argv: ["-e", `
+      const fs = require("node:fs");
+      setInterval(() => fs.writeFileSync("agent-beat", String(Date.now())), 50);
+    `], env: { HOME: "/home/eval", PATH: "/usr/bin:/bin" } });
+    const agentStarted = async () => {
+      const deadline = performance.now() + 8000;
+      while (!fs.existsSync(dir + "/ws/agent-beat") && performance.now() < deadline) await delay(20);
+    };
+    // The operator cannot signal the account's processes: interrupting the supervisor has to end them and say so. With a
+    // systemd user manager the same holds inside the resource contract, which delivers T4's SIGTERM to what it can signal.
+    const limits = { cpuPercent: 200, memoryBytes: 2 ** 31, tasks: 512 };
+    for (const resources of runAs ? [null, ...(process.env.XDG_RUNTIME_DIR ? [limits] : [])] : []) {
+      fs.rmSync(dir + "/ws/agent-beat", { force: true });
+      const { child: interrupted, containment } = spawnContained(spec, resources, { cwd: "/", stdio: ["pipe", "ignore", "inherit"] });
+      const ended = once(interrupted, "close");
+      interrupted.stdin.end(agentBeat);
+      await agentStarted();
+      if (containment) {
+        containment.signal("SIGTERM", 5000);
+        await ended;
+        const final = await containment.final;
+        assert.equal(containmentProblem(final), null);
+        assert.equal(final.signal, "SIGTERM");
+        assert.ok(final.signals[0].delivered > 0);
+        assert.equal(final.signals[0].forced, false, "the grace period ran out");
+      } else {
+        interrupted.kill("SIGTERM");
+        const end = await Promise.race([ended, delay(8000, undefined, { ref: false })]);
+        if (!end) interrupted.kill("SIGKILL");
+        assert.ok(end, "an interrupted run did not end");
+        assert.deepEqual(end, [null, "SIGTERM"]);
+      }
+      const last = fs.readFileSync(dir + "/ws/agent-beat", "utf8");
+      await delay(300);
+      assert.equal(fs.readFileSync(dir + "/ws/agent-beat", "utf8"), last, "the agent outlived its interrupted supervisor");
+    }
+    if (runAs) {
+      // Copies of the supervisor whose kill fails: once, and then always.
+      const { asUser } = await import("./validate.mjs");
+      const failing = (kill) => {
+        const file = path.join(dir, "supervisor.mjs");
+        let source = fs.readFileSync(supervisor, "utf8");
+        for (const [from, to] of [[`'kill -KILL "$0"'`, kill], ['"./validate.mjs"', JSON.stringify(path.join(root, "eval/validate.mjs"))]]) {
+          assert.equal(source.split(from).length, 2, from);
+          source = source.replace(from, () => to);
+        }
+        fs.writeFileSync(file, source);
+        return { ...spec, argv: spec.argv.map((arg) => (arg === supervisor ? file : arg)) };
+      };
+      const killLeft = (errors) => {
+        for (const pid of new Set(Array.from(errors.matchAll(/^left: (\d+)$/gm), (match) => match[1]))) {
+          const { cmd, argv } = asUser(runAs, "/usr/bin/bwrap", ["--ro-bind", "/", "/", "--", "/bin/sh", "-c", 'kill -KILL "$0"', pid]);
+          spawnSync(cmd, argv, { env: {} });
+        }
+      };
+      const retried = launch(stopItsWorker, failing(`attempt ? 'kill -KILL "$0"' : "exit 1"`));
+      assert.ok(retried.status === 0, "one failed kill ended the run");
+      // The worker stays, and holds this output open, until it is killed here.
+      const log = path.join(dir, "stderr");
+      const output = fs.openSync(log, "w");
+      const abandoned = launch(stopItsWorker, failing(`'echo "left: $0" >&2; exit 1'`), output);
+      fs.closeSync(output);
+      const errors = fs.readFileSync(log, "utf8");
+      killLeft(errors);
+      assert.ok(!abandoned.error, "a worker that cannot be stopped blocked the end of the run");
+      assert.equal(abandoned.status, 1);
+      assert.match(errors, /could not stop a sandbox of the evaluator account/);
+      // The same while the agent still runs: an interruption that cannot stop it has to say so.
+      const { cmd, argv } = failing(`'echo "left: $0" >&2; exit 1'`);
+      const again = fs.openSync(log, "w");
+      fs.rmSync(dir + "/ws/agent-beat");
+      const unstoppable = spawn(cmd, argv, { cwd: "/", env: {}, stdio: ["pipe", "ignore", again] });
+      fs.closeSync(again);
+      const exited = once(unstoppable, "exit");
+      unstoppable.stdin.end(agentBeat);
+      await agentStarted();
+      unstoppable.kill("SIGTERM");
+      const exit = await Promise.race([exited, delay(8000, undefined, { ref: false })]);
+      if (!exit) unstoppable.kill("SIGKILL");
+      const interruptedErrors = fs.readFileSync(log, "utf8");
+      killLeft(interruptedErrors);
+      assert.ok(exit, "an interrupted run did not report a failed stop");
+      assert.deepEqual(exit, [1, null]);
+      assert.match(interruptedErrors, /could not stop a sandbox of the evaluator account/);
+    }
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
     const unsafe = launch("console.log('unexpected launch')");
@@ -248,20 +361,28 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(unsafe.status, 1);
     assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
+    // Loaded only here: scripts/mutation/evaluator_workers.py runs this file with the transport's own modules alone.
+    if (runAs) {
+      const { normalizeRunAsPermissions } = await import("./cleanup.mjs");
+      const { asUserSpec } = await import("./validate.mjs");
+      for (const name of ["ws", "home"]) await normalizeRunAsPermissions(runAs, path.join(dir, name), asUserSpec);
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("only the installed Nexus launcher or sidecar may select sibling RPC without an account switch", () => {
+}
+
+test("only the installed Nexus launcher or sidecar may select sibling RPC", () => {
   const launcher = (config, command = "/package/bin/nexus") => isolation.siblingRuntime(config, command, ["run"], "/package");
   assert.equal(launcher({}), "/package");
   assert.equal(launcher({agent:"nexus"}), "/package");
   assert.equal(launcher({agent:"goose"}), undefined);
-  assert.equal(launcher({agent:"nexus", runAs:"fixture"}), undefined);
+  assert.equal(launcher({agent:"nexus", runAs:"fixture"}), "/package");
   assert.equal(launcher({}, "/other/bin/nexus"), undefined);
   const env = (config, ...argv) => isolation.siblingRuntime(config, "/usr/bin/env", argv, "/package");
   assert.equal(env({}, "node", "/package/lib/cli/dist/sidecar.js", "--yes"), "/package");
-  assert.equal(env({runAs:"fixture"}, "node", "/package/lib/cli/dist/sidecar.js"), undefined);
+  assert.equal(env({runAs:"fixture"}, "node", "/package/lib/cli/dist/sidecar.js"), "/package");
   assert.equal(env({}, "node", "/other/lib/cli/dist/sidecar.js"), undefined);
   assert.equal(env({}, "node", "/package/lib/cli/dist/index.js"), undefined);
   assert.equal(env({}, "NODE_OPTIONS=--import=/workspace/x.mjs", "node", "/package/lib/cli/dist/sidecar.js"), undefined);

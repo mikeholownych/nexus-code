@@ -208,7 +208,8 @@ one, before any agent runs, unless every item below holds:
   verify the account and these existing operating-system permissions through the approved local setup procedure:
   1. `sudo useradd --system --create-home nexus-eval`
   2. A narrowly constrained sudoers rule permitting only the required Bubblewrap invocation as `nexus-eval`; do not
-     grant arbitrary `env` command execution.
+     grant arbitrary `env` command execution. Nexus also needs `Defaults>nexus-eval closefrom_override`, so sudo can hand
+     Bubblewrap the open descriptors of its worker sandboxes. `eval/host/provision.sh` writes both.
   3. Keep task stores unreadable to the evaluator account; the runner does not mount them into the candidate namespace.
   4. A Nexus install, Node and the peer agents that `nexus-eval` can read and execute.
 
