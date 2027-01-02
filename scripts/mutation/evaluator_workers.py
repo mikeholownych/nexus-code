@@ -2,16 +2,18 @@
 
 With an evaluator account as the second argument it checks how sandboxes of that account are stopped instead. That needs
 the account and sudo rule of eval/host/provision.sh, so those runs are not inside the outer namespace. Nothing else may
-run as that account: each run ends by killing all of its processes."""
+run as that account: each run ends by killing all of its processes and checking that none is left."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SUPERVISOR = 'eval/agent_sandbox.mjs'
 TEST = 'eval/worker_sandbox.test.mjs'
@@ -88,6 +90,26 @@ def run_as_account(root, account):
             # A mutated supervisor leaves sandboxes behind. This also ends the shell that sends the signal.
             subprocess.run(['sudo', '-n', '-u', account, '--', '/usr/bin/bwrap', '--ro-bind', '/', '/', '--',
                             '/bin/sh', '-c', 'kill -KILL -1'], capture_output=True, timeout=30)
+            require_no_processes(account)
+
+
+def require_no_processes(account):
+    uid = str(pwd.getpwnam(account).pw_uid)
+    deadline = time.monotonic() + 10
+    while True:
+        left = []
+        for entry in Path('/proc').glob('[0-9]*/status'):
+            try:
+                status = entry.read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # it ended
+            # A zombie has ended too and only waits for its parent.
+            if re.search(rf'^Uid:\t(?:\d+\t)?{uid}\t', status, re.M) and not re.search(r'^State:\tZ', status, re.M):
+                left.append(entry.parent.name)
+        if not left:
+            return
+        require(time.monotonic() < deadline, f'processes of {account} survived cleanup: {left}')
+        time.sleep(0.1)
 
 
 def run_isolated(root):
