@@ -79,32 +79,32 @@ def exercise(root, expected=None, account=None):
 
 # Root runs this as the first process of new mount, PID, IPC and network namespaces. Only the given paths stay visible
 # under the hidden directories, and everything from the host is read-only. When this shell ends, the kernel kills what is
-# left in the PID namespace, so no sandbox of a mutated supervisor survives.
+# left in the PID namespace, so no sandbox of a mutated supervisor survives. `mount -n` leaves the host's mount table in /run alone.
 ACCOUNT_NAMESPACE = r"""
 set -eu
 user=$1 cwd=$2 node=$3 core=$4 account=$5 modules=$6
 set -- "$cwd" "$core" "$modules" "$node"
-mount --make-rprivate /
-mount -t tmpfs -o mode=700 none /mnt
+mount -n --make-rprivate /
+mount -n -t tmpfs -o mode=700 none /mnt
 i=0
 for path; do
   i=$((i + 1))
   if [ -d "$path" ]; then mkdir "/mnt/$i"; else : > "/mnt/$i"; fi
-  mount --bind "$path" "/mnt/$i"
+  mount -n --bind "$path" "/mnt/$i"
 done
 findmnt -rno TARGET | while read -r target; do
-  case $target in /proc|/proc/*|/dev|/dev/*|/mnt|/mnt/*) ;; *) mount -o remount,bind,ro "$target" ;; esac
+  case $target in /proc|/proc/*|/dev|/dev/*|/mnt|/mnt/*) ;; *) mount -n -o remount,bind,ro "$target" ;; esac
 done
-for hidden in /home /root /run; do mount -t tmpfs -o mode=755 none "$hidden"; done
-for hidden in /tmp /var/tmp /dev/shm; do mount -t tmpfs -o mode=1777 none "$hidden"; done
+for hidden in /home /root /run; do mount -n -t tmpfs -o mode=755 none "$hidden"; done
+for hidden in /tmp /var/tmp /dev/shm; do mount -n -t tmpfs -o mode=1777 none "$hidden"; done
 i=0
 for path; do
   i=$((i + 1))
   if [ -d "$path" ]; then :; elif [ -d "/mnt/$i" ]; then mkdir -p "$path"
   elif [ ! -e "$path" ]; then mkdir -p "$(dirname "$path")"; : > "$path"; fi
-  mount --bind "/mnt/$i" "$path"
-  mount -o remount,bind,ro "$path"
-  umount "/mnt/$i"
+  mount -n --bind "/mnt/$i" "$path"
+  mount -n -o remount,bind,ro "$path"
+  umount -n "/mnt/$i"
 done
 home=$(mktemp -d)
 chown "$user:" "$home"
