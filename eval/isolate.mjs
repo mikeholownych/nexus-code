@@ -1129,7 +1129,8 @@ export function runIsolatedProcess(spec, { outputLimit = 16_384, input = "", res
 export function runAsAclArgs(user, operatorUid, resolved, directory) {
   return {
     access: ["-R", "-m", `u:${user}:rwX,u:${operatorUid}:rwX`, resolved],
-    defaults: directory ? ["-m", `d:u:${user}:rwx,d:u:${operatorUid}:rwx,d:m::rwx`, resolved] : null,
+    // Existing subdirectories too: what the evaluator creates there must stay readable and removable for the operator.
+    defaults: directory ? ["-R", "-m", `d:u:${user}:rwx,d:u:${operatorUid}:rwx,d:m::rwx`, resolved] : null,
   };
 }
 

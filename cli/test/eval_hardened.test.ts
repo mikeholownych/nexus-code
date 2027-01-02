@@ -27,7 +27,7 @@ test("runAsAclArgs scopes evaluator and operator permissions with directory defa
   const { runAsAclArgs } = await import(path.join(ROOT, "eval/isolate.mjs"));
   assert.deepEqual(runAsAclArgs("nexus-eval", 1000, "/workspace", true), {
     access: ["-R", "-m", "u:nexus-eval:rwX,u:1000:rwX", "/workspace"],
-    defaults: ["-m", "d:u:nexus-eval:rwx,d:u:1000:rwx,d:m::rwx", "/workspace"],
+    defaults: ["-R", "-m", "d:u:nexus-eval:rwx,d:u:1000:rwx,d:m::rwx", "/workspace"],
   });
   assert.deepEqual(runAsAclArgs("nexus-eval", 1000, "/workspace/file", false), {
     access: ["-R", "-m", "u:nexus-eval:rwX,u:1000:rwX", "/workspace/file"],
