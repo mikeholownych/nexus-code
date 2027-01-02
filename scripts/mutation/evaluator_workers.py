@@ -43,6 +43,7 @@ ACCOUNT_ROWS = [
      'a worker that cannot be stopped blocked the end of the run'),
     ('account-interrupt', SUPERVISOR, 'for (const child of [candidate, ...children]) stopSandbox(child);', '',
      'an interrupted run did not end'),
+    ('account-interrupt-give-up', SUPERVISOR, 'candidate.stopped?.catch(reject);', '', 'an interrupted run did not report a failed stop'),
 ]
 
 

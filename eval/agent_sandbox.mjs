@@ -187,16 +187,17 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
     });
     helpers.maxConnections = 16; // the largest number of helpers one parent can be allowed
     const candidate = startSandbox(agent, ["inherit", "inherit", "inherit"]);
-    if (runAs) {
-      // A signal to this process group reaches the sandboxes of the operator's own account, but not these.
-      for (const signal of ["SIGTERM", "SIGINT"]) {
-        process.on(signal, () => {
-          interruption = signal;
-          for (const child of [candidate, ...children]) stopSandbox(child);
-        });
-      }
-    }
     process.exitCode = await new Promise((resolve, reject) => {
+      if (runAs) {
+        // A signal to this process group reaches the sandboxes of the operator's own account, but not these.
+        for (const signal of ["SIGTERM", "SIGINT"]) {
+          process.on(signal, () => {
+            interruption = signal;
+            for (const child of [candidate, ...children]) stopSandbox(child);
+            candidate.stopped?.catch(reject); // it may never exit
+          });
+        }
+      }
       candidate.once("error", reject);
       candidate.once("exit", (code) => resolve(code ?? 1));
     });
