@@ -40,9 +40,12 @@ ACCOUNT_ROWS = [
     ('account-give-up', SUPERVISOR,
      'if (child.exitCode === null && !child.signalCode) throw new Error("could not stop a sandbox of the evaluator account");', '',
      'a worker that cannot be stopped blocked the end of the run'),
-    ('account-interrupt', SUPERVISOR, 'for (const child of [candidate, ...children]) stopSandbox(child);', '',
-     'an interrupted run did not end'),
-    ('account-interrupt-give-up', SUPERVISOR, 'candidate.stopped?.catch(reject);', '', 'an interrupted run did not report a failed stop'),
+    ('account-interrupt', SUPERVISOR, 'stopSandbox(child);\n    await child.stopped;', '', 'an interrupted run did not end'),
+    ('account-interrupt-signal', SUPERVISOR, 'Date.now() + 3000', 'Date.now()', 'the agent did not get the signal and time to finish'),
+    ('account-interrupt-unreached', SUPERVISOR, '} else process.stderr', '} else interruption = signal, process.stderr',
+     'an undelivered signal was reported as delivered'),
+    ('account-interrupt-give-up', SUPERVISOR, 'candidate.interrupted.catch(reject);', 'candidate.interrupted.catch(() => {});',
+     'an interrupted run did not report a failed stop'),
 ]
 
 

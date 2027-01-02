@@ -44,6 +44,15 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
     });
     return child;
   };
+  // Runs a shell line as the evaluator account on the host, with the sandbox's process id as $0.
+  const signalSandbox = (script, pid, ...args) => {
+    const spec = asUser(runAs, "/usr/bin/bwrap", ["--ro-bind", "/", "/", "--", "/bin/sh", "-c", script, pid, ...args]);
+    const sender = spawn(spec.cmd, spec.argv, { env: {}, stdio: ["ignore", "ignore", "inherit"] });
+    return new Promise((resolve) => {
+      sender.once("close", (code) => resolve(code === 0));
+      sender.once("error", () => resolve(false));
+    });
+  };
   const killSandbox = async (child) => {
     const pid = await child.sandboxPid;
     if (!pid) return;
@@ -51,14 +60,7 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
       await new Promise((resolve) => setTimeout(resolve, attempt * 200));
       if (child.exitCode !== null || child.signalCode) return;
       // The first process in the sandbox's namespace: everything inside ends with it.
-      const kill = ["--ro-bind", "/", "/", "--", "/bin/sh", "-c", 'kill -KILL "$0"', pid];
-      const spec = asUser(runAs, "/usr/bin/bwrap", kill);
-      const killer = spawn(spec.cmd, spec.argv, { env: {}, stdio: ["ignore", "ignore", "inherit"] });
-      const sent = await new Promise((resolve) => {
-        killer.once("close", (code) => resolve(code === 0));
-        killer.once("error", () => resolve(false));
-      });
-      if (sent) return;
+      if (await signalSandbox('kill -KILL "$0"', pid)) return;
     }
     // Waiting for this sandbox could take forever. Ending with an error fails the run instead.
     if (child.exitCode === null && !child.signalCode) throw new Error("could not stop a sandbox of the evaluator account");
@@ -69,6 +71,19 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
     child.stopped ??= killSandbox(child);
     child.stopped.catch(() => {}); // reported when the supervisor waits for it below
     done.push(child.stopped); // this process must not end, or stop waiting, before the signal is sent
+  };
+  // Passes the signal on to the agent, gives it time to finish and then ends its sandbox. That sandbox's first process
+  // ignores the signal, so it goes to the processes below it: the agent's runner, which signals the agent.
+  const interruptSandbox = async (child, signal) => {
+    const pid = await child.sandboxPid;
+    const script = 'read -r pids < "/proc/$0/task/$0/children"; kill -s $1 $pids';
+    if (pid && (await signalSandbox(script, pid, signal.slice(3)))) {
+      interruption = signal;
+      const deadline = Date.now() + 3000; // the resource contract allows five seconds for all of this
+      while (child.exitCode === null && !child.signalCode && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    } else process.stderr.write(`could not pass ${signal} on to the agent\n`);
+    stopSandbox(child);
+    await child.stopped;
   };
   // The agent's sandbox mounts this directory read-only. A socket left by a killed attempt that used it is replaced.
   const listen = async (name, options, connected) => {
@@ -192,9 +207,9 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
         // A signal to this process group reaches the sandboxes of the operator's own account, but not these.
         for (const signal of ["SIGTERM", "SIGINT"]) {
           process.on(signal, () => {
-            interruption = signal;
-            for (const child of [candidate, ...children]) stopSandbox(child);
-            candidate.stopped?.catch(reject); // it may never exit
+            candidate.interrupted ??= interruptSandbox(candidate, signal);
+            candidate.interrupted.catch(reject); // it may never exit
+            done.push(candidate.interrupted);
           });
         }
       }
@@ -209,7 +224,7 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory, runAs
   }
   if (interruption) {
     process.removeAllListeners(interruption);
-    process.kill(process.pid, interruption); // the resource contract records how this process ended
+    process.kill(process.pid, interruption); // the resource contract records how this process ended, and T4 scores it
   }
 }
 

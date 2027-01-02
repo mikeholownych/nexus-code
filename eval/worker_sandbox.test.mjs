@@ -267,22 +267,27 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
     const beat = fs.readFileSync(dir + "/ws/beat", "utf8");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     assert.equal(fs.readFileSync(dir + "/ws/beat", "utf8"), beat, "a stopped worker's command outlived the run");
-    const agentBeat = JSON.stringify({ command: "/runner/node", argv: ["-e", `
+    // On SIGTERM this agent needs a moment to finish. The stubborn one then stays.
+    const agentBeat = (stubborn) => JSON.stringify({ command: "/runner/node", argv: ["-e", `
       const fs = require("node:fs");
+      process.on("SIGTERM", () => setTimeout(() => {
+        fs.writeFileSync("agent-finished", "");
+        if (!${stubborn}) process.exit();
+      }, 300));
       setInterval(() => fs.writeFileSync("agent-beat", String(Date.now())), 50);
     `], env: { HOME: "/home/eval", PATH: "/usr/bin:/bin" } });
     const agentStarted = async () => {
       const deadline = performance.now() + 8000;
       while (!fs.existsSync(dir + "/ws/agent-beat") && performance.now() < deadline) await delay(20);
     };
-    // The operator cannot signal the account's processes: interrupting the supervisor has to end them and say so. With a
-    // systemd user manager the same holds inside the resource contract, which delivers T4's SIGTERM to what it can signal.
+    // The operator cannot signal the account's processes: interrupting the supervisor has to pass the signal on, end them
+    // and say so. With a systemd user manager the same holds inside the resource contract, which T4's SIGTERM comes from.
     const limits = { cpuPercent: 200, memoryBytes: 2 ** 31, tasks: 512 };
-    for (const resources of runAs ? [null, ...(process.env.XDG_RUNTIME_DIR ? [limits] : [])] : []) {
-      fs.rmSync(dir + "/ws/agent-beat", { force: true });
+    for (const [resources, stubborn] of runAs ? [[null, false], [null, true], ...(process.env.XDG_RUNTIME_DIR ? [[limits, false]] : [])] : []) {
+      for (const file of ["agent-beat", "agent-finished"]) fs.rmSync(path.join(dir, "ws", file), { force: true });
       const { child: interrupted, containment } = spawnContained(spec, resources, { cwd: "/", stdio: ["pipe", "ignore", "inherit"] });
       const ended = once(interrupted, "close");
-      interrupted.stdin.end(agentBeat);
+      interrupted.stdin.end(agentBeat(stubborn));
       await agentStarted();
       if (containment) {
         containment.signal("SIGTERM", 5000);
@@ -299,6 +304,7 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
         assert.ok(end, "an interrupted run did not end");
         assert.deepEqual(end, [null, "SIGTERM"]);
       }
+      assert.ok(fs.existsSync(dir + "/ws/agent-finished"), "the agent did not get the signal and time to finish");
       const last = fs.readFileSync(dir + "/ws/agent-beat", "utf8");
       await delay(300);
       assert.equal(fs.readFileSync(dir + "/ws/agent-beat", "utf8"), last, "the agent outlived its interrupted supervisor");
@@ -306,10 +312,10 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
     if (runAs) {
       // Copies of the supervisor whose kill fails: once, and then always.
       const { asUser } = await import("./validate.mjs");
-      const failing = (kill) => {
+      const failing = (kill, signal = "kill -s $1 $pids") => {
         const file = path.join(dir, "supervisor.mjs");
         let source = fs.readFileSync(supervisor, "utf8");
-        for (const [from, to] of [[`'kill -KILL "$0"'`, kill], ['"./validate.mjs"', JSON.stringify(path.join(root, "eval/validate.mjs"))]]) {
+        for (const [from, to] of [[`'kill -KILL "$0"'`, kill], ["kill -s $1 $pids", signal], ['"./validate.mjs"', JSON.stringify(path.join(root, "eval/validate.mjs"))]]) {
           assert.equal(source.split(from).length, 2, from);
           source = source.replace(from, () => to);
         }
@@ -334,23 +340,31 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
       assert.ok(!abandoned.error, "a worker that cannot be stopped blocked the end of the run");
       assert.equal(abandoned.status, 1);
       assert.match(errors, /could not stop a sandbox of the evaluator account/);
-      // The same while the agent still runs: an interruption that cannot stop it has to say so.
-      const { cmd, argv } = failing(`'echo "left: $0" >&2; exit 1'`);
-      const again = fs.openSync(log, "w");
-      fs.rmSync(dir + "/ws/agent-beat");
-      const unstoppable = spawn(cmd, argv, { cwd: "/", env: {}, stdio: ["pipe", "ignore", again] });
-      fs.closeSync(again);
-      const exited = once(unstoppable, "exit");
-      unstoppable.stdin.end(agentBeat);
-      await agentStarted();
-      unstoppable.kill("SIGTERM");
-      const exit = await Promise.race([exited, delay(8000, undefined, { ref: false })]);
-      if (!exit) unstoppable.kill("SIGKILL");
-      const interruptedErrors = fs.readFileSync(log, "utf8");
-      killLeft(interruptedErrors);
-      assert.ok(exit, "an interrupted run did not report a failed stop");
-      assert.deepEqual(exit, [1, null]);
-      assert.match(interruptedErrors, /could not stop a sandbox of the evaluator account/);
+      // The same while the agent still runs: an interruption that cannot stop it, or reach it, has to say so.
+      const interrupt = async ({ cmd, argv }) => {
+        const again = fs.openSync(log, "w");
+        fs.rmSync(dir + "/ws/agent-beat");
+        const run = spawn(cmd, argv, { cwd: "/", env: {}, stdio: ["pipe", "ignore", again] });
+        fs.closeSync(again);
+        const exited = once(run, "exit");
+        run.stdin.end(agentBeat(true));
+        await agentStarted();
+        run.kill("SIGTERM");
+        const exit = await Promise.race([exited, delay(8000, undefined, { ref: false })]);
+        if (!exit) run.kill("SIGKILL");
+        const errors = fs.readFileSync(log, "utf8");
+        killLeft(errors);
+        return { exit, errors };
+      };
+      const unstoppable = await interrupt(failing(`'echo "left: $0" >&2; exit 1'`));
+      assert.ok(unstoppable.exit, "an interrupted run did not report a failed stop");
+      assert.deepEqual(unstoppable.exit, [1, null]);
+      assert.match(unstoppable.errors, /could not stop a sandbox of the evaluator account/);
+      // The score of an interrupted run counts on this: only an agent that got the signal makes it end with the signal.
+      const unreached = await interrupt(failing(`'kill -KILL "$0"'`, "exit 1"));
+      assert.ok(unreached.exit, "an undelivered signal blocked the end of the run");
+      assert.ok(unreached.exit[1] === null, "an undelivered signal was reported as delivered");
+      assert.match(unreached.errors, /could not pass SIGTERM on to the agent/);
     }
     fs.writeFileSync(dir + "/ws/.git/config", "[include]\n path = ../included.cfg\n");
     fs.writeFileSync(dir + "/ws/included.cfg", "");
