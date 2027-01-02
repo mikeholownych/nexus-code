@@ -1,4 +1,8 @@
-"""Linux evaluator transport controls. Run with a clean full HEAD and matching NEXUS_CORE_BIN."""
+"""Linux evaluator transport controls. Run with a clean full HEAD and matching NEXUS_CORE_BIN.
+
+With an evaluator account as the second argument it checks how sandboxes of that account are stopped instead. That needs
+the account and sudo rule of eval/host/provision.sh, so those runs are not inside the outer namespace. Nothing else may
+run as that account: each run ends by killing all of its processes."""
 import hashlib
 import json
 import os
@@ -29,6 +33,15 @@ ROWS = [
     ('helper-channel', 'cli/src/tools.ts', 'evaluatorFds && !hasChildMemoryContext()', 'evaluatorFds', "child uses its parent's workers"),
     ('helper-role', 'cli/src/tools.ts', 'this.readOnly ? role === "files" :', 'this.readOnly ? true :', 'helper command worker allowed'),
 ]
+ACCOUNT_ROWS = [
+    ('account-stop', SUPERVISOR, """'kill -KILL "$0"'""", """'kill -0 "$0"'""", 'a stopped worker blocked the end of the run'),
+    ('account-retry', SUPERVISOR, 'attempt < 5', 'attempt < 1', 'one failed kill ended the run'),
+    ('account-give-up', SUPERVISOR,
+     'if (child.exitCode === null && !child.signalCode) throw new Error("could not stop a sandbox of the evaluator account");', '',
+     'a worker that cannot be stopped blocked the end of the run'),
+    ('account-interrupt', SUPERVISOR, 'for (const child of [candidate, ...children]) stopSandbox(child);', '',
+     'an interrupted run did not end'),
+]
 
 
 def require(ok, message):
@@ -44,7 +57,40 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def exercise(root, expected=None):
+def exercise(root, expected=None, account=None):
+    name = NAME + (' as the evaluator account' if account else '')
+    result = run_as_account(root, account) if account else run_isolated(root)
+    log = result.stdout
+    # The isolated run always skips the test that needs the evaluator account.
+    require(not result.stderr and '# tests 4\n' in log and f'# skipped {0 if account else 1}\n' in log
+            and '# cancelled 0\n' in log, result.stderr + log)
+    if not expected:
+        require(result.returncode == 0 and re.search(rf'^ok \d - {name}$', log, re.M)
+                and f'# pass {4 if account else 3}\n' in log, log)
+    else:
+        require(result.returncode == 1 and re.search(rf'^not ok \d - {name}$', log, re.M) and '# fail 1\n' in log
+                and 'code: \'ERR_ASSERTION\'' in log and re.search(
+                    r"^\s*(?:error: ['\"]?|AssertionError \[ERR_ASSERTION\]: )" + re.escape(expected) + r"['\"]?\s*$", log, re.M)
+                and not re.search('SyntaxError|TypeError|ERR_MODULE|ERR_TEST_FAILURE|timed out|timeout exceeded', log), log)
+    return sha(log.encode())
+
+
+def run_as_account(root, account):
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(PATH='/usr/bin:/bin', HOME=home, NEXUS_CORE_BIN=str(Path(os.environ['NEXUS_CORE_BIN']).resolve()),
+                   NEXUS_EVAL_TEST_ACCOUNT=account)
+        for key in ('CONFIG', 'STATE', 'DATA', 'CACHE'):
+            env['XDG_' + key + '_HOME'] = home + '/' + key.lower()
+        try:
+            return subprocess.run([shutil.which('node'), '--test', '--test-reporter=tap', TEST], env=env, cwd=root,
+                                  capture_output=True, timeout=150, text=True)
+        finally:
+            # A mutated supervisor leaves sandboxes behind. This also ends the shell that sends the signal.
+            subprocess.run(['sudo', '-n', '-u', account, '--', '/usr/bin/bwrap', '--ro-bind', '/', '/', '--',
+                            '/bin/sh', '-c', 'kill -KILL -1'], capture_output=True, timeout=30)
+
+
+def run_isolated(root):
     # No host home, network, socket directories, environment or writable code.
     # This outer namespace must allow the two real nested Bubblewrap launches.
     args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
@@ -64,54 +110,44 @@ def exercise(root, expected=None):
                  'eval/isolate.mjs', 'eval/resources.mjs', 'eval/toolchain-versions.json'):
         args.extend(['--ro-bind', str((root/item).resolve()), '/src/' + item])
     args.extend(['--remount-ro', '/', '--chdir', '/src', '--', '/node', '--test', '--test-reporter=tap', TEST])
-    result = subprocess.run(args, env={'MUTATION_PARENT_SENTINEL': 'test'}, cwd='/',
-                            capture_output=True, timeout=45, text=True)
-    log = result.stdout
-    # The run under a separate evaluator account needs that account and is always skipped here.
-    require(not result.stderr and '# tests 4\n' in log and '# skipped 1\n' in log and '# cancelled 0\n' in log,
-            result.stderr + log)
-    if not expected:
-        require(result.returncode == 0 and f'ok 1 - {NAME}\n' in log and '# pass 3\n' in log, log)
-    else:
-        require(result.returncode == 1 and f'not ok 1 - {NAME}\n' in log and '# fail 1\n' in log
-                and 'code: \'ERR_ASSERTION\'' in log and re.search(
-                    r"^\s*(?:error: ['\"]?|AssertionError \[ERR_ASSERTION\]: )" + re.escape(expected) + r"['\"]?\s*$", log, re.M)
-                and not re.search('SyntaxError|TypeError|ERR_MODULE|ERR_TEST_FAILURE|timed out|timeout exceeded', log), log)
-    return sha(log.encode())
+    return subprocess.run(args, env={'MUTATION_PARENT_SENTINEL': 'test'}, cwd='/',
+                          capture_output=True, timeout=45, text=True)
 
 
-def main(commit):
+def main(commit, account=None):
+    rows = ACCOUNT_ROWS if account else ROWS
     require(git('rev-parse', 'HEAD').decode().strip() == commit, 'expected exact HEAD')
     require(git('show', commit + ':scripts/mutation/evaluator_workers.py') == Path(__file__).read_bytes(), 'driver mismatch')
     core = Path(os.environ['NEXUS_CORE_BIN']).resolve(strict=True)
-    print(json.dumps(dict(commit=commit, worker=sha(core.read_bytes()), registry=sha(json.dumps(ROWS).encode()))), flush=True)
+    print(json.dumps(dict(commit=commit, worker=sha(core.read_bytes()), registry=sha(json.dumps(rows).encode()))), flush=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        root.chmod(0o711)  # the evaluator account reads the sources
         subprocess.run(['tar', 'xf', '-'], input=git('archive', commit, 'cli', 'eval'), cwd=root, check=True)
         (root/'cli/node_modules').symlink_to(Path('cli/node_modules').resolve(strict=True))
         def compile_cli():
             subprocess.run(['node_modules/.bin/tsc'], cwd=root/'cli', check=True, timeout=240)
         compile_cli()
-        for name, file, before, after, expected in ROWS:
+        for name, file, before, after, expected in rows:
             source = root/file
             original = source.read_bytes()
             require(original.count(before.encode()) == 1, 'ambiguous anchor ' + name)
-            baseline = exercise(root)
+            baseline = exercise(root, account=account)
             mutated = original.replace(before.encode(), after.encode())
             try:
                 source.write_bytes(mutated)
                 if file.endswith('.ts'):
                     compile_cli()
-                failure = exercise(root, expected)
+                failure = exercise(root, expected, account)
             finally:
                 source.write_bytes(original)
                 require(source.read_bytes() == original, 'restoration failed')
                 if file.endswith('.ts'):
                     compile_cli()
-            restored = exercise(root)
+            restored = exercise(root, account=account)
             print(json.dumps(dict(id=name, result='KILLED', source=sha(original), mutant=sha(mutated),
                                   baseline=baseline, failure=failure, restored=restored)), flush=True)
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(*sys.argv[1:])

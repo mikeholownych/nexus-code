@@ -269,6 +269,12 @@ jobs:
             core/target
           key: core-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('core/Cargo.lock') }}
       - run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core --bin nexus-tui
+      - name: Require the controls that stop sandboxes of the evaluator account
+        # One shard does it, here and not in test-gates, because only these runners have the account.
+        if: matrix.shard == 1
+        run: |
+          export NEXUS_CORE_BIN="$GITHUB_WORKSPACE/core/target/release/harness-core"
+          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA" nexus-eval
       - name: Save the release core build
         if: ${{ github.event_name == 'push' && matrix.node == 22 && matrix.shard == 1 && steps.core-build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
