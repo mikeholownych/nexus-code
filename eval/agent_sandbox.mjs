@@ -100,10 +100,12 @@ async function supervise({ agent, worker, workspace, dist, proxyDirectory }) {
     helpers = net.createServer((socket) => {
       socket.on("error", () => {}); // "close" follows and ends the worker
       try {
-        const state = fs.lstatSync(workspace + "/.nexus", { throwIfNoEntry: false });
-        if (state && !state.isDirectory()) throw new Error(".nexus is not a directory");
+        // The mask needs a mount point, or a directory the agent creates later would show through it.
+        const state = workspace + "/.nexus";
+        if (!fs.lstatSync(state, { throwIfNoEntry: false })) fs.mkdirSync(state, { mode: 0o700 });
+        if (!fs.lstatSync(state).isDirectory()) throw new Error(".nexus is not a directory");
         const child = startWorker(
-          ["--remount-ro", "/workspace", ...gitMount, ...(state ? ["--tmpfs", "/workspace/.nexus"] : [])],
+          ["--remount-ro", "/workspace", ...gitMount, "--tmpfs", "/workspace/.nexus"],
           true,
         );
         child.once("error", () => socket.destroy());

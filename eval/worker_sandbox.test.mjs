@@ -180,8 +180,6 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       import fs from "node:fs";
       import net from "node:net";
       import { createInterface } from "node:readline";
-      fs.mkdirSync(".nexus");
-      fs.writeFileSync(".nexus/state", "parent-state");
       const socket = net.connect("/run/eval-proxy/helper.sock");
       const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
       let id = 0;
@@ -190,11 +188,16 @@ test("installed evaluator uses networkless sibling RPC without nested user names
         return JSON.stringify(JSON.parse((await lines.next()).value));
       };
       assert.ok((await call("read_file", { path: "proof" })).includes("isolated"), "helper worker cannot read");
+      fs.mkdirSync(".nexus", { recursive: true }); // the agent's state can appear after its helper starts
+      fs.writeFileSync(".nexus/state.json", "parent-state");
       await call("run_command", { command: "touch /tmp/ran && echo helper-''ran", shell: "/bin/sh" }).then((reply) =>
         assert.ok(!reply.includes("helper-ran"), "helper worker runs commands"));
       await call("write_file", { path: "helper-wrote", content: "x" });
       assert.ok(!fs.existsSync("helper-wrote"), "helper worker can write");
-      assert.ok(!(await call("read_file", { path: ".nexus/state" })).includes("parent-state"), "helper worker sees .nexus");
+      const search = await call("trigram_search", { query: "parent-sta" });
+      assert.ok(search.includes("result"), search);
+      const state = await call("read_file", { path: ".nexus/state.json" });
+      assert.ok(![search, state].some((reply) => reply.includes("parent-state")), "helper worker sees .nexus");
       socket.destroy();
 
       const open = (readOnly) => new RustCoreBridge("/workspace", "/bin/sh", "/core", false, readOnly, "bwrap");
