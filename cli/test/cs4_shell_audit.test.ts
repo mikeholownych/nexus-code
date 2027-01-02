@@ -206,14 +206,17 @@ test("a completed verifier cleans up its process group before a retry", { skip: 
   const root = tmp();
   try {
     for (const code of [0, 1, 137]) {
-      const run = runVerifierShell(`(sleep 0.25; touch late-${code}) & echo complete; exit ${code}`, root, 3000);
+      // The background child is running when the verifier exits. It may write until the call returns, never after it.
+      const beat = path.join(root, `beat-${code}`);
+      const run = runVerifierShell(`(for i in {1..100}; do echo >> beat-${code}; sleep 0.02; done) & until test -s beat-${code}; do sleep 0.01; done; echo complete; exit ${code}`, root, 3000);
+      const size = fs.statSync(beat).size;
       assert.equal(run.exitCode, code);
       assert.equal(run.success, code === 0);
       assert.equal(run.timedOut, false);
       assert.equal(run.output.trim(), "complete");
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(fs.statSync(beat).size, size, "a background child outlived the verifier");
     }
-    await new Promise(resolve => setTimeout(resolve, 500));
-    assert.deepEqual(fs.readdirSync(root), []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
