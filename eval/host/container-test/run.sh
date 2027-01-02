@@ -34,6 +34,10 @@ echo "mike ALL=(ALL) ALL" > /etc/sudoers.d/99-nexus-eval; chmod 440 /etc/sudoers
 $P >/tmp/o 2>&1 && bad "4a accepted foreign sudoers" || ok "4a refused foreign sudoers"
 ! id nexus-eval >/dev/null 2>&1 && ok "4b no account created on refusal" || bad "4b"
 rm /etc/sudoers.d/99-nexus-eval; rm -rf /var/lib/nexus-qual-host
+echo "mike ALL=(ALL) ALL" > /etc/sudoers.d/other; chmod 644 /etc/sudoers.d/other
+$P >/tmp/o 2>&1 && bad "4c accepted a broken sudo configuration" || { grep -q "/etc/sudoers.d/other: bad permissions" /tmp/o && ok "4c refused and named an existing sudo fault" || { bad "4c"; cat /tmp/o; }; }
+! id nexus-eval >/dev/null 2>&1 && ok "4d no account created on refusal" || bad "4d"
+rm -f /etc/sudoers.d/other; rm -rf /var/lib/nexus-qual-host
 # 5 symlinked root
 mkdir -p /srv /elsewhere/ws; ln -s /elsewhere /srv/nexus-qual
 $P >/tmp/o 2>&1 && bad "5 accepted symlinked root" || ok "5 refused symlinked workspace root"
