@@ -6,10 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { normalizeRunAsPermissions } from "./cleanup.mjs";
 import * as isolation from "./isolate.mjs";
 import { containmentProblem, spawnContained } from "./resources.mjs";
-import { asUserSpec } from "./validate.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const core = process.env.NEXUS_CORE_BIN ?? path.join(root, "core/target/release/harness-core");
@@ -292,7 +290,12 @@ test(`installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(unsafe.status, 1);
     assert.match(unsafe.stderr, /cannot pin evaluator Git settings/);
   } finally {
-    if (runAs) for (const name of ["ws", "home"]) await normalizeRunAsPermissions(runAs, path.join(dir, name), asUserSpec);
+    // Loaded only here: scripts/mutation/evaluator_workers.py runs this file with the transport's own modules alone.
+    if (runAs) {
+      const { normalizeRunAsPermissions } = await import("./cleanup.mjs");
+      const { asUserSpec } = await import("./validate.mjs");
+      for (const name of ["ws", "home"]) await normalizeRunAsPermissions(runAs, path.join(dir, name), asUserSpec);
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
