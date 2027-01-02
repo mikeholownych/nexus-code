@@ -226,6 +226,8 @@ jobs:
           # The runner image can ship a sudo rule file with a mode that visudo rejects; provision.sh refuses such a host.
           sudo find /etc/sudoers.d -type f -exec chmod 0440 {} +
           sudo OPERATOR="$USER" bash eval/host/provision.sh
+          # The test mounts this checkout, and the runner's home directory is closed to other accounts.
+          sudo setfacl -m u:nexus-eval:--x "$HOME"
           echo "NEXUS_EVAL_TEST_ACCOUNT=nexus-eval" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
