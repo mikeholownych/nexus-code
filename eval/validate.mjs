@@ -248,8 +248,16 @@ export async function fetchModelEntry(baseUrl, model, apiKey) {
   }
 }
 
+/** What hiddenTestIsolationProblem asks this host. A test replaces the answers, so that it holds on every host. */
+const evaluatorHost = {
+  sandboxAvailable,
+  passwd: () => fs.readFileSync("/etc/passwd", "utf8"),
+  hasSetfacl: () => fs.existsSync("/usr/bin/setfacl"),
+  accountSwitchProblem,
+};
+
 /** Qualification requires an evaluator UID, working Bubblewrap namespaces, and explicit safe runtime mount roots. */
-export function hiddenTestIsolationProblem(config, tasksDir) {
+export function hiddenTestIsolationProblem(config, tasksDir, host = evaluatorHost) {
   if (config.qualification && Array.isArray(config.sandboxRuntimePaths) && Array.isArray(config.sandboxRuntimeRoots)) {
     const corpusPaths = [
       config.corpusCustody?.reportPath,
@@ -263,12 +271,12 @@ export function hiddenTestIsolationProblem(config, tasksDir) {
   }
   if (!config.runAs) return config.qualification ? "qualification runs need runAs (the agent's own user) so hidden tests are unreadable to it" : null;
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(config.runAs)) return `runAs '${config.runAs}' is not a valid user name`;
-  if (!sandboxAvailable()) return "Bubblewrap is unavailable; qualification commands must fail closed";
-  const account = fs.readFileSync("/etc/passwd", "utf8").split(/\r?\n/).map((line) => line.split(":" )).find((parts) => parts[0] === config.runAs);
+  if (!host.sandboxAvailable()) return "Bubblewrap is unavailable; qualification commands must fail closed";
+  const account = host.passwd().split(/\r?\n/).map((line) => line.split(":" )).find((parts) => parts[0] === config.runAs);
   if (!account) return `qualification evaluator account '${config.runAs}' is unavailable`;
   if (Number(account[2]) === process.getuid()) return "qualification evaluator account must differ from the harness uid";
-  if (!fs.existsSync("/usr/bin/setfacl")) return "setfacl is unavailable; refusing unsafe workspace permission changes";
-  const switchProblem = (config.agent ?? "nexus") === "nexus" ? accountSwitchProblem(config.runAs) : null;
+  if (!host.hasSetfacl()) return "setfacl is unavailable; refusing unsafe workspace permission changes";
+  const switchProblem = (config.agent ?? "nexus") === "nexus" ? host.accountSwitchProblem(config.runAs) : null;
   if (switchProblem) return switchProblem;
   if (!Array.isArray(config.sandboxRuntimePaths) || config.sandboxRuntimePaths.some((item) => typeof item !== "string" || !path.isAbsolute(item))) {
     return "qualification requires explicit absolute sandboxRuntimePaths for the agent runtime";
