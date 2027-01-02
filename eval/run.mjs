@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { startModelProxy } from "./model_proxy.mjs";
 import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
-import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { agentIdentityRuntimePaths, agentSandboxArgv, siblingRuntime, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
 import { cleanupRunDirectory, normalizeRunAsPermissions } from "./cleanup.mjs";
 import { executeTaskMatrix } from "./run_matrix.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
@@ -623,7 +623,9 @@ function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, 
     qualification: config.qualification === true,
   });
   if (corpusOverlap) throw new Error(corpusOverlap);
-  const sandbox = agentSandboxArgv({ cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
+  // Only the installed evaluator's own launcher or sidecar, with its worker, can use sibling transport.
+  const siblingRoot = siblingRuntime(config, cmd, argv, ROOT);
+  const sandbox = agentSandboxArgv({ siblingRoot, cwd: ws, home, proxyDirectory, readOnlyPaths: sandboxRuntimePaths, allowedRuntimeRoots, runtimeExecutablePaths: [cmd, ...agentIdentity.argsPrefix], supervisorPath, protectedCorpusPaths });
   const wrapped = config.runAs ? asUserSpec(config.runAs, sandbox) : sandbox;
   return new Promise((resolve) => {
     const { child, containment } = spawnContained(wrapped, config.resources ?? null, { cwd: "/", env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });

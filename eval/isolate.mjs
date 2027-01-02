@@ -896,7 +896,38 @@ function protectedRuntimeRootProblem(root) {
   return null;
 }
 
-export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
+// The provisioned account permits sudo for Bubblewrap alone. Never put a
+// Node supervisor behind that account switch or expand the sudo allowlist.
+// T3 tasks start the installed sidecar through env instead of the launcher (createAgentLaunchPayload).
+export function siblingRuntime(config, command, argv, root) {
+  if (config.runAs || (config.agent ?? "nexus") !== "nexus") return undefined;
+  const launcher = command === path.join(root, "bin/nexus");
+  const sidecar = command === "/usr/bin/env" && argv[0] === "node" && argv[1] === path.join(root, "lib/cli/dist/sidecar.js");
+  return launcher || sidecar ? root : undefined;
+}
+
+// All worker arguments come from the evaluator before starting candidate code. Only
+// the reviewed system mounts and compiler masks are shared with the agent. Commands run in
+// the worker, so its PATH names the pinned compilers that those mounts contain.
+export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains, proxyDirectory}) {
+  const worker = [...common, "--unshare-ipc", "--unshare-uts", "--new-session",
+    "--ro-bind", core, "/worker", "--chdir", "/workspace", "--clearenv",
+    "--setenv", "PATH", candidateAgentPath(undefined, toolchains), "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
+  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist, proxyDirectory})]};
+}
+
+/** The installed worker binary, when a validated runtime mount holds its directory or a directory above it. */
+export function installedWorkerCore(siblingRoot, readOnlyPaths) {
+  const coreDir = path.join(siblingRoot, "lib/core");
+  const core = path.join(coreDir, "harness-core");
+  const mounted = readOnlyPaths.some((root) => coreDir === root || coreDir.startsWith(`${root}${path.sep}`));
+  if (!mounted || fs.realpathSync(core) !== core || !fs.statSync(core).isFile()) {
+    throw new Error("installed evaluator worker is outside the validated runtime");
+  }
+  return core;
+}
+
+export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readOnlyPaths = [], allowedRuntimeRoots = [], runtimeExecutablePaths = [], supervisorPath, protectedCorpusPaths = [] }) {
   const mountSources = candidateSandboxHostMountSources({ cwd, home, proxyDirectory, readOnlyPaths, nodeRuntime: process.execPath, supervisorPath });
   const protectedOverlap = candidateMountOverlapProblem(mountSources, protectedCorpusPaths);
   if (protectedOverlap) throw new Error(protectedOverlap);
@@ -930,6 +961,8 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   for (const source of mountSources.systemFiles) args.push("--ro-bind", source, source);
   for (const source of mountSources.nodeBuiltinFiles) args.push("--ro-bind", source, source);
   for (const source of mountSources.systemEtcDirectories) args.push("--ro-bind", source, source);
+  const common = [...args, "--symlink", "usr/bin", "/bin", "--bind", workspace, "/workspace",
+    "--tmpfs", "/home", "--dir", "/home/eval", "--tmpfs", "/run", ...compilerExposureMaskArgs(compilerExposure)];
   const isolatedHome = mountSources.runtimeSources.home;
   args.push("--symlink", "usr/bin", "/bin", "--bind", workspace, "/workspace", "--tmpfs", "/home", "--dir", "/home/eval", "--bind", isolatedHome, "/home/eval", "--tmpfs", "/run");
   args.push("--dir", "/run/eval-proxy", "--ro-bind", mountSources.runtimeSources.proxyDirectory, "/run/eval-proxy");
@@ -953,6 +986,12 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   args.push("--ro-bind", mountSources.runtimeSources.supervisorPath, "/runner/agent_sandbox.mjs");
   args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--setenv", "CI", "1", "--");
   args.push("/runner/node", "/runner/agent_sandbox.mjs");
+  if (siblingRoot) {
+    const core = installedWorkerCore(siblingRoot, mountSources.runtimeSources.readOnlyPaths);
+    return evaluatorWorkerSpec({agent:[...args,"--worker-fds"], common, core, workspace,
+      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist"), toolchains:mountSources.toolchainRoots,
+      proxyDirectory:mountSources.runtimeSources.proxyDirectory});
+  }
   return { cmd: BWRAP, argv: args };
 }
 
