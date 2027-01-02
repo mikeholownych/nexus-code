@@ -90,10 +90,10 @@ Every file below ran against the published code above and passed, apart from the
 | G08 | `goal_verification`, `worktree_gate_status`, `completion_receipt_binding` | A signed check in a linked worktree with the installed command |
 | G09 | `goal_tui_pty`, Rust tests, installed goal inspector at four widths | An older peer with the installed terminal app |
 | G10 | The install, rollback and evaluation checks above | One installed journey through crash, restore, denial, successful seal and later drift |
-| R01–R03 | `rules_discovery`, `rules_config`, `rules_imports`, `rules_resolution`, `project_rules_imports` | None found |
-| R04–R06 | `rules_scope`, `rules_scoped_activation`, `rules_resolution` | None found |
-| R07, R08 | `rules_required_checks`, `worktree_gate_status` | A linked checkout with the installed command |
-| R09 | `rules_init`, `rules_resolution` | None found |
+| R01–R03 | `rules_discovery`, `rules_config`, `rules_imports`, `rules_resolution`, `project_rules_imports` | The same cases with the installed command |
+| R04–R06 | `rules_scope`, `rules_scoped_activation`, `rules_resolution` | The same cases with the installed command |
+| R07, R08 | `rules_required_checks`, `worktree_gate_status` | The same cases, with a linked checkout, with the installed command |
+| R09 | `rules_init`, `rules_resolution` | The same cases with the installed command |
 | R10 | `tui_inspector`, Rust tests | The rules view of the installed terminal app at four widths |
 | C1, M1 | `tool_output_mask`, `task_state_v2`, `session_durable_fields`, `session_archive_bounds` | Counts recorded before and after a forced restart |
 | M2, M3, DX1 | `knowledge_memory_controls`, `knowledge_suggestions`, `knowledge_operation_evidence`, `knowledge_command` | DX1 in the installed terminal app at four widths |
