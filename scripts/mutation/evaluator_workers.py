@@ -23,6 +23,8 @@ ROWS = [
     ('proxy', 'eval/isolate.mjs', '"--ro-bind", core, "/worker"', '"--ro-bind", agent[agent.indexOf("/run/eval-proxy") - 1], "/run/eval-proxy", "--ro-bind", core, "/worker"', 'worker can see evaluator proxy'),
     ('compilers', 'eval/isolate.mjs', 'candidateAgentPath(undefined, toolchains)', '"/usr/bin:/bin"', 'pinned compilers not found'),
     ('one-shot', 'cli/src/tools.ts', 'workerArgs.length !== 1 || workerArgs[0] !== "rpc"', 'false', 'one-shot fallback allowed'),
+    ('helper-offer', 'cli/src/agent.ts', 'name === "spawn_subagent" && evaluatorPipes()', 'false', 'helpers offered without workers'),
+    ('helper-start', 'cli/src/core/spine_handlers.ts', 'if (evaluatorPipes()) return {', 'if (false) return {', 'helper allowed without workers'),
 ]
 
 

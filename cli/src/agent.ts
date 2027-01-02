@@ -56,7 +56,7 @@ import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { readWorktreeDestination, readWorktreeMergedTip, type WorktreeDestination } from "./core/state_schema.js";
 import { argsFingerprint } from "./core/operation_identity.js";
-import { isSandboxAvailable } from "./sandbox.js";
+import { evaluatorPipes, isSandboxAvailable } from "./sandbox.js";
 import { diagnosticLogEnabled } from "./diagnostic_log.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
@@ -2242,6 +2242,8 @@ export class AutonomousAgent {
     const posture = this.getCapabilityPosture();
     const admits = (name: string): boolean => {
       if (posture.roleAllows && !posture.roleAllows(name)) return false;
+      // A helper cannot use the evaluator's workers (prepareTransient refuses it too).
+      if (name === "spawn_subagent" && evaluatorPipes()) return false;
       const cap = this.capabilityRegistry.getByToolName(name);
       if (!cap) return !posture.readOnly;
       return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;

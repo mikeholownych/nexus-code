@@ -37,6 +37,7 @@ import type { QualityReviewerRole } from "./operation.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
 import { prepareInputs, activeDelegate } from "./delegation_preflight.js";
 import { evaluateCapabilityAvailability } from "./capability_availability.js";
+import { evaluatorPipes } from "../sandbox.js";
 import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST, type AuthorityGrant } from "./authority.js";
 import {
   buildEnvironmentProfile,
@@ -1383,6 +1384,8 @@ interface TransientHost {
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export function prepareTransient(this: TransientHost, args: unknown, context: { metadata?: { actor?: unknown } }, count = 1, cache?: Parameters<typeof prepareInputs>[4]) {
+  // The inherited workers serve one bridge and cannot apply a helper's read-only and .nexus limits.
+  if (evaluatorPipes()) return { success: false, output: "", error: "Subagent not started: helpers are not available in an installed evaluation. Solve the task directly." };
   let limits;
   try { limits = delegationRuntimeLimits(this.config.continuation); }
   catch (error) { return { success: false, output: "", error: `Delegation configuration is invalid: ${reason(error)}` }; }

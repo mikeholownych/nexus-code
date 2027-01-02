@@ -172,6 +172,21 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    // Helpers cannot use these workers: the model is not offered them, and a call is refused before one starts.
+    const helpers = launch(`
+      import { AutonomousAgent } from "/cli/dist/agent.js";
+      import { prepareTransient } from "/cli/dist/core/spine_handlers.js";
+      const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:9", model: "m", workspace: "/workspace", shell: "/bin/sh", sandbox: "bwrap", fullAccess: true, temperature: 0 });
+      const tools = agent.getEffectiveTools().map((tool) => tool.function.name);
+      const { error } = prepareTransient.call(agent, { prompt: "look" }, {});
+      console.log("helpers " + JSON.stringify({ tools, error }));
+      process.exit(0);
+    `);
+    assert.equal(helpers.status, 0, helpers.stderr || String(helpers.error));
+    const { tools, error } = JSON.parse(helpers.stdout.match(/^helpers (.*)$/m)[1]);
+    assert.ok(tools.includes("read_file"), "agent offers no tools");
+    assert.ok(!tools.includes("spawn_subagent"), "helpers offered without workers");
+    assert.ok(error?.includes("not available in an installed evaluation"), "helper allowed without workers");
     // A stopped worker cannot act on a closed channel. The supervisor still ends it, and its commands, with the run.
     const stopped = launch(`
       import { RustCoreBridge } from "/cli/dist/tools.js";
