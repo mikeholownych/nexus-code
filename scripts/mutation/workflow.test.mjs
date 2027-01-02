@@ -107,3 +107,19 @@ test("both required Linux gate jobs enforce evaluator worker and terminal shutdo
     assert.throws(() => assertEvaluatorControls(gates.replace(from, () => to)), { name: "AssertionError" }, what);
   }
 });
+
+// The whole step, up to the next one. Its only condition picks the one shard that runs it, on both Node versions.
+const accountControls = `      - name: Require the controls that stop sandboxes of the evaluator account
+        # One shard does it, here and not in test-gates, because only these runners have the account.
+        if: matrix.shard == 1
+        run: |
+          export NEXUS_CORE_BIN="$GITHUB_WORKSPACE/core/target/release/harness-core"
+          python3 -I scripts/mutation/evaluator_workers.py "$GITHUB_SHA" nexus-eval
+      - `;
+
+test("a test shard on each Node version enforces the evaluator account's stop controls", () => {
+  const shards = job(read("ci.yml"), "test-shard");
+  assert.match(shards, /^        node: \[22, 24\]\n        shard: \[1, 2, 3, 4\]$/m);
+  assert.doesNotMatch(shards, /continue-on-error|^ +(?:exclude|include):|^    if:/m);
+  assert.ok(shards.includes(accountControls), "evaluator account controls absent or changed");
+});

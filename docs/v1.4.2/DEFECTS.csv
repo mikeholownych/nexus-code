@@ -12,10 +12,10 @@ D10,Medium,4,DR06,H,751,MERGED,,prompt_cache.test.ts; provider_limits.test.ts,,e
 D11,Medium,5,DR07,F,759,MERGED,,schedule.test.ts,,c10fee975c27,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1499, which names this defect",Installed RC qualification pending
 D12,Medium,5,DR08,F,765,MERGED,,trigger_examples.test.ts,,b25486e336db,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1500, which names this defect",Installed RC qualification pending
 D13,Low,1,DR02,F,711,MERGED,,schedule_examples.test.ts; trigger_examples.test.ts,,b8f23fc226b8,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1396, which names this defect",Installed RC qualification pending
-D14,High,6,DR09,B,775,MERGED,,,,0ea984728b70,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
-D15,High,6,DR09,B,776,MERGED,,,,0ea984728b70,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
-D16,High,6,DR10,B,782,MERGED,,,,a39268a2e8ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
-D17,Medium,6,DR10,B,783,MERGED,,,,a39268a2e8ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
+D14,High,6,DR09,B,775,MERGED,,session_diff_review.test.ts,,d216a86ebaf1,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
+D15,High,6,DR09,B,776,MERGED,,session_diff_review.test.ts,,d216a86ebaf1,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
+D16,High,6,DR10,B,782,MERGED,,git_commit.test.ts,,e21c2b984fa9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
+D17,Medium,6,DR10,B,783,MERGED,,git_commit.test.ts,,e21c2b984fa9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
 D18,High,7,DR12,J,797,MERGED,,examples.test.ts; verify_action.test.ts,,1aa772e1a308,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1488, which names this defect",Installed RC qualification pending
 D19,Medium,7,DR12,J,798,MERGED,,examples.test.ts; verify_action.test.ts,,1aa772e1a308,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1488, which names this defect",Installed RC qualification pending
 D20,High,8,DR13,C,806,MERGED,,session_diff_review.test.ts,,c6958672ebf2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1489, which names this defect",Installed RC qualification pending

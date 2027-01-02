@@ -416,7 +416,7 @@ function commandOptions(cmd: Command): Record<string, any> {
       }
     }
   }
-  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
+  if (options.continue && options.resume !== undefined) program.error("error: --continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   return options;
 }

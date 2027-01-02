@@ -975,20 +975,32 @@ test("qualification requires frozen request and aggregate output budgets", async
 });
 
 test("hidden tests must be unreadable to the agent's own user", async () => {
-  const { hiddenTestIsolationProblem, asUser } = await import(path.join(ROOT, "eval/validate.mjs"));
+  const { accountSwitchProblem, hiddenTestIsolationProblem, asUser } = await import(path.join(ROOT, "eval/validate.mjs"));
   const tasks = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eval-tasks-"));
   fs.chmodSync(tasks, 0o755);
   assert.equal(hiddenTestIsolationProblem({}, tasks), null, "development runs may run as the operator");
   assert.match(hiddenTestIsolationProblem({ qualification: true }, tasks), /need runAs/);
-  assert.match(hiddenTestIsolationProblem({ runAs: "nexus-eval" }, tasks), /evaluator account|setfacl|sandboxRuntimePaths/);
+  assert.match(hiddenTestIsolationProblem({ runAs: "nexus-eval" }, tasks), /evaluator account|setfacl|cannot start sandboxes|sandboxRuntimePaths/);
+  const host = (switchProblem: string | null) => ({
+    sandboxAvailable: () => true,
+    passwd: () => `fixture:x:${process.getuid!() + 1}:1::/:/bin/false\n`,
+    hasSetfacl: () => true,
+    accountSwitchProblem: (user: string) => switchProblem && `${user}: ${switchProblem}`,
+  });
+  assert.equal(hiddenTestIsolationProblem({ runAs: "fixture" }, tasks, host("no sudo rule")), "fixture: no sudo rule");
+  assert.match(hiddenTestIsolationProblem({ runAs: "fixture" }, tasks, host(null)), /sandboxRuntimePaths/);
+  assert.match(hiddenTestIsolationProblem({ runAs: "fixture", agent: "goose" }, tasks, host("no sudo rule")), /sandboxRuntimePaths/, "only Nexus's workers need descriptors");
   assert.match(hiddenTestIsolationProblem({ runAs: "bad user;" }, tasks), /not a valid user name/);
   const wrapped = asUser("nexus-eval", "/usr/bin/bwrap", ["--unshare-all", "--", "/runner/node"]);
   // Exactly the form the provisioned sudoers rule permits: no env wrapper that would need an any-command rule.
   assert.equal(wrapped.cmd, "/usr/bin/sudo");
   assert.deepEqual(wrapped.argv, ["-n", "-u", "nexus-eval", "--", "/usr/bin/bwrap", "--unshare-all", "--", "/runner/node"]);
+  assert.deepEqual(asUser("nexus-eval", "/usr/bin/bwrap", ["--version"], { descriptors: 6 }).argv, ["-n", "-C", "6", "-u", "nexus-eval", "--", "/usr/bin/bwrap", "--version"]);
   assert.throws(() => asUser("nexus-eval", "bwrap", []), /absolute/);
+  assert.match(accountSwitchProblem("nexus-no-such-account"), /cannot start sandboxes .*provision\.sh/s);
   const sudoers = fs.readFileSync(path.join(ROOT, "eval/host/provision.sh"), "utf8");
   assert.match(sudoers, /ALL=\(%s\) !ALL\\n%s ALL=\(%s\) NOPASSWD: \/usr\/bin\/bwrap\\n/, "the explicit deny-all precedes the exact bwrap grant");
+  assert.match(sudoers, /Defaults>%s closefrom_override\\n/, "descriptors are kept for the evaluator account only");
 });
 
 test("candidate agents receive only the approved read-only Go and Rust toolchain mounts", async () => {

@@ -13,7 +13,8 @@ services. The changes are limited to the following:
 | Install `acl` | apt package | `setfacl` grants the evaluator uid access to each disposable run directory (`grantRunAsAccess`). |
 | Require `prlimit` | none (checked only) | util-linux `prlimit` caps single-file writes and disables core dumps for code-evaluator build/typecheck commands; provisioning stops, and `validate.mjs` fails, if it is missing. |
 | System account `nexus-eval` | `/etc/passwd`, `/var/lib/nexus-eval` (0700), shell `nologin` | The candidate and validators run as a uid that cannot read the operator's files or the held-out store. |
-| One sudoers rule | `/etc/sudoers.d/90-nexus-eval`: `<operator> ALL=(nexus-eval) NOPASSWD: /usr/bin/bwrap` | The harness's only privilege. No `env`, no shell, no other command. |
+| One sudoers rule | `/etc/sudoers.d/99-nexus-eval`: `<operator> ALL=(nexus-eval) NOPASSWD: /usr/bin/bwrap` | The harness's only privilege. No `env`, no shell, no other command. |
+| One sudo setting | the same file: `Defaults>nexus-eval closefrom_override` | Lets the harness hand Bubblewrap open descriptors (`sudo -C`): the worker sandboxes' seccomp filter and the pinned Git directory. It applies only to commands run as `nexus-eval`. |
 | Size-capped tmpfs | `srv-nexus\x2dqual-ws.mount` at `/srv/nexus-qual/ws`, `size=storageBytes,mode=0711,uid=<operator>,nosuid,nodev` | The default resource profile's `workspaceRoot`. Split-storage profiles require a second dedicated tmpfs for `homeRoot`, sized to `homeBytes`; the two sizes must sum to `storageBytes`. |
 | Runtime directory | `/opt/nexus-qual` (root, 0755) | `sandboxRuntimeRoots` for the installed RC and the peer agents. It is filled per RC. |
 
@@ -36,7 +37,13 @@ recovery from an interrupted run, and rollback leaving a re-created account alon
 exists, and which file to try reading as the evaluator. The file's name is used but never printed or stored. These
 probes need the operator's general sudo, not the narrow evaluator rule.
 
-The harness's `asUser` invokes `/usr/bin/sudo -n -u nexus-eval -- /usr/bin/bwrap …` directly. sudo's `env_reset`
+A host provisioned for an earlier release lacks the sudo setting. Run `provision.sh` again; until then the harness
+refuses to start and says so.
+
+Nexus's agent and its workers each run in their own Bubblewrap sandbox as `nexus-eval`. The process that starts them
+stays the operator's, and only `bwrap` crosses to the evaluator account.
+
+The harness's `asUser` invokes `/usr/bin/sudo -n [-C <count>] -u nexus-eval -- /usr/bin/bwrap …` directly. sudo's `env_reset`
 and Bubblewrap's `--clearenv` clear the environment, so the rule names only `/usr/bin/bwrap`. This host's sudo PAM
 stack (`common-session-noninteractive`) does not load `pam_systemd`, so a process switched to `nexus-eval` stays in the
 run's cgroup. `validate.mjs` checks this.

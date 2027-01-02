@@ -90,6 +90,8 @@ if findmnt --mountpoint "$workspace_root" >/dev/null && ! ours_file "$unit_file"
 if [[ -e "$LEGACY_SUDOERS" || -L "$LEGACY_SUDOERS" ]] && ! ours_file "$LEGACY_SUDOERS"; then problems+=("$LEGACY_SUDOERS exists (or is a symlink) and is not this procedure's"); fi
 if [[ -e "$workspace_root" ]] && ! ours_dir "$workspace_root" && [[ -n "$(ls -A "$workspace_root" 2>/dev/null)" ]]; then problems+=("$workspace_root exists and is not empty"); fi
 if [[ -e "$RUNTIME" ]] && ! ours_dir "$RUNTIME"; then problems+=("$RUNTIME exists but was not created by this procedure"); fi
+# The check after step 3 covers the whole configuration, so a fault that is already there must not be blamed on this file.
+sudoers_report="$(visudo -c 2>&1)" || problems+=("the existing sudo configuration fails visudo -c: $(grep -v ': parsed OK$' <<< "$sudoers_report" | paste -sd ';' || true)")
 if ((${#problems[@]})); then printf 'refusing to provision (no changes made):\n' >&2; printf '  - %s\n' "${problems[@]}" >&2; exit 1; fi
 
 # Drop stale pending directory entries only after every collision check succeeds.
@@ -127,9 +129,11 @@ if has "pending account $ACCOUNT"; then confirm "$(account_line)"; drop "pending
 chmod 0700 "$ACCOUNT_HOME"
 
 # 3. The only privilege: the operator may run Bubblewrap as the evaluator account, without a password. The harness
-#    invokes exactly `sudo -n -u nexus-eval -- /usr/bin/bwrap …` (eval/validate.mjs asUser).
+#    invokes exactly `sudo -n [-C <count>] -u nexus-eval -- /usr/bin/bwrap …` (eval/validate.mjs asUser).
+#    closefrom_override permits -C, which hands Bubblewrap the worker sandboxes' seccomp filter and pinned Git
+#    directory as open descriptors. It applies only to commands run as the evaluator account.
 tmp="$(mktemp)"
-printf '%s\n%s ALL=(%s) !ALL\n%s ALL=(%s) NOPASSWD: /usr/bin/bwrap\n' "$MARKER" "$OPERATOR" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" > "$tmp"
+printf '%s\nDefaults>%s closefrom_override\n%s ALL=(%s) !ALL\n%s ALL=(%s) NOPASSWD: /usr/bin/bwrap\n' "$MARKER" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" "$OPERATOR" "$ACCOUNT" > "$tmp"
 visudo -cqf "$tmp"
 pending "file $SUDOERS"
 install -o root -g root -m 0440 "$tmp" "$SUDOERS"
