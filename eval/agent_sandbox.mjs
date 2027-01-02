@@ -291,7 +291,7 @@ async function serve() {
   }
   let stopping;
   const stop = (signal) => {
-    if (stopping) return;
+    if (stopping || agent.exitCode !== null || agent.signalCode !== null) return; // it ended by itself: nothing to pass on
     stopping = signal;
     try {
       process.kill(-agent.pid, signal);
