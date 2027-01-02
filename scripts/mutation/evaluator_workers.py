@@ -82,7 +82,7 @@ def exercise(root, expected=None, account=None):
 # left in the PID namespace, so no sandbox of a mutated supervisor survives. `mount -n` leaves the host's mount table in /run alone.
 ACCOUNT_NAMESPACE = r"""
 set -eu
-user=$1 cwd=$2 node=$3 core=$4 account=$5 modules=$6
+user=$1 cwd=$2 node=$3 core=$4 account=$5 modules=$6 fixture=$7
 set -- "$cwd" "$core" "$modules" "$node"
 mount -n --make-rprivate /
 mount -n -t tmpfs -o mode=700 none /mnt
@@ -113,6 +113,7 @@ code=0
 setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups env -i PATH=/usr/bin:/bin HOME="$home" \
   XDG_CONFIG_HOME="$home/config" XDG_STATE_HOME="$home/state" XDG_DATA_HOME="$home/data" XDG_CACHE_HOME="$home/cache" \
   NEXUS_CORE_BIN="$core" NEXUS_EVAL_TEST_ACCOUNT="$account" \
+  NEXUS_WORKER_MUTATION=account NEXUS_HOST_FIXTURE="$fixture" \
   "$node" --test --test-reporter=tap eval/worker_sandbox.test.mjs || code=$?
 exit "$code"
 """
@@ -120,12 +121,15 @@ exit "$code"
 
 def run_as_account(root, account):
     # The time limit is inside sudo, because this process may not signal one of root.
-    return subprocess.run(['sudo', '-n', '/usr/bin/timeout', '--signal=KILL', '150', '/usr/bin/unshare', '--mount', '--pid',
-                           '--ipc', '--net', '--fork', '--kill-child', '--mount-proc', '/bin/sh', '-c', ACCOUNT_NAMESPACE,
-                           'account-namespace', pwd.getpwuid(os.getuid()).pw_name, str(root.resolve()),
-                           str(Path(shutil.which('node')).resolve()), str(Path(os.environ['NEXUS_CORE_BIN']).resolve()),
-                           account, str((root/'cli/node_modules').resolve())],
-                          cwd='/', capture_output=True, text=True)
+    with tempfile.NamedTemporaryFile(dir=Path.home()) as fixture:
+        return subprocess.run(['sudo', '-n', '/usr/bin/timeout', '--signal=KILL', '150', '/usr/bin/unshare', '--mount',
+                               '--pid', '--ipc', '--net', '--fork', '--kill-child', '--mount-proc', '/bin/sh', '-c',
+                               ACCOUNT_NAMESPACE, 'account-namespace', pwd.getpwuid(os.getuid()).pw_name,
+                               str(root.resolve()), str(Path(shutil.which('node')).resolve()),
+                               str(Path(os.environ['NEXUS_CORE_BIN']).resolve()), account,
+                               str((root/'cli/node_modules').resolve()), fixture.name],
+                              cwd='/', capture_output=True, text=True,
+                              env={'PATH': os.environ['PATH'], 'MUTATION_PARENT_SENTINEL': 'test'})
 
 
 def run_isolated(root):

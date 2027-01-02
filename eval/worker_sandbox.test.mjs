@@ -53,9 +53,17 @@ for (const runAs of [undefined, evaluatorAccount ?? "nexus-eval"]) {
 const skip = process.platform !== "linux" ? "Linux Bubblewrap transport"
   : runAs && !evaluatorAccount ? "set NEXUS_EVAL_TEST_ACCOUNT to a provisioned evaluator account" : false;
 test(`installed evaluator uses networkless sibling RPC without nested user namespaces${runAs ? " as the evaluator account" : ""}`, { timeout: runAs ? 60000 : 30000, skip }, async () => {
-  if (process.env.NEXUS_WORKER_MUTATION === "1") {
+  const mutation = process.env.NEXUS_WORKER_MUTATION;
+  if (mutation) {
     assert.equal(process.env.MUTATION_PARENT_SENTINEL, undefined);
-    assert.equal(os.homedir(), "/home/test");
+    if (mutation === "1") assert.equal(os.homedir(), "/home/test");
+    if (mutation === "account" && !runAs) {
+      // The driver made this file in the host's home, and the host always has something in /run.
+      assert.equal(path.isAbsolute(process.env.NEXUS_HOST_FIXTURE), true);
+      assert.equal(fs.existsSync(process.env.NEXUS_HOST_FIXTURE), false, "host home visible");
+      assert.deepEqual(fs.readdirSync("/run"), [], "host runtime directory visible");
+      assert.deepEqual(Object.keys(os.networkInterfaces()).filter((name) => name !== "lo"), [], "host network visible");
+    }
     assert.equal(fs.statfsSync("/tmp").type, 0x01021994);
     assert.throws(() => fs.writeFileSync(path.join(root,"cli/dist/write-probe"), "no"), {code:"EROFS"});
     assert.throws(() => fs.writeFileSync(path.join(root,"cli/node_modules/write-probe"), "no"), {code:"EROFS"});
