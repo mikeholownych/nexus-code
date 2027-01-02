@@ -72,10 +72,54 @@ An earlier pass in the Linux container covered 803 files on Node 22: 737 passed 
 
 One defect was found: `--continue` with `--resume` is refused with status 1, but the command prints a Node stack trace instead of a plain error.
 
+Most skipped tests need macOS. The rest need a Docker image, a system keyring, a live model, a built package or another special host, including the one that sends allowlisted HTTP and HTTPS requests through the sandbox proxy.
+
+## What the suite covers of the plan
+
+Every file below ran against the published code in the run above and passed, apart from the load-hook failures explained there. This maps tests to requirements. It does not qualify a row: [ACCEPTANCE.md](../../../../v1.4.2/ACCEPTANCE.md) also asks for installed or live checks, listed under "Still open", and for an independent reviewer. File names are in `cli/test/` and end in `.test.ts`. "Rust tests" ran from source in the CI run on the tagged commit.
+
+| Case | Tests | Still open |
+|---|---|---|
+| G01 | `goal_lifecycle`, `goal_options`, `goal_command_wiring` | None found |
+| G02, G03 | `goal_pa3_completion`, `goal_check_evidence`, `goal_verification`, `goal_qualification` | None found |
+| G04, G05 | `goal_reducer`, `goal_durable`, `goal_lifecycle`, `nonprogress_recovery` | None found |
+| G06 | `stable_prompt_prefix`, `tool_output_mask`, `session_archive_bounds` | None found |
+| G07 | `goal_driver_identity`, `goal_ledger_propagation`, `operation_entry_integrity` | None found |
+| G08 | `goal_verification`, `worktree_gate_status`, `completion_receipt_binding` | A signed check in a linked worktree with the installed command |
+| G09 | `goal_tui_pty`, Rust tests, installed goal inspector at four widths | An older peer with the installed terminal app |
+| G10 | The install, rollback and evaluation checks above | One installed journey through crash, restore, denial, successful seal and later drift |
+| R01–R03 | `rules_discovery`, `rules_config`, `rules_imports`, `rules_resolution`, `project_rules_imports` | None found |
+| R04–R06 | `rules_scope`, `rules_scoped_activation`, `rules_resolution` | None found |
+| R07, R08 | `rules_required_checks`, `worktree_gate_status` | A linked checkout with the installed command |
+| R09 | `rules_init`, `rules_resolution` | None found |
+| R10 | `tui_inspector`, Rust tests | The rules view of the installed terminal app at four widths |
+| C1, M1 | `tool_output_mask`, `task_state_v2`, `session_durable_fields`, `session_archive_bounds` | Counts recorded before and after a forced restart |
+| M2, M3, DX1 | `knowledge_memory_controls`, `knowledge_suggestions`, `knowledge_operation_evidence`, `knowledge_command` | DX1 in the installed terminal app at four widths |
+| C2, Q1, Q2 | `process_identity`, `delegation_preflight`, `specialist_profiles`, `operation_semantic_conflict`, `worktree_gate_status` | The recorded launch and signal counts |
+| C3, DX4 | `context_inventory`, `provider_file`, `provider_safety`, `stable_prompt_prefix` | First-token times on a local model, and six roles with separate recording endpoints |
+| DX2 | `rules_init`, `rules_resolution`, Rust tests | The installed terminal app at four widths |
+| DX3 | `delegation_contract`, `subagent_delegation_authority`, Rust tests | Two delegates at once in the installed terminal app |
+| Q3 | `session_diff_review`, `worktree_gate_status`, `tui_diff_e2e`, Rust tests | An interrupted review in a linked worktree |
+
+"None found" means that reading the plan's wording against the test names showed no missing installed or live check. It is not an independent review.
+
+The combined scenario in ACCEPTANCE.md has not been run.
+
+## The 513 fixed defects
+
+[defects.csv](defects.csv) lists the test files for each entry of [DEFECTS.csv](../../../../v1.4.2/DEFECTS.csv). Every fix commit is an ancestor of the tagged commit.
+
+| Evidence | Defects |
+|---|---|
+| CLI test files named in DEFECTS.csv, run against the published code | 405 |
+| CLI test files changed by the fix commit, run against the published code | 82 |
+| Rust tests added by the fix commit, run from source only | 26 |
+
+The mapping is by file, found by script. It does not show that a given test fails without its fix. D14 to D17 named merge commits that only changed the plan. Their rows now name the commits with the code and the test files.
+
 ## Not covered
 
 - An evaluation under a separate account (`runAs`). Qualification requires it and Nexus cannot start its command sandbox there.
 - Live models, Windows, WSL2 and system keyrings.
 - The CLI test suite on Linux ARM64 and macOS with the published code.
-- A mapping from the suite to each of G01–G10, R01–R10 and the 13 priority scenarios, and any live scenario among them.
-- A mapping from the suite to each of the 513 entries in DEFECTS.csv.
+- The "Still open" column above.
