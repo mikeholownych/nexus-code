@@ -156,6 +156,15 @@ const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(valu
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const sha256File = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 
+/**
+ * Harbor's environment, without the real key. Its Goose adapter needs some key, and agents.py swaps this placeholder
+ * for the trial's token. It must not be the run token: Harbor blanks this key's value wherever a finished trial's files
+ * hold it, the saved settings no longer match the job's, and Harbor then refuses to resume the job.
+ */
+export function harborEnv(env, apiKeyEnv) {
+  return { ...Object.fromEntries(Object.entries(env).filter(([key]) => key !== apiKeyEnv)), HARBOR_TELEMETRY: "off", PYTHONPATH: HERE, PYTHONDONTWRITEBYTECODE: "1", OPENAI_API_KEY: "replaced-per-trial" };
+}
+
 /** Harbor in its own process group; SIGINT lets it stop its containers. */
 function runHarbor(args, { log, env, onStart }) {
   return new Promise((resolve, reject) => {
@@ -285,8 +294,7 @@ async function main() {
       try {
         code = await runHarbor(resuming ? ["job", "resume", "-p", jobDir] : ["run", "-c", jobFile, "--yes"], {
           log: path.join(out, `${name}.log`),
-          // Harbor reads the competitor's key from its own environment. It gets the run token, never the real key.
-          env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== config.model.apiKeyEnv)), HARBOR_TELEMETRY: "off", PYTHONPATH: HERE, PYTHONDONTWRITEBYTECODE: "1", OPENAI_API_KEY: state.runToken },
+          env: harborEnv(process.env, config.model.apiKeyEnv),
           onStart: (child) => { harbor = child; if (stopped) child.kill("SIGINT"); },
         });
       } finally {

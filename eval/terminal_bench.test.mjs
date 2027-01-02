@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { costOf, Ledger, normaliseRequest, startMeteredProxy } from "./terminal_bench/metered_proxy.mjs";
-import { checkArtifact, estimate, harborJob, schedule, selectTasks, validateConfig } from "./terminal_bench/run.mjs";
+import { checkArtifact, estimate, harborEnv, harborJob, schedule, selectTasks, validateConfig } from "./terminal_bench/run.mjs";
 import { bootstrapMean, mergeProxyStats, renderMarkdown, summarise, trialRow } from "./terminal_bench/score.mjs";
 import { scriptedReply, startScriptedModel } from "./terminal_bench/scripted_model.mjs";
 
@@ -169,6 +169,18 @@ test("the committed configurations are valid, pinned and give both agents the sa
   broken.dataset.ref = "latest";
   delete broken.agents.nexus.sandbox;
   assert.throws(() => validateConfig(broken), /sha256 ref[\s\S]*sandbox must be stated/);
+});
+
+test("Harbor gets neither the real key nor a key whose value is in a job's settings, which it would blank and then not resume", () => {
+  const c = validateConfig(config("terminal-bench-2.1-local"));
+  const env = harborEnv({ PATH: "/bin", [c.model.apiKeyEnv]: "real-key" }, c.model.apiKeyEnv);
+  assert.equal(env.PATH, "/bin");
+  assert.ok(!Object.values(env).includes("real-key"));
+  assert.ok(env.OPENAI_API_KEY);
+  for (const agent of ["nexus", "goose"]) {
+    const job = harborJob({ config: c, agent, sample: 1, origin: "http://10.0.0.1:1", runToken: "tok", files: { nexus: "/n", node: "/d", goose: "/g" }, tasks: ["a"], jobsDir: "/j" });
+    assert.ok(!JSON.stringify(job).includes(env.OPENAI_API_KEY), agent);
+  }
 });
 
 test("a self-hosted model is refused unless exactly the pinned weights answer to its name", async (t) => {
