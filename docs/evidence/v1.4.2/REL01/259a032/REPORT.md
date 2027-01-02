@@ -48,7 +48,7 @@ Run on the same archive, unpacked outside a checkout.
 
 ## CLI test suite on the published code
 
-[Run 53263291024](https://github.com/mikeholownych/nexus-code/actions/runs/53263291024), from commit `a36ef4f9042a059b1048e5694aae2cbcf87851ed` in [#1720](https://github.com/mikeholownych/nexus-code/pull/1720), ran all 814 test files on Linux x86-64 with Node 22 and with Node 24. Tests import `cli/src/*.ts`. A Node load hook gave them the published `cli/dist/*.js` file of the same name instead, and the published `harness-core` and `nexus-tui` stood in for a build. No import fell back to the source file. Test dependencies came from `npm ci`, not from the archive.
+[Run 53263291024](https://github.com/mikeholownych/nexus-code/actions/runs/53263291024), from commit `a36ef4f9042a059b1048e5694aae2cbcf87851ed` in [#1720](https://github.com/mikeholownych/nexus-code/pull/1720), ran all 814 test files on Linux x86-64 with Node 22 and with Node 24. Tests import `cli/src/*.ts`. A Node load hook gave them the published `cli/dist/*.js` file of the same name instead, and the published `harness-core` and `nexus-tui` stood in for a build. In every process that had the hook, no import fell back to the source file. Test dependencies came from `npm ci`, not from the archive.
 
 | Result, the same on both Node versions | Tests |
 |---|---|
@@ -68,6 +68,8 @@ All eight jobs are red. Six contain the failures below. The two `2 of 4` jobs ha
 
 The sidecar starts only when the launched file is its own file. The hook loaded `sidecar.js` while the command line still named `sidecar.ts`, so it did not start. The later checks ran in the Linux container with a hook that also corrects that name. `lib_entry.test.ts` lists the source files that `lib.ts` loads, so it cannot pass on JavaScript files. Importing the published `lib.js` directly loads the same five modules and only Node built-ins (Node 22 and 24).
 
+Some tests start the CLI in a process that does not inherit the hook, so that process ran the source. A trace in every source file found 22 such files among the 449 that start a source file or a loader, directly or through a test helper: `audit_command`, `config`, `inference_transport`, `managed_policy_startup`, `managed_policy_verify`, `operator_config_startup`, `p10_job_stop_crash_recovery`, `p10_process_crash_recovery`, `p10_provider_crash_recovery`, `p10_real_worker_process_crash_recovery`, `plain_output`, `policy_cli`, `provider_cli`, `provider_connect`, `provider_wait_resume`, `quality_change_store`, `retention_startup`, `run_failure_reason`, `session_archive_bounds`, `suspend_resume_acceptance`, `v132_02_acceptance_closure` and `v132_03_acceptance_closure`. They ran again on Node 22 and 24 in the Linux container, on a copy where each file in `cli/src` holds the published JavaScript under its `.ts` name, so no process could load the source. All 22 pass on both. One case in `p10_process_crash_recovery` first failed on both, because the container's first process does not collect finished processes. It passes in a process namespace that does. The same copy gives the same results as the table above for its five files.
+
 An earlier pass in the Linux container covered 803 files on Node 22: 737 passed and 66 did not, with npm, Cargo and the resource-control service missing there. The GitHub run above replaces it.
 
 One defect was found: `--continue` with `--resume` is refused with status 1, but the command prints a Node stack trace instead of a plain error.
@@ -76,7 +78,7 @@ Most skipped tests need macOS. The rest need a Docker image, a system keyring, a
 
 ## What the suite covers of the plan
 
-Every file below ran against the published code in the run above and passed, apart from the load-hook failures explained there. This maps tests to requirements. It does not qualify a row: [ACCEPTANCE.md](../../../../v1.4.2/ACCEPTANCE.md) also asks for installed or live checks, listed under "Still open", and for an independent reviewer. File names are in `cli/test/` and end in `.test.ts`. "Rust tests" ran from source in the CI run on the tagged commit.
+Every file below ran against the published code above and passed, apart from the load-hook failures explained there. This maps tests to requirements. It does not qualify a row: [ACCEPTANCE.md](../../../../v1.4.2/ACCEPTANCE.md) also asks for installed or live checks, listed under "Still open", and for an independent reviewer. File names are in `cli/test/` and end in `.test.ts`. "Rust tests" ran from source in the CI run on the tagged commit.
 
 | Case | Tests | Still open |
 |---|---|---|
