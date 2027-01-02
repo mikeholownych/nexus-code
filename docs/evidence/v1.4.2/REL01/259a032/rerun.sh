@@ -15,6 +15,8 @@ done
 # Some tests start the command without NEXUS_CORE_BIN. It then looks where a build puts the worker.
 install -D "$package/lib/core/harness-core" core/target/release/harness-core
 export NEXUS_CORE_BIN="$package/lib/core/harness-core" NEXUS_TUI_BIN="$package/lib/core/nexus-tui"
+# The session bus reaches the keyring of whoever runs this, whatever HOME says.
+unset DBUS_SESSION_BUS_ADDRESS
 cd cli
 status=0
 for name in audit_command config inference_transport managed_policy_startup managed_policy_verify \
@@ -24,7 +26,9 @@ for name in audit_command config inference_transport managed_policy_startup mana
   v132_02_acceptance_closure v132_03_acceptance_closure; do
   log=$(mktemp)
   code=0
-  HOME=$(mktemp -d) node --import tsx --test --test-reporter=tap "test/$name.test.ts" > "$log" 2>&1 || { code=$?; status=1; }
-  echo "$(node --version) $name exit=$code $(grep -E '^# (pass|fail|skipped) ' "$log" | tr -d '#\n')"
+  home=$(mktemp -d)
+  HOME=$home XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share XDG_STATE_HOME=$home/.local/state \
+    XDG_CACHE_HOME=$home/.cache node --import tsx --test --test-reporter=tap "test/$name.test.ts" > "$log" 2>&1 || { code=$?; status=1; }
+  echo "$(node --version) $name exit=$code$(grep -E '^# (pass|fail|skipped) ' "$log" | tr -d '#\n')"
 done
 exit $status
