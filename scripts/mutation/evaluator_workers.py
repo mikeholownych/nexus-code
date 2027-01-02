@@ -23,6 +23,11 @@ ROWS = [
     ('proxy', 'eval/isolate.mjs', '"--ro-bind", core, "/worker"', '"--ro-bind", agent[agent.indexOf("/run/eval-proxy") - 1], "/run/eval-proxy", "--ro-bind", core, "/worker"', 'worker can see evaluator proxy'),
     ('compilers', 'eval/isolate.mjs', 'candidateAgentPath(undefined, toolchains)', '"/usr/bin:/bin"', 'pinned compilers not found'),
     ('one-shot', 'cli/src/tools.ts', 'workerArgs.length !== 1 || workerArgs[0] !== "rpc"', 'false', 'one-shot fallback allowed'),
+    ('helper-read-only', SUPERVISOR, '"--remount-ro", "/workspace", ', '', 'helper worker can write'),
+    ('helper-state', SUPERVISOR, ', "--tmpfs", "/workspace/.nexus"', '', 'helper worker sees .nexus'),
+    ('helper-commands', SUPERVISOR, '          true,\n', '          false,\n', 'helper worker runs commands'),
+    ('helper-channel', 'cli/src/tools.ts', 'evaluatorFds && !hasChildMemoryContext()', 'evaluatorFds', "child uses its parent's workers"),
+    ('helper-role', 'cli/src/tools.ts', 'this.readOnly ? role === "files" :', 'this.readOnly ? true :', 'helper command worker allowed'),
 ]
 
 

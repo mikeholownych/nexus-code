@@ -909,11 +909,11 @@ export function siblingRuntime(config, command, argv, root) {
 // All worker arguments come from the evaluator before starting candidate code. Only
 // the reviewed system mounts and compiler masks are shared with the agent. Commands run in
 // the worker, so its PATH names the pinned compilers that those mounts contain.
-export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains}) {
+export function evaluatorWorkerSpec({agent, common, core, workspace, supervisor, dist, toolchains, proxyDirectory}) {
   const worker = [...common, "--unshare-ipc", "--unshare-uts", "--new-session",
     "--ro-bind", core, "/worker", "--chdir", "/workspace", "--clearenv",
     "--setenv", "PATH", candidateAgentPath(undefined, toolchains), "--setenv", "HOME", "/home/eval", "--seccomp", "3"];
-  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist})]};
+  return {cmd:process.execPath, argv:[supervisor, "--siblings", JSON.stringify({agent, worker, workspace, dist, proxyDirectory})]};
 }
 
 /** The installed worker binary, when a validated runtime mount holds its directory or a directory above it. */
@@ -989,7 +989,8 @@ export function agentSandboxArgv({ siblingRoot, cwd, home, proxyDirectory, readO
   if (siblingRoot) {
     const core = installedWorkerCore(siblingRoot, mountSources.runtimeSources.readOnlyPaths);
     return evaluatorWorkerSpec({agent:[...args,"--worker-fds"], common, core, workspace,
-      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist"), toolchains:mountSources.toolchainRoots});
+      supervisor:mountSources.runtimeSources.supervisorPath, dist:path.join(siblingRoot,"lib/cli/dist"), toolchains:mountSources.toolchainRoots,
+      proxyDirectory:mountSources.runtimeSources.proxyDirectory});
   }
   return { cmd: BWRAP, argv: args };
 }

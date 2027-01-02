@@ -155,7 +155,7 @@ test("installed evaluator uses networkless sibling RPC without nested user names
       "/runner/agent_sandbox.mjs",
       "--worker-fds",
     ];
-    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains });
+    const spec = isolation.evaluatorWorkerSpec({ agent, common, core, workspace: dir + "/ws", supervisor, dist, toolchains, proxyDirectory: dir + "/proxy" });
     const launch = (script) =>
       spawnSync(spec.cmd, spec.argv, {
         cwd: "/",
@@ -172,6 +172,53 @@ test("installed evaluator uses networkless sibling RPC without nested user names
     assert.equal(child.status, 0, child.stderr || String(child.error));
     assert.match(child.stdout, /isolated RPC completed/);
     assert.equal(fs.readFileSync(dir + "/ws/proof", "utf8"), "isolated");
+    // A read-only helper gets its own files-only worker. The mounts hold even for a caller that skips the CLI's checks.
+    const helpers = launch(`
+      import { RustCoreBridge } from "/cli/dist/tools.js";
+      import { withChildMemory } from "/cli/dist/core/child_memory.js";
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import net from "node:net";
+      import { createInterface } from "node:readline";
+      const socket = net.connect("/run/eval-proxy/helper.sock");
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      let id = 0;
+      const call = async (method, params) => {
+        socket.write(JSON.stringify({ id: ++id, method, params }) + "\\n");
+        return JSON.stringify(JSON.parse((await lines.next()).value));
+      };
+      assert.ok((await call("read_file", { path: "proof" })).includes("isolated"), "helper worker cannot read");
+      fs.mkdirSync(".nexus", { recursive: true }); // the agent's state can appear after its helper starts
+      fs.writeFileSync(".nexus/state.json", "parent-state");
+      await call("run_command", { command: "touch /tmp/ran && echo helper-''ran", shell: "/bin/sh" }).then((reply) =>
+        assert.ok(!reply.includes("helper-ran"), "helper worker runs commands"));
+      await call("write_file", { path: "helper-wrote", content: "x" });
+      assert.ok(!fs.existsSync("helper-wrote"), "helper worker can write");
+      const search = await call("trigram_search", { query: "parent-sta" });
+      assert.ok(search.includes("result"), search);
+      const state = await call("read_file", { path: ".nexus/state.json" });
+      assert.ok(![search, state].some((reply) => reply.includes("parent-state")), "helper worker sees .nexus");
+      socket.destroy();
+
+      const open = (readOnly) => new RustCoreBridge("/workspace", "/bin/sh", "/core", false, readOnly, "bwrap");
+      const parent = open(false);
+      await withChildMemory({ workspace: "/workspace" }, async () => {
+        assert.ok(parent.workerLaunch(["rpc"], "files").refused, "child uses its parent's workers");
+        const children = [open(true), open(true), open(true)];
+        const reads = await Promise.all(children.map((child) => child.executeTool("read_file", { path: "proof" })));
+        assert.ok(reads.every((read) => read.success && read.output.includes("isolated")), JSON.stringify(reads));
+        assert.ok(children[0].workerLaunch(["rpc"], "commands").refused, "helper command worker allowed");
+        for (const child of children) await child.shutdown();
+      });
+      const read = await parent.executeTool("read_file", { path: "proof" });
+      assert.ok(read.success, "agent lost its worker: " + JSON.stringify(read));
+      await parent.shutdown();
+      console.log("helpers confined");
+      process.exit(0);
+    `);
+    assert.equal(helpers.status, 0, helpers.stderr || String(helpers.error));
+    assert.match(helpers.stdout, /helpers confined/);
+    assert.ok(!fs.existsSync(dir + "/proxy/helper.sock"), "helper socket outlived the run");
     // A stopped worker cannot act on a closed channel. The supervisor still ends it, and its commands, with the run.
     const stopped = launch(`
       import { RustCoreBridge } from "/cli/dist/tools.js";
